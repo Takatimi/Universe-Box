@@ -1,21 +1,31 @@
 ﻿.system {
-  width: min(80cqw, 79cqh);
+  width: min(84cqw, 82cqh);
   aspect-ratio: 1;
   position: relative;
   container-type: inline-size;
   border-radius: 50%;
-  border: 1px solid #81d9ff38;
-  background: radial-gradient(circle, #1796dc29, transparent 68%);
+  background: radial-gradient(circle, #1796dc24 0%, #0b244418 46%, transparent 72%);
 }
-.system::before, .system::after {
-  content: "";
+
+.orbit-track {
   position: absolute;
-  inset: 13%;
-  border-radius: inherit;
-  border: 1px dashed #71cdff20;
+  top: 50%;
+  left: 50%;
+  width: calc(var(--orbit-radius) * 2);
+  height: calc(var(--orbit-radius) * 2);
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 1px solid rgba(132, 214, 255, 0.14);
+  box-shadow: inset 0 0 12px rgba(96, 198, 255, 0.03);
   pointer-events: none;
+  transition: border-color 0.22s ease, box-shadow 0.22s ease;
 }
-.system::after { inset: 27%; border-style: solid; }
+
+.orbit-track[data-active='true'] {
+  border-color: rgba(118, 232, 255, 0.48);
+  box-shadow: 0 0 14px rgba(84, 212, 255, 0.16), inset 0 0 14px rgba(84, 212, 255, 0.08);
+}
+
 .world {
   position: absolute;
   top: 50%;
@@ -24,37 +34,87 @@
   border-radius: 50%;
   display: grid;
   place-items: center;
-  width: clamp(46px, 14cqw, 88px);
+  width: calc(clamp(44px, 12.2cqw, 78px) * var(--planet-scale, 1));
   aspect-ratio: 1;
+  z-index: 2;
 }
-.world > * { pointer-events: none; }
-.moon { animation: orbit 90s linear infinite; }
+
+.world[data-active='true'] {
+  z-index: 6;
+}
+
+.world > * {
+  pointer-events: none;
+}
+
+.moon {
+  animation: orbit var(--orbit-period, 90s) linear infinite;
+  will-change: transform;
+}
+
 @keyframes orbit {
-  from { transform: rotate(var(--phase)) translateX(50cqw) rotate(calc(-1 * var(--phase))); }
-  to { transform: rotate(calc(var(--phase) + 360deg)) translateX(50cqw) rotate(calc(-360deg - var(--phase))); }
+  from {
+    transform: rotate(var(--phase, 0deg)) translateX(var(--orbit-radius, 38cqw))
+      rotate(calc(-1 * var(--phase, 0deg)));
+  }
+  to {
+    transform: rotate(calc(var(--phase, 0deg) + 360deg)) translateX(var(--orbit-radius, 38cqw))
+      rotate(calc(-360deg - var(--phase, 0deg)));
+  }
 }
+
 .sphere {
   width: 74%;
   aspect-ratio: 1;
   border-radius: 50%;
-  background: radial-gradient(circle at 28% 19%, #dbffff, #50ccfa 16%, #17639c 45%, #06112b 74%);
-  box-shadow: inset 1px 1px 3px #ebffff, inset -2px -1px 5px #36caff77, 0 0 26px #29adff52;
-  filter: hue-rotate(var(--tone,0deg));
-  transition: scale .2s;
+  background: radial-gradient(
+    circle at 28% 20%,
+    var(--lit, #dbffff) 0%,
+    var(--mid, #50ccfa) 24%,
+    var(--deep, #17639c) 56%,
+    var(--shadow, #06112b) 84%
+  );
+  box-shadow:
+    inset 1px 1px 3px rgba(235, 255, 255, 0.8),
+    inset -3px -2px 7px var(--shadow, #030a1a),
+    0 0 24px var(--glow, #29adff52);
+  transition: transform 0.22s ease;
 }
-.sun { width: 32%; }
+
+.sun {
+  width: 26%;
+  z-index: 3;
+}
+
 .sun .sphere {
-  background: radial-gradient(circle at 27% 23%, #fff, #8fffff 11%, #12c2ef 34%, #1556b7 56%, #071a42 76%);
-  box-shadow: inset 2px 2px 5px #fff, inset -3px -2px 9px #39ddff, 0 0 24px #21cdff91, 0 0 76px #0988ff73;
+  background: radial-gradient(circle at 28% 24%, #ffffff, #9af7ff 14%, #18c4f0 38%, #1456b7 62%, #071a42 84%);
+  box-shadow:
+    inset 2px 2px 6px #ffffff,
+    inset -3px -2px 10px #39ddff,
+    0 0 26px #21cdff91,
+    0 0 74px #0988ff68;
 }
+
 .caption {
   position: absolute;
-  top: 94%;
+  top: 96%;
   white-space: nowrap;
-  font-size: 14px;
-  text-shadow: 0 1px 5px #030919;
+  font-size: 13px;
+  line-height: 1.25;
+  text-shadow: 0 1px 6px #020816, 0 0 12px #020816;
 }
-.caption small { color: #86c5ed; margin-left: 3px; }
-.world:hover .sphere, .world[data-over=true] .sphere { scale: 1.13; }
-.world[aria-pressed=true], .world[data-over=true] { outline: 1px solid #6df5ff; }
 
+.caption small {
+  color: #86c5ed;
+  margin-left: 3px;
+}
+
+.world:hover .sphere,
+.world[data-over='true'] .sphere {
+  transform: scale(1.12);
+}
+
+.world[aria-pressed='true'],
+.world[data-over='true'] {
+  outline: 1px solid #6df5ff;
+}
