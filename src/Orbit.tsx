@@ -1,6 +1,6 @@
 ﻿import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { deriveSolarSystem, type CelestialBody, type SatelliteOrbit } from './orbitLayout'
-import { syncOrbitAnimations, type OrbitAnimationLike } from './orbitMotion'
+import { bindOrbitPauseLifecycle, type OrbitAnimationLike } from './orbitMotion'
 import { derivePlanetTexture, deriveStarTexture } from './planetTexture'
 import './orbit.css'
 
@@ -157,26 +157,15 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
     if (hoveredId) pausedIds.add(hoveredId)
     if (focusedId) pausedIds.add(focusedId)
 
-    let cancelRamp = () => {}
-
-    function adjust() {
-      cancelRamp()
-      const globalStop = document.hidden || !visible || reduced.matches
-      cancelRamp = syncOrbitAnimations(collectOrbitAnimations(root!), {
-        globalStop,
-        dragging,
-        pausedIds,
-      })
-    }
-
-    adjust()
-    document.addEventListener('visibilitychange', adjust)
-    reduced.addEventListener('change', adjust)
-    return () => {
-      cancelRamp()
-      document.removeEventListener('visibilitychange', adjust)
-      reduced.removeEventListener('change', adjust)
-    }
+    return bindOrbitPauseLifecycle({
+      doc: document,
+      win: window,
+      reducedMedia: reduced,
+      getAnimations: () => collectOrbitAnimations(root),
+      visible,
+      dragging,
+      pausedIds,
+    })
   }, [visible, dragging, hoveredId, focusedId, layoutKey])
 
   const satelliteEntries = bodies.filter(

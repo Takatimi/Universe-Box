@@ -98,3 +98,99 @@ export function syncOrbitAnimations(
     if (frameId) cancelFrame(frameId)
   }
 }
+
+export type PauseLifecycleDocumentLike = {
+  readonly hidden: boolean
+  hasFocus?: () => boolean
+  addEventListener: (type: string, listener: () => void) => void
+  removeEventListener: (type: string, listener: () => void) => void
+}
+
+export type PauseLifecycleWindowLike = {
+  addEventListener: (type: string, listener: () => void) => void
+  removeEventListener: (type: string, listener: () => void) => void
+}
+
+export type ReducedMotionMediaLike = {
+  readonly matches: boolean
+  addEventListener: (type: string, listener: () => void) => void
+  removeEventListener: (type: string, listener: () => void) => void
+}
+
+export type PauseLifecycleOptions = {
+  doc: PauseLifecycleDocumentLike
+  win: PauseLifecycleWindowLike
+  reducedMedia: ReducedMotionMediaLike
+  getAnimations: () => readonly OrbitAnimationLike[]
+  visible: boolean
+  dragging: boolean
+  pausedIds: ReadonlySet<string>
+  durationMs?: number
+  now?: () => number
+  requestFrame?: (cb: () => void) => number
+  cancelFrame?: (id: number) => void
+}
+
+/**
+ * Binds the complete hide/blur/pagehide/reduced-motion pause & resume loop
+ * so CSS orbit animations always invoke pause() when hidden or unfocused,
+ * and resume cleanly once all global stop conditions clear.
+ */
+export function bindOrbitPauseLifecycle(options: PauseLifecycleOptions): () => void {
+  const { doc, win, reducedMedia, getAnimations, visible, dragging, pausedIds } = options
+  let blurred = typeof doc.hasFocus === 'function' ? !doc.hasFocus() : false
+  let pageHidden = false
+  let cancelRamp = () => {}
+
+  function adjust() {
+    cancelRamp()
+    const globalStop = doc.hidden || blurred || pageHidden || !visible || reducedMedia.matches
+    cancelRamp = syncOrbitAnimations(getAnimations(), {
+      globalStop,
+      dragging,
+      pausedIds,
+      durationMs: options.durationMs,
+      now: options.now,
+      requestFrame: options.requestFrame,
+      cancelFrame: options.cancelFrame,
+    })
+  }
+
+  function onBlur() {
+    blurred = true
+    adjust()
+  }
+
+  function onFocus() {
+    blurred = false
+    adjust()
+  }
+
+  function onPageHide() {
+    pageHidden = true
+    adjust()
+  }
+
+  function onPageShow() {
+    pageHidden = false
+    adjust()
+  }
+
+  adjust()
+  doc.addEventListener('visibilitychange', adjust)
+  win.addEventListener('blur', onBlur)
+  win.addEventListener('focus', onFocus)
+  win.addEventListener('pagehide', onPageHide)
+  win.addEventListener('pageshow', onPageShow)
+  reducedMedia.addEventListener('change', adjust)
+
+  return () => {
+    cancelRamp()
+    doc.removeEventListener('visibilitychange', adjust)
+    win.removeEventListener('blur', onBlur)
+    win.removeEventListener('focus', onFocus)
+    win.removeEventListener('pagehide', onPageHide)
+    win.removeEventListener('pageshow', onPageShow)
+    reducedMedia.removeEventListener('change', adjust)
+  }
+}
