@@ -1,11 +1,17 @@
 ﻿import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { deriveSolarSystem, type CelestialBody, type SatelliteOrbit } from './orbitLayout'
+import type { Target } from './native/types'
+import {
+  deriveSolarSystem,
+  resolveStarThemeOption,
+  type CelestialBody,
+  type SatelliteOrbit,
+} from './orbitLayout'
 import { bindOrbitPauseLifecycle, type OrbitAnimationLike } from './orbitMotion'
 import { derivePlanetTexture, deriveStarTexture } from './planetTexture'
 import './orbit.css'
 
 type Props = {
-  targets: { id: string; name: string }[]
+  targets: Target[]
   counts: Map<string | null, number>
   visible: boolean
   selected: string | null
@@ -143,7 +149,9 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
     const derived = deriveSolarSystem(targets)
     return targets.map((target, index) => ({ target, body: derived[index] }))
   }, [targets])
-  const layoutKey = targets.map(t => t.id).join('\0')
+  const layoutKey = targets
+    .map(t => `${t.id}:${t.orbitIndex ?? ''}:${t.orbitRadius ?? ''}:${t.orbitSpeed ?? ''}`)
+    .join('\0')
 
   useEffect(() => {
     if (!dragging) setOver(undefined)
@@ -169,7 +177,7 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
   }, [visible, dragging, hoveredId, focusedId, layoutKey])
 
   const satelliteEntries = bodies.filter(
-    (entry): entry is { target: { id: string; name: string }; body: Extract<CelestialBody, { isStar: false }> } =>
+    (entry): entry is { target: Target; body: Extract<CelestialBody, { isStar: false }> } =>
       !entry.body.isStar,
   )
 
@@ -207,8 +215,21 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
         const { id, name } = target
         const isActive =
           hoveredId === id || focusedId === id || selected === id || (dragging && over === id)
+        const starStyle: CSSProperties | undefined = body.isStar
+          ? (() => {
+              const starOpt = resolveStarThemeOption(body.starTheme)
+              return {
+                '--star-core': starOpt.core,
+                '--star-mid': starOpt.mid,
+                '--star-limb': starOpt.limb,
+                '--star-deep': starOpt.deep,
+                '--star-halo': starOpt.halo,
+                '--star-glow': starOpt.glow,
+              } as CSSProperties
+            })()
+          : undefined
         const style: CSSProperties = body.isStar
-          ? {}
+          ? (starStyle ?? {})
           : ({
               '--orbit-radius': `${body.radiusCqw}cqw`,
               '--orbit-period': `${body.periodSec}s`,
@@ -231,6 +252,8 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
             type="button"
             data-planet-id={id}
             data-archetype={body.isStar ? 'star' : body.archetype}
+            data-theme={body.isStar ? body.starTheme : body.theme}
+            data-pinned={Boolean(target.pinned)}
             data-active={isActive}
             data-over={dragging && over === id}
             className={body.isStar ? 'world sun' : 'world moon'}
@@ -275,6 +298,7 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
               {!body.isStar && body.hasRing && <span className="ring ring-front" />}
             </span>
             <span className="caption">
+              {target.pinned && <span className="pin-dot" aria-label="已置顶" title="已置顶">★</span>}
               {name} <small>{counts.get(id) ?? 0}</small>
             </span>
           </button>

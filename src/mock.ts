@@ -1,31 +1,436 @@
-﻿const targets = [
-  ['main', '主星球'], ['work', '办公'], ['tools', '工具'], ['media', '影音'], ['files', '文件'],
-].map(([id, name]) => ({ id, name }))
+﻿import type {
+  DesktopItem,
+  PickMode,
+  PinKind,
+  Target,
+  TargetPatch,
+  TargetRole,
+  Workspace,
+} from './native/types'
 
-const examples = [
-  ['项目资料', 'folder'], ['设计草稿.png', 'file'], ['浏览器', 'shortcut', 'public'],
-  ['会议记录.docx', 'file'], ['照片', 'folder'], ['播放列表', 'shortcut'],
-  ['预算.xlsx', 'file'], ['项目资料', 'folder', 'public'], ['Readme.txt', 'file'],
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/
+const THEME_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/
+const MAX_TARGET_NAME_LENGTH = 24
+const MAX_TARGETS = 64
+
+function makeError(code: string, message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string }
+  err.code = code
+  return err
+}
+
+function createInitialTargets(): Target[] {
+  return [
+    { id: 'main', name: '主星球', role: 'main', parentId: null, order: 0, pinned: true },
+    { id: 'work', name: '办公', role: 'satellite', parentId: 'main', order: 0, orbitIndex: 0 },
+    { id: 'tools', name: '工具', role: 'satellite', parentId: 'main', order: 1, orbitIndex: 1 },
+    { id: 'media', name: '影音', role: 'satellite', parentId: 'main', order: 2, orbitIndex: 2 },
+    { id: 'files', name: '文件', role: 'satellite', parentId: 'main', order: 3, orbitIndex: 3 },
+  ]
+}
+
+const inboxExamples = [
+  ['项目资料', 'folder', 'user'],
+  ['设计草稿.png', 'file', 'user'],
+  ['浏览器', 'shortcut', 'public'],
+  ['会议记录.docx', 'file', 'user'],
+  ['照片', 'folder', 'user'],
+  ['播放列表', 'shortcut', 'user'],
+  ['预算.xlsx', 'file', 'user'],
+  ['项目资料', 'folder', 'public'],
+  ['Readme.txt', 'file', 'user'],
 ] as const
 
-let items = examples.map(([name, kind, source = 'user'], i) => ({
-  id: 'demo-' + i, name, kind, source, iconUrl: null, targetId: null as string | null,
-}))
+const externalSamples = [
+  { name: '季度路线图.pptx', kind: 'file' as const, pinyinKeys: ['jiduluxiantu', 'jdlxt'] },
+  { name: '素材库', kind: 'folder' as const, pinyinKeys: ['sucaiku', 'sck'] },
+  { name: '设计规范.pdf', kind: 'file' as const, pinyinKeys: ['shejiguifan', 'sjgf'] },
+  { name: '发布脚本.ps1', kind: 'file' as const, pinyinKeys: ['fabujiaoben', 'fbjb'] },
+]
 
-export async function getWorkspace() {
-  return { items, targets }
+function createInitialItems(): DesktopItem[] {
+  const inbox: DesktopItem[] = inboxExamples.map(([name, kind, source], i) => ({
+    id: 'demo-' + i,
+    name,
+    kind,
+    source,
+    iconUrl: null,
+    targetId: null,
+  }))
+
+  const m2Extras: DesktopItem[] = [
+    {
+      id: 'demo-uwp-store',
+      name: 'Microsoft Store',
+      kind: 'shortcut',
+      source: 'user',
+      iconUrl: null,
+      targetId: 'tools',
+      pinned: true,
+      pinOrder: 1,
+      pinyinKeys: ['weiruanshangdian', 'wrsd', 'store'],
+    },
+    {
+      id: 'demo-ext-0',
+      name: '外部归档手册.pdf',
+      kind: 'file',
+      source: 'external',
+      iconUrl: null,
+      targetId: 'files',
+      pinned: true,
+      pinOrder: 2,
+      pinyinKeys: ['waibuguidangshouce', 'wbgdsc'],
+    },
+    {
+      id: 'demo-ext-missing',
+      name: '旧版合同备份.docx',
+      kind: 'file',
+      source: 'external',
+      iconUrl: null,
+      targetId: 'files',
+      missing: true,
+      pinyinKeys: ['jiubanhetongbeifen', 'jbhtbf'],
+    },
+  ]
+
+  return [...inbox, ...m2Extras]
 }
 
-export async function assignItem(itemId: string, targetId: string | null) {
-  if (!items.some(item => item.id === itemId)) throw Error('条目已失效')
-  if (targetId !== null && !targets.some(t => t.id === targetId)) throw Error('目标已失效')
-  items = items.map(item => item.id === itemId ? { ...item, targetId } : item)
-  return getWorkspace()
+let targets: Target[] = createInitialTargets()
+let items: DesktopItem[] = createInitialItems()
+let nextTargetSeq = 1
+let nextExternalSeq = 1
+let nextPinOrder = 10
+
+function cloneWorkspace(): Workspace {
+  return {
+    schemaVersion: 2,
+    targets: targets.map(t => ({ ...t })),
+    items: items.map(item => ({
+      ...item,
+      pinyinKeys: item.pinyinKeys ? [...item.pinyinKeys] : undefined,
+    })),
+  }
 }
 
-export async function launchItem(itemId: string) {
-  if (!items.some(item => item.id === itemId)) throw Error('条目已失效')
+function resolveRole(target: Target): TargetRole {
+  return target.role ?? (target.id === 'main' ? 'main' : 'satellite')
 }
 
-export async function onDesktopChanged() { return () => {} }
-export async function onWindowVisibilityChanged() { return () => {} }
+function resolveParentId(target: Target): string | null {
+  if (resolveRole(target) === 'main') return null
+  return target.parentId ?? 'main'
+}
+
+function validateName(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.length > MAX_TARGET_NAME_LENGTH) {
+    throw makeError('INVALID_ARGUMENT', '名称长度需在 1 到 24 个字符之间')
+  }
+  if (CONTROL_CHAR_PATTERN.test(trimmed)) {
+    throw makeError('INVALID_ARGUMENT', '名称不能包含控制字符')
+  }
+  return trimmed
+}
+
+export function resetMockWorkspace() {
+  targets = createInitialTargets()
+  items = createInitialItems()
+  nextTargetSeq = 1
+  nextExternalSeq = 1
+  nextPinOrder = 10
+}
+
+export async function getWorkspace(): Promise<Workspace> {
+  return cloneWorkspace()
+}
+
+export async function assignItem(itemId: string, targetId: string | null): Promise<Workspace> {
+  if (!items.some(item => item.id === itemId)) {
+    throw makeError('ITEM_NOT_FOUND', '条目已失效')
+  }
+  if (targetId !== null && !targets.some(t => t.id === targetId)) {
+    throw makeError('TARGET_NOT_FOUND', '目标已失效')
+  }
+  items = items.map(item => (item.id === itemId ? { ...item, targetId } : item))
+  return cloneWorkspace()
+}
+
+export async function launchItem(itemId: string): Promise<void> {
+  const item = items.find(entry => entry.id === itemId)
+  if (!item) {
+    throw makeError('ITEM_NOT_FOUND', '条目已失效')
+  }
+  if (item.missing) {
+    throw makeError('ITEM_NOT_FOUND', '外部原件已失联，无法启动')
+  }
+}
+
+export async function createTarget(
+  name: string,
+  role: TargetRole,
+  parentId?: string | null,
+): Promise<Workspace> {
+  if (targets.length >= MAX_TARGETS) {
+    throw makeError('TARGET_LIMIT_EXCEEDED', '星球数量已达上限')
+  }
+  const cleanName = validateName(name)
+  if (role !== 'main' && role !== 'satellite') {
+    throw makeError('INVALID_ARGUMENT', '无效的星球类型')
+  }
+
+  let resolvedParent: string | null = null
+  if (role === 'satellite') {
+    const candidate = parentId ?? targets.find(t => resolveRole(t) === 'main')?.id ?? null
+    const parent = targets.find(t => t.id === candidate && resolveRole(t) === 'main')
+    if (!parent) {
+      throw makeError('TARGET_NOT_FOUND', '所属主星球不存在')
+    }
+    resolvedParent = parent.id
+  }
+
+  const siblings = targets.filter(t => resolveParentId(t) === resolvedParent)
+  const maxOrder = siblings.reduce((max, t, idx) => Math.max(max, t.order ?? idx), -1)
+  const id = `${role === 'main' ? 'star' : 'sat'}-${nextTargetSeq++}`
+
+  const created: Target = {
+    id,
+    name: cleanName,
+    role,
+    parentId: resolvedParent,
+    order: maxOrder + 1,
+    pinned: false,
+  }
+  targets = [...targets, created]
+  return cloneWorkspace()
+}
+
+export async function updateTarget(targetId: string, patch: TargetPatch): Promise<Workspace> {
+  const existing = targets.find(t => t.id === targetId)
+  if (!existing) {
+    throw makeError('TARGET_NOT_FOUND', '目标星球不存在')
+  }
+
+  const updated: Target = { ...existing }
+  if (patch.name !== undefined) {
+    updated.name = validateName(patch.name)
+  }
+  if (patch.parentId !== undefined) {
+    if (patch.parentId === targetId) {
+      throw makeError('INVALID_ARGUMENT', '星球不能将自身设为父级')
+    }
+    if (resolveRole(existing) === 'main') {
+      if (patch.parentId !== null) {
+        throw makeError('INVALID_ARGUMENT', '主星球不能归属于其他星球')
+      }
+      updated.parentId = null
+    } else {
+      if (patch.parentId === null) {
+        throw makeError('INVALID_ARGUMENT', '卫星必须归属于主星球')
+      }
+      const parent = targets.find(t => t.id === patch.parentId)
+      if (!parent) {
+        throw makeError('TARGET_NOT_FOUND', '所属主星球不存在')
+      }
+      if (resolveRole(parent) !== 'main') {
+        throw makeError('INVALID_ARGUMENT', '父级目标必须为主星球')
+      }
+      updated.parentId = parent.id
+    }
+  }
+  if (patch.order !== undefined) {
+    if (!Number.isInteger(patch.order) || patch.order < 0) {
+      throw makeError('INVALID_ARGUMENT', '排序权重必须为非负整数')
+    }
+    updated.order = patch.order
+  }
+  if (patch.orbitIndex !== undefined) {
+    if (patch.orbitIndex === null) {
+      delete updated.orbitIndex
+    } else {
+      if (!Number.isInteger(patch.orbitIndex) || patch.orbitIndex < 0 || patch.orbitIndex > 15) {
+        throw makeError('INVALID_ARGUMENT', '轨道序号必须为 0..15 的整数')
+      }
+      updated.orbitIndex = patch.orbitIndex
+    }
+  }
+  if (patch.orbitRadius !== undefined) {
+    if (patch.orbitRadius === null) {
+      delete updated.orbitRadius
+    } else {
+      if (!Number.isFinite(patch.orbitRadius) || patch.orbitRadius < 0.5 || patch.orbitRadius > 2.0) {
+        throw makeError('INVALID_ARGUMENT', '轨道半径倍率需在 0.5 到 2.0 之间')
+      }
+      updated.orbitRadius = patch.orbitRadius
+    }
+  }
+  if (patch.orbitSpeed !== undefined) {
+    if (patch.orbitSpeed === null) {
+      delete updated.orbitSpeed
+    } else {
+      if (!Number.isFinite(patch.orbitSpeed) || patch.orbitSpeed < 0.25 || patch.orbitSpeed > 4.0) {
+        throw makeError('INVALID_ARGUMENT', '公转速度倍率需在 0.25 到 4.0 之间')
+      }
+      updated.orbitSpeed = patch.orbitSpeed
+    }
+  }
+  if (patch.planetTheme !== undefined) {
+    if (patch.planetTheme === null) {
+      delete updated.planetTheme
+    } else {
+      const cleanTheme = patch.planetTheme.trim()
+      if (!THEME_PATTERN.test(cleanTheme)) {
+        throw makeError('INVALID_ARGUMENT', '星球主题无效')
+      }
+      updated.planetTheme = cleanTheme
+    }
+  }
+
+  targets = targets.map(t => (t.id === targetId ? updated : t))
+  return cloneWorkspace()
+}
+
+export async function deleteTarget(
+  targetId: string,
+  reassignToTargetId: string | null,
+): Promise<Workspace> {
+  const target = targets.find(t => t.id === targetId)
+  if (!target) {
+    throw makeError('TARGET_NOT_FOUND', '目标星球不存在')
+  }
+
+  const role = resolveRole(target)
+  const mainTargets = targets.filter(t => resolveRole(t) === 'main')
+  if (role === 'main' && mainTargets.length <= 1) {
+    throw makeError('TARGET_PROTECTED', '至少需要保留一个主星球')
+  }
+
+  if (reassignToTargetId === targetId) {
+    throw makeError('INVALID_ARGUMENT', '回退目标不能是被删除的星球')
+  }
+  if (reassignToTargetId !== null && !targets.some(t => t.id === reassignToTargetId)) {
+    throw makeError('TARGET_NOT_FOUND', '回退目标不存在')
+  }
+
+  const fallbackMainId =
+    role === 'main' ? mainTargets.find(t => t.id !== targetId)?.id ?? null : null
+
+  targets = targets
+    .filter(t => t.id !== targetId)
+    .map(t => {
+      if (role === 'main' && resolveRole(t) === 'satellite' && resolveParentId(t) === targetId) {
+        return { ...t, parentId: fallbackMainId }
+      }
+      return t
+    })
+
+  items = items.map(item =>
+    item.targetId === targetId ? { ...item, targetId: reassignToTargetId } : item,
+  )
+
+  return cloneWorkspace()
+}
+
+export async function reorderTargets(orderedIds: string[]): Promise<Workspace> {
+  if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
+    throw makeError('INVALID_ARGUMENT', '排序列表不能为空')
+  }
+
+  const byId = new Map(targets.map(t => [t.id, t]))
+  const resolved: Target[] = []
+  const seen = new Set<string>()
+  for (const id of orderedIds) {
+    if (seen.has(id)) {
+      throw makeError('INVALID_ARGUMENT', '排序列表存在重复星球')
+    }
+    seen.add(id)
+    const found = byId.get(id)
+    if (!found) {
+      throw makeError('TARGET_NOT_FOUND', '排序列表包含不存在的星球')
+    }
+    resolved.push(found)
+  }
+
+  const firstParent = resolveParentId(resolved[0])
+  const firstRole = resolveRole(resolved[0])
+  if (resolved.some(t => resolveParentId(t) !== firstParent || resolveRole(t) !== firstRole)) {
+    throw makeError('INVALID_ARGUMENT', '仅支持对同一层级星球排序')
+  }
+
+  const orderMap = new Map(orderedIds.map((id, idx) => [id, idx]))
+  targets = targets.map(t => (orderMap.has(t.id) ? { ...t, order: orderMap.get(t.id) } : t))
+  return cloneWorkspace()
+}
+
+export async function setPinned(kind: PinKind, id: string, pinned: boolean): Promise<Workspace> {
+  if (kind === 'target') {
+    if (!targets.some(t => t.id === id)) {
+      throw makeError('TARGET_NOT_FOUND', '目标星球不存在')
+    }
+    targets = targets.map(t => (t.id === id ? { ...t, pinned } : t))
+    return cloneWorkspace()
+  }
+
+  if (kind === 'item') {
+    if (!items.some(i => i.id === id)) {
+      throw makeError('ITEM_NOT_FOUND', '条目已失效')
+    }
+    const order = pinned ? nextPinOrder++ : undefined
+    items = items.map(i => (i.id === id ? { ...i, pinned, pinOrder: order } : i))
+    return cloneWorkspace()
+  }
+
+  throw makeError('INVALID_ARGUMENT', '无效的置顶类型')
+}
+
+export async function pickExternalItems(
+  targetId: string | null,
+  mode?: PickMode,
+): Promise<Workspace> {
+  if (targetId !== null && !targets.some(t => t.id === targetId)) {
+    throw makeError('TARGET_NOT_FOUND', '目标星球不存在')
+  }
+  if (mode !== undefined && mode !== 'file' && mode !== 'folder') {
+    throw makeError('INVALID_ARGUMENT', '无效的选择模式')
+  }
+  const pool = mode
+    ? externalSamples.filter(entry => entry.kind === mode)
+    : externalSamples
+  const list = pool.length > 0 ? pool : externalSamples
+  const sample = list[(nextExternalSeq - 1) % list.length]
+  const id = `demo-ext-picked-${nextExternalSeq++}`
+  const suffix = nextExternalSeq > externalSamples.length + 1 ? ` (${nextExternalSeq - 1})` : ''
+  const added: DesktopItem = {
+    id,
+    name: `${sample.name}${suffix}`,
+    kind: sample.kind,
+    source: 'external',
+    iconUrl: null,
+    targetId,
+    pinned: false,
+    missing: false,
+    pinyinKeys: [...sample.pinyinKeys],
+  }
+  items = [...items, added]
+  return cloneWorkspace()
+}
+
+export async function removeExternalItem(itemId: string): Promise<Workspace> {
+  const existing = items.find(i => i.id === itemId)
+  if (!existing) {
+    throw makeError('ITEM_NOT_FOUND', '条目已失效')
+  }
+  if (existing.source !== 'external') {
+    throw makeError('INVALID_ARGUMENT', '仅支持移除外部引用条目')
+  }
+  items = items.filter(i => i.id !== itemId)
+  return cloneWorkspace()
+}
+
+export async function onDesktopChanged() {
+  return () => {}
+}
+
+export async function onWindowVisibilityChanged() {
+  return () => {}
+}

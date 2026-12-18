@@ -1,4 +1,15 @@
-export { assignItem, getWorkspace, launchItem } from './commands';
+export {
+  assignItem,
+  createTarget,
+  deleteTarget,
+  getWorkspace,
+  launchItem,
+  pickExternalItems,
+  removeExternalItem,
+  reorderTargets,
+  setPinned,
+  updateTarget,
+} from './commands';
 export { onDesktopChanged, onWindowVisibilityChanged } from './events';
 export {
   NativeAdapterError,
@@ -19,12 +30,16 @@ export {
   type DesktopItemSource,
   type NativeAdapterErrorCode,
   type NativeErrorSource,
+  type PickMode,
+  type PinKind,
   type PyWebviewApi,
   type PyWebviewEnvelope,
   type PyWebviewErrorEnvelope,
   type PyWebviewNamespace,
   type PyWebviewSuccessEnvelope,
   type Target,
+  type TargetPatch,
+  type TargetRole,
   type UnlistenFn,
   type WindowVisibilityChanged,
   type Workspace,

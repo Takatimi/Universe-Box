@@ -1,9 +1,25 @@
 import { waitForPyWebviewApi } from './bridge';
 import { NativeAdapterError, normalizeNativeError } from './errors';
-import { NATIVE_COMMANDS, type PyWebviewApi, type Workspace } from './types';
+import {
+  NATIVE_COMMANDS,
+  type PickMode,
+  type PinKind,
+  type PyWebviewApi,
+  type TargetPatch,
+  type TargetRole,
+  type Workspace,
+} from './types';
 import {
   assertValidItemId,
+  assertValidNonEmptyTargetId,
+  assertValidOrderedIds,
+  assertValidPickMode,
+  assertValidPinKind,
+  assertValidPinned,
   assertValidTargetId,
+  assertValidTargetName,
+  assertValidTargetPatch,
+  assertValidTargetRole,
   unwrapEnvelope,
   validateLaunchResult,
   validateWorkspace,
@@ -57,4 +73,94 @@ export async function launchItem(itemId: string): Promise<void> {
 
   const data = await invokePyWebviewMethod(command, itemId);
   validateLaunchResult(data, command);
+}
+
+export async function createTarget(
+  name: string,
+  role: TargetRole,
+  parentId?: string | null,
+): Promise<Workspace> {
+  const command = NATIVE_COMMANDS.CREATE_TARGET;
+  const trimmedName = assertValidTargetName(name, command);
+  assertValidTargetRole(role, command);
+  if (parentId !== undefined) {
+    assertValidTargetId(parentId, command);
+  }
+
+  const data =
+    parentId === undefined
+      ? await invokePyWebviewMethod(command, trimmedName, role)
+      : await invokePyWebviewMethod(command, trimmedName, role, parentId);
+  return validateWorkspace(data, command);
+}
+
+export async function updateTarget(
+  targetId: string,
+  patch: TargetPatch,
+): Promise<Workspace> {
+  const command = NATIVE_COMMANDS.UPDATE_TARGET;
+  assertValidNonEmptyTargetId(targetId, command);
+  const sanitizedPatch = assertValidTargetPatch(patch, command);
+
+  const data = await invokePyWebviewMethod(command, targetId, sanitizedPatch);
+  return validateWorkspace(data, command);
+}
+
+export async function deleteTarget(
+  targetId: string,
+  reassignToTargetId: string | null,
+): Promise<Workspace> {
+  const command = NATIVE_COMMANDS.DELETE_TARGET;
+  assertValidNonEmptyTargetId(targetId, command);
+  assertValidTargetId(reassignToTargetId, command);
+
+  const data = await invokePyWebviewMethod(command, targetId, reassignToTargetId);
+  return validateWorkspace(data, command);
+}
+
+export async function reorderTargets(orderedIds: string[]): Promise<Workspace> {
+  const command = NATIVE_COMMANDS.REORDER_TARGETS;
+  assertValidOrderedIds(orderedIds, command);
+
+  const data = await invokePyWebviewMethod(command, orderedIds);
+  return validateWorkspace(data, command);
+}
+
+export async function setPinned(
+  kind: PinKind,
+  id: string,
+  pinned: boolean,
+): Promise<Workspace> {
+  const command = NATIVE_COMMANDS.SET_PINNED;
+  assertValidPinKind(kind, command);
+  assertValidItemId(id, command);
+  assertValidPinned(pinned, command);
+
+  const data = await invokePyWebviewMethod(command, kind, id, pinned);
+  return validateWorkspace(data, command);
+}
+
+export async function pickExternalItems(
+  targetId: string | null,
+  mode?: PickMode,
+): Promise<Workspace> {
+  const command = NATIVE_COMMANDS.PICK_EXTERNAL_ITEMS;
+  assertValidTargetId(targetId, command);
+  if (mode !== undefined) {
+    assertValidPickMode(mode, command);
+  }
+
+  const data =
+    mode === undefined
+      ? await invokePyWebviewMethod(command, targetId)
+      : await invokePyWebviewMethod(command, targetId, mode);
+  return validateWorkspace(data, command);
+}
+
+export async function removeExternalItem(itemId: string): Promise<Workspace> {
+  const command = NATIVE_COMMANDS.REMOVE_EXTERNAL_ITEM;
+  assertValidItemId(itemId, command);
+
+  const data = await invokePyWebviewMethod(command, itemId);
+  return validateWorkspace(data, command);
 }

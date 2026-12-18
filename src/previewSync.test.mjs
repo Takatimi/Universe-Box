@@ -29,6 +29,12 @@ test('REG-M1-03: preview/preview.html is self-contained and synced with multi-or
   assert.ok(html.includes('pagehide'), 'preview must include pagehide pause listener')
   assert.ok(html.includes('max-width:680px') || html.includes('max-width: 680px'), 'preview must include <=680px responsive rules')
 
+  // Must reflect M2 features (multi-star switcher, search palette, missing external badge, config panel)
+  assert.ok(html.includes('star-switcher'), 'preview must include M2 multi-star switcher')
+  assert.ok(html.includes('palette-card'), 'preview must include M2 offline pinyin search palette')
+  assert.ok(html.includes('missing-badge'), 'preview must include M2 missing external item badge')
+  assert.ok(html.includes('config-panel'), 'preview must include M2 planet config panel')
+
   // Must not contain the obsolete single-ring preview CSS
   assert.ok(!html.includes('border:1px solid #81d9ff38'), 'preview must not contain stale single-ring CSS')
 
@@ -39,9 +45,10 @@ test('REG-M1-03: preview/preview.html is self-contained and synced with multi-or
     const jsMatch = distHtml.match(/<script[^>]+type="module"[^>]+src="([^"]+)"/i)
     assert.ok(cssMatch && jsMatch, 'dist/index.html must reference built CSS and JS')
 
-    const cssText = readFileSync(path.resolve(rootDir, 'dist', cssMatch[1]), 'utf8').trim()
-    const jsText = readFileSync(path.resolve(rootDir, 'dist', jsMatch[1]), 'utf8').trim()
-    assert.ok(html.includes(cssText), 'preview/preview.html CSS must match latest dist/ CSS')
-    assert.ok(html.includes(jsText), 'preview/preview.html JS must match latest dist/ JS')
+    const normalizedHtml = html.replace(/\r\n/g, '\n')
+    const cssText = readFileSync(path.resolve(rootDir, 'dist', cssMatch[1]), 'utf8').replace(/\r\n/g, '\n').trim()
+    const jsText = readFileSync(path.resolve(rootDir, 'dist', jsMatch[1]), 'utf8').replace(/\r\n/g, '\n').trim()
+    assert.ok(normalizedHtml.includes(cssText), 'preview/preview.html CSS must match latest dist/ CSS')
+    assert.ok(normalizedHtml.includes(jsText), 'preview/preview.html JS must match latest dist/ JS')
   }
 })
