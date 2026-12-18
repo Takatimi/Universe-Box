@@ -1,4 +1,4 @@
-﻿from http.client import HTTPConnection
+from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -28,6 +28,21 @@ class Bridge(unittest.TestCase):
         result = api.launch_item("id")
         self.assertNotIn("secret", str(result))
         self.assertEqual(result["error"]["code"], "ACCESS_DENIED")
+
+    def test_surface_and_invalid_arguments(self):
+        desktop = Mock()
+        api = Api(desktop, lambda: True, Mock(), Event())
+        self.assertEqual({k for k in dir(api) if not k.startswith("_")},
+                         {"get_workspace", "assign_item", "launch_item"})
+        for method, args in [(api.get_workspace, ("extra",)), (api.assign_item, ()),
+                             (api.assign_item, ("a",)), (api.assign_item, ("a", "b", 1)),
+                             (api.assign_item, (None, 123)), (api.assign_item, ("a", {})),
+                             (api.launch_item, ()), (api.launch_item, ({},)),
+                             (api.launch_item, ("a", "b"))]:
+            result = method(*args)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error"]["code"], "INVALID_ARGUMENT")
+        self.assertFalse(desktop.mock_calls)
 
     def test_events(self):
         queue = Debounce()
