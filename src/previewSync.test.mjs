@@ -29,6 +29,12 @@ test('REG-M1-03: preview/preview.html is self-contained and synced with multi-or
   assert.ok(html.includes('pagehide'), 'preview must include pagehide pause listener')
   assert.ok(html.includes('max-width:680px') || html.includes('max-width: 680px'), 'preview must include <=680px responsive rules')
 
+  // Must reflect M2 features (multi-star switcher, search palette, missing external badge, config panel)
+  assert.ok(html.includes('star-switcher'), 'preview must include M2 multi-star switcher')
+  assert.ok(html.includes('palette-card'), 'preview must include M2 offline pinyin search palette')
+  assert.ok(html.includes('missing-badge'), 'preview must include M2 missing external item badge')
+  assert.ok(html.includes('config-panel'), 'preview must include M2 planet config panel')
+
   // Must not contain the obsolete single-ring preview CSS
   assert.ok(!html.includes('border:1px solid #81d9ff38'), 'preview must not contain stale single-ring CSS')
 

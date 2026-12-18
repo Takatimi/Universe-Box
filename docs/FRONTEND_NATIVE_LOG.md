@@ -120,3 +120,26 @@
   - 残留依赖核查：`Select-String -Path "src\native\*.ts" -Pattern "@tauri-apps"` 结果为 `0` 处命中。
   - 类型检查说明：因本机未全局安装 `tsc`、当前基线分支无 `package.json`/`node_modules`，且遵循严格离线指令已清理临时下载的 `typescript`，未运行 `tsc --noEmit`；已通过 Node `v24.18.1` 内置 TypeScript 语法剥离执行全部 6 个 `.ts` 模块并人工逐文件核对 `strict` / `verbatimModuleSyntax` 兼容性，合入前端脚手架后可直接由项目内 `tsc --noEmit` 复核。
 
+
+---
+
+## 4. M2 全功能与纯离线拼音搜索升级（`Takatimi/m2-frontend`）
+
+- **基线提交**：`ceb07b1`（`master` M1 签收基线）
+- **权威契约对齐**：`bc9a189:docs/CONTRACT.md`（与联调后端 `Takatimi/butterflyfish @ 1f1486e` 100% 一致）
+- **离线依赖策略**：零新增外部依赖，复用主仓已有 `node_modules`，未执行任何联网安装。
+
+### 4.1 交付摘要
+1. **原生适配层与离线 Mock（`src/native/*`、`src/mock.ts`）**：
+   - 扩展 7 个 M2 位置参数桥接方法：`create_target(name, role, parentId?)`、`update_target(targetId, patch)`（支持 `null` 清除自定义项、`orbitIndex` 0..15、`orbitRadius` 0.5..2.0、`orbitSpeed` 0.25..4.0、`planetTheme` `[a-zA-Z0-9_-]{1,32}`）、`delete_target(targetId, reassignToTargetId)`、`reorder_targets(orderedIds)`、`set_pinned(kind, id, pinned)`、`pick_external_items(targetId, mode?)`、`remove_external_item(itemId)`。
+   - 放行 `DesktopItem.source = "external"`、失联标记 `missing: true`、可选 `pinyinKeys`、M2 错误码（`TARGET_LIMIT_EXCEEDED` / `TARGET_PROTECTED` / `DUPLICATE_ITEM` / `UNSUPPORTED_FILE`）及托盘 `window-visibility-changed` 事件。
+   - 离线 Mock 完整覆盖全部 M2 交互与边界约束（含 `MAX_TARGETS = 64`、末主星球保护、失联条目 `ITEM_NOT_FOUND`、外部文件/文件夹选取与移除）。
+2. **多主星球树形模型与视口安全轨道钳制（`src/workspaceModel.ts`、`src/orbitLayout.ts`、`src/Orbit.tsx`、`src/orbit.css`）**：
+   - 实现主星球切换、卫星层级挂载、同层排序与稳定置顶排序（目标：`pinned desc -> order asc -> id`；条目：`pinned desc -> pinOrder asc -> name.toLowerCase() -> source`）。
+   - 支持 8 种卫星深空主题与 4 种恒星主题；前端对 `orbitIndex`、`orbitRadius`（±0.25cqw 轨道安全带 + `[18.75, 44.45]cqw`）、`orbitSpeed`（`0.5x..2.0x` 且同轨多星自动同步周期防追尾碰撞）进行严格钳制，确保 4 轨防碰撞与 `<=680px` 零溢出。
+3. **外部引用与失联管理 + 纯离线拼音即时搜索（`src/pinyinSearch.ts`、`src/SearchPalette.tsx`、`src/PlanetConfigPanel.tsx`、`src/main.tsx`、`src/style.css`）**：
+   - 零外部依赖纯离线 TS 拼音引擎（内置中文全拼/首字母/多音字/模糊子序列检索，并自动合并后端 `pinyinKeys`）。
+   - 全局搜索浮层支持 `Ctrl+K` / `/` 呼出、方向键导航、`Esc` 关闭，支持直接启动或一键定位到所属主星球/卫星。
+   - 外部引用提供“外部文件”与“外部目录”入口（适配 `mode` 参数及 `DUPLICATE_ITEM` 友好提示）；失联条目灰显并支持一键 `remove_external_item` 清理。
+4. **预览同步与全量回归测试**：
+   - 已运行 `npx tsc --noEmit`、`npm run build`、`node scripts/build-preview.mjs` 同步 `preview/preview.html`，全量 `node --test src/*.test.mjs` 33/33 通过。
