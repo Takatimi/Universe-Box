@@ -110,3 +110,13 @@
 - **未触及项**：仓库源码、`docs/` 日志及系统/全局 npm 缓存均未受影响。
 - **剩余项**：该外部临时目录中仅保留 6 个零外部依赖的本地 Node 24 测试脚本（`mock-loader.mjs`、`test-*.mjs`），无任何已下载第三方依赖残留。
 
+### 3.6 公共入口导出与全量离线验收（`index.ts`）
+
+- **实现内容**：
+  - `src/native/index.ts` 保持对 UI 的公共导出完全不变：`getWorkspace`、`assignItem`、`launchItem`、`onDesktopChanged`、`onWindowVisibilityChanged`、`Workspace`、`DesktopItem`、`Target`、`AppError`、`AppErrorCode`、`DesktopChanged`、`WindowVisibilityChanged`、`UnlistenFn`，并导出错误工具（`NativeAdapterError`、`isAppError`、`isNativeAdapterError`、`isPyWebviewRuntime`）与协议常量（`NATIVE_COMMANDS`、`NATIVE_EVENTS`、`PYWEBVIEW_READY_EVENT`）。
+- **离线自测与验证**：
+  - 全量单测命令：`node --test "<scratch>\test-core.mjs" "<scratch>\test-bridge.mjs" "<scratch>\test-commands.mjs" "<scratch>\test-events.mjs" "<scratch>\test-index.mjs"`
+  - 结果：`18/18` 全部通过（涵盖 `pywebviewready` 竞态与超时、位置参数调用、信封解包与路径脱敏、DTO 契约校验、`window` `CustomEvent` 投递与幂等解绑、以及 `index.ts` 端到端全链路）。
+  - 残留依赖核查：`Select-String -Path "src\native\*.ts" -Pattern "@tauri-apps"` 结果为 `0` 处命中。
+  - 类型检查说明：因本机未全局安装 `tsc`、当前基线分支无 `package.json`/`node_modules`，且遵循严格离线指令已清理临时下载的 `typescript`，未运行 `tsc --noEmit`；已通过 Node `v24.18.1` 内置 TypeScript 语法剥离执行全部 6 个 `.ts` 模块并人工逐文件核对 `strict` / `verbatimModuleSyntax` 兼容性，合入前端脚手架后可直接由项目内 `tsc --noEmit` 复核。
+
