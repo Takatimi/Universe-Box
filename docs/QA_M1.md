@@ -288,3 +288,159 @@
 3. **WebView2 外部导航与跨源隔离（`QA-M1-24`~`QA-M1-26`）**：拖入本地 HTML/图片/外链、`window.open`、`target="_blank"`、非本源页面探测 `window.pywebview.api` 全部被拦截。
 4. **隐藏停动与 CPU 实测（`QA-M1-27`~`QA-M1-28`）**：实测最小化、隐藏到托盘、失焦与恢复时的 `CustomEvent.detail` 与 `document.visibilityState` 联动，以及隐藏后渲染进程 CPU 趋近 0%。
 5. **Python 宿主文件安全端到端回归（`QA-M1-29`~`QA-M1-32`）**：在隔离模拟桌面目录端到端验证双桌面同名项图标缓存隔离、损坏/失效 `.lnk`、TOCTOU Junction 替换拦截、含 `&`/`|`/`%`/空格/`-` 特殊字符文件名安全启动，以及 `assignments.json` 原子写入被杀软短暂锁定时的重试与损坏恢复。
+
+
+---
+
+## 6. M1 独立回归报告与验收清单（2026-12-18 离线实测）
+
+> **回归性质**：在独立 QA 分支 `Takatimi/qa-m1` 上保持 `28b95cb` 与 `1b560c3` 历史完整，全程严格离线（零下载/零安装）、零修改产品代码、零触碰真实桌面与浏览器、不执行 `git push`。所有针对 `master`（`9853a4f`）与 `Takatimi/planet-orbits`（`7e0791c`）的动态回归均通过 `git archive --format=zip` 导出至 `$env:TEMP` 独立临时目录执行并在测试结束后自动清理。  
+> **独立 QA 自动化测试**：[tests/qa/test_m1_security_and_bridge.py](../tests/qa/test_m1_security_and_bridge.py)（仅使用 Python 3.12 标准库 + `$env:TEMP` 自动清理）。
+
+### 6.1 目标版本核查（本地 Git 离线只读）
+
+| 分支 / 引用 | Short SHA | 标题摘要 | 文件数 | 状态说明 |
+|---|---|---|---|---|
+| `master`（同 `Takatimi/backend-m1-m2`） | `9853a4f` | `fix: validate built favicon and refresh only the matching app shortcut` | 51 | 本地对象库完整；含 Python 宿主（`backend/`）、单环版前端（`src/Orbit.tsx`）、原生适配层（`src/native/`）、自包含离线预览（`preview/preview.html`）与 18 项单元测试（`tests/`） |
+| `Takatimi/planet-orbits` | `7e0791c` | `docs: record multi-orbit implementation, visual upgrade, tests, and DTO review` | 56 | 本地对象库完整；基于较早 `master` 衍生，新增多轨道引擎与行星程序化纹理（`src/orbitLayout.ts`、`src/orbitMotion.ts`、`src/planetTexture.ts` 及 3 份 `.test.mjs`），**不含** `9853a4f` 后续的 `preview/preview.html`、`verify_build`、表单图标与 favicon 改动 |
+| `Takatimi/planet-preview-integration` | `708d1e8` | `merge: align Takatimi/planet-orbits (7e0791c) with master (9853a4f)` | 57 | 本地对象库存在；合并了 `7e0791c` 与 `9853a4f`，但 `preview/preview.html` 与 `9853a4f` 完全一致（未按 `7e0791c` 多轨道前端重新构建） |
+| `Takatimi/qa-m1`（当前分支） | `1b560c3` → 本轮提交 | `docs(qa): update M1 QA cases for Python pywebview host` | 3 + QA 测试 | 仅修改/新增 `docs/QA_M1.md` 与 `tests/qa/test_m1_security_and_bridge.py`，未污染任何产品文件 |
+
+**基线自测结果（隔离 `$env:TEMP` 导出目录执行）**：
+- `9853a4f` 原有 Python 单元测试：`python -m unittest discover -s tests -v` → **18/18 passed**（10.254s）。
+- `7e0791c` 原有 Node 单元测试：`node --test src/host.test.mjs src/orbitLayout.test.mjs src/orbitMotion.test.mjs src/planetTexture.test.mjs` → **16/16 passed**（423ms）。
+- 本轮独立 QA 离线回归套件：`python -B -m unittest tests/qa/test_m1_security_and_bridge.py -v`（目标 `9853a4f`）→ **14/14 passed**（1.204s）。
+
+---
+
+### 6.2 五大回归重点审计与实测证据
+
+#### 1. 轨道碰撞与稳定性
+- **多轨道径向间距不足导致周期性必撞（`7e0791c`）**：
+  - `7e0791c:src/orbitLayout.ts:54-57,193-262` 采用纯 `target.id` 哈希独立映射 `radiusCqw ∈ [24, 46.5]`，无全局防碰撞间距分配；`7e0791c:src/orbit.css:40` 定义卫星按钮点击区直径 `clamp(44px, 12.2cqw, 78px) * var(--planet-scale, 1)`，且 `.ring` 宽度达 `215% * 74% ≈ 159%`。
+  - **Node v24.18.1 离线实测输出**（直接导入 `7e0791c:src/orbitLayout.ts`）：
+    - 默认 M1 四卫星径向排序：`files`（`r=24.93cqw, T=43.02s, scale=1.074`）→ `tools`（`r=32.19cqw, T=59.8s, scale=0.897`）→ `work`（`r=39.36cqw, T=89.14s, scale=0.929, ring=true`）→ `media`（`r=45.89cqw, T=112.7s, scale=1.11`）。
+    - 相邻轨距：`files↔tools = 7.26cqw`（按钮半径和 `12.02cqw`）、`tools↔work = 7.17cqw`（半径和 `11.14cqw`）、`work↔media = 6.53cqw`（半径和 `12.44cqw`）。因公转周期互不相同，**所有相邻默认卫星必然周期性合相重叠**（如 `files` 与 `tools` 在 `t = 43.29s` 首次同角合相，球体、点击区与 `.caption` 标签直接重叠）。
+    - 12 颗合成卫星（`sat-1`..`sat-12`）实测：最小轨距低至 **`0.08cqw`**（`sat-6` 与 `sat-8`），**11/11** 对相邻卫星轨距小于 `12.2cqw`。
+- **小视口与极端尺寸溢出/重叠（`7e0791c`）**：
+  - `7e0791c:src/style.css:39-41` 在 `max-width: 680px` 下 `.sky` 高度可压缩至 `340px`，扣除 `48px` header 与 `36px` footer 后 `.stage` 仅 `256px`，`.system` 直径 `82cqh ≈ 210px`（`1cqw = 2.1px`）。此时 `files` 轨道半径 `52.4px`，卫星按钮下限被 `clamp(44px, ...)` 钳制至半径 `23.6px`，而 `.sun` 半径 `26.8px`（叠加 `.star-ring` 与 `.caption`），内轨与恒星边缘间距仅 `2px` 导致标签/光环重叠；外轨 `media` 中心距 `96.4px + 24.4px = 120.8px > 105px`（`.system` 半径），且 `.caption` 位于 `top: 98%`，直接溢出容器并遮挡 `<footer>`。
+- **单环版基线（`9853a4f`）**：`9853a4f:src/Orbit.tsx:58` 将全部卫星均匀放在同一轨道，4 卫星下无合相碰撞，但当卫星数为 0 时计算 `-1 * 360 / 0` 产生 `--phase: -Infinitydeg`（仅作用于 `.sun` 未触发动画，属低危细节问题）。
+
+#### 2. 隐藏停动
+- **`9853a4f`（`master`）前端停动未真正调用 `pause()`**：
+  - `9853a4f:src/Orbit.tsx:29-38` 在 `document.hidden || !visible || dragging || reduced.matches` 时仅设置 `a.playbackRate = 0`，**从未调用 `a.pause()`**，CSSAnimation 仍保持 `playState === 'running'`，存在后台合成器空转隐患（`7e0791c:src/orbitMotion.ts:42-48` 已修复为 `anim.playbackRate = 0; anim.pause()` 并通过 `src/orbitMotion.test.mjs` 验证零 rAF 调度）。
+- **后端轮询线程 `pump()` 缺少异常保护与托盘隐藏实现（`9853a4f` & `7e0791c`）**：
+  - `9853a4f:backend/__main__.py:65-78` 中 `pump()` 通过 `win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd) and win32gui.GetForegroundWindow() == hwnd` 计算 `active` 并 `dispatch(window, "window-visibility-changed", {"visible": active})`；但循环体内**没有任何 `try/except`**，一旦隐藏/最小化/关闭竞态期间 `window.native.Handle.ToInt64()`（WinForms 跨线程访问）或 `window.run_js(...)` 抛出异常，`pump()` 后台线程将直接崩溃退出，导致后续全部可见性与 `desktop-changed` 事件永久中断。
+  - 当前 `backend/__main__.py` **未实现系统托盘（Tray）隐藏与恢复**，关闭窗口直接触发 `stop.set` 退出进程。
+- **前端初始化与双源联动**：`src/main.tsx:59` 非 demo 态初始 `visible: false`（与 `docs/CONTRACT.md:31` “初始按隐藏暂停，后端在首次快照后同步”一致）；`src/Orbit.tsx:164` 合并 `document.hidden || !visible || reduced.matches`，保守停动逻辑闭环完整。
+
+#### 3. 桥接权限
+- **实测通过项（由 `tests/qa/test_m1_security_and_bridge.py` 在 `9853a4f` 动态验证）**：
+  - 白名单暴露：`Api` 公开非下划线属性严格为 `{"get_workspace", "assign_item", "launch_item"}`（`9853a4f:backend/bridge.py:13-55`），内部 `_desktop`/`_trusted`/`_changed`/`_sync`/`_call` 全部私有化。
+  - 位置参数容错：缺参（如 `assign_item(valid_id)`、`launch_item()`）、多参（`get_workspace("extra")`、`assign_item(id, "work", "extra")`）、非法类型（`None`/`int`/`list`/`dict`）100% 返回 `{ok:false, error:{code:"INVALID_ARGUMENT", message:"参数无效"}}`，无 `TypeError` 逃逸。
+  - 错误脱敏：`PermissionError` / `OSError` / `RuntimeError` 均映射为 `MESSAGES` 固定中文文案，不泄露路径、用户名或 traceback。
+  - 导航与本源隔离：`9853a4f:backend/navigation.py:1-35` 与 `backend/__main__.py:35-63,83-86` 启用 `ALLOW_FILE_URLS=False`、`ALLOW_DOWNLOADS=False`、`OPEN_EXTERNAL_LINKS_IN_BROWSER=False`、`AllowExternalDrop=False`，拦截非精确匹配 `Uri`、全部 `FrameNavigationStarting`、`NewWindowRequested` 与默认右键菜单；`backend/ui.py:46-80` 使用 48 位随机 token 前缀 + 严格 `Host` 校验 + CSP（`default-src 'none'; frame-ancestors 'none'`）+ `X-Content-Type-Options: nosniff`。
+- **静态风险项**：`src/native/bridge.ts:12-29` `getReadyApi` 用逻辑或（`||`）判定任一方法存在即视作 ready，而 `src/host.ts:12` 用 `.every(...)` 要求 3 个方法同时存在，两者就绪口径轻微不一致（低危）。
+
+#### 4. 文件安全
+- **实测通过项（`tests/qa/test_m1_security_and_bridge.py` 14/14 通过）**：
+  - 双桌面同名隔离：`user_desktop\Shared.lnk` 与 `public_desktop\Shared.lnk` 生成不同 `id` 与独立 `iconUrl`，归类互不干扰。
+  - `digest()` 规范化：大小写、`\\?\` 前缀及 `\\?\C:\...\sub\..\App.lnk` 变体哈希完全一致，不同 `source` 严格隔离。
+  - Reparse Point / NTFS Junction 与 TOCTOU：`backend/service.py:16,32-36,102-115` 扫描阶段过滤 `FILE_ATTRIBUTE_REPARSE_POINT | HIDDEN | SYSTEM`；`launch_item` 前重验父目录、`digest` 及文件身份五元组 `(st_dev, st_ino, st_mtime_ns, st_size, is_dir)`，实测成功拦截“扫描后替换为 NTFS Junction”与“扫描后篡改文件内容”两类 TOCTOU 攻击（均返回 `ITEM_NOT_FOUND` 且零调用 `shell.open`）。
+  - 命令/路径注入拦截：`../`、绝对路径、URL 协议、UNC 路径、含 `&` 注入串均在 `valid()` 64 位小写 hex 校验前返回 `INVALID_ARGUMENT`；启动采用 `win32api.ShellExecute`（非 `subprocess(..., shell=True)`）。
+  - 拖放不移动源文件与损坏持久化保护：`assign_item` 后源桌面文件 `st_ino`/`st_mtime_ns`/`st_size` 与内容 100% 不变；`assignments.json` 损坏时 `get_workspace()` 返回 `IO_ERROR` 且原损坏文件字节原样保留。
+- **已复现缺陷（P2）**：
+  - **中文 Windows ANSI/GBK 编码 `.url` 文件启动失败**：`9853a4f:backend/windows.py:26-27` 仅支持 UTF-16 BOM 与 `utf-8-sig` 解码 `.url`；实测写入 GBK 编码含中文 `IconFile=C:\桌面\app.ico` 的合法 `.url` 时，`check_url()` 抛出 `UnicodeDecodeError`（`ValueError` 子类），被 `Desktop.launch` 转为 `LAUNCH_FAILED`。
+- **静态风险项**：
+  - **UWP / Store / MSI 广告快捷方式（无 `TargetPath` 的 `.lnk`）被拒启动**：`9853a4f:backend/windows.py:66-67` 依赖 `IShellLink.GetPath(0)` 返回非空本地路径，对现代 UWP/Store 快捷方式将返回空串并触发 `LAUNCH_FAILED`。
+  - **单侧桌面目录异常导致整表扫描失败**：`9853a4f:backend/service.py:76-81` 对 `root.iterdir()` 未做异常隔离，若 `PublicDesktop` 缺失或无权限将导致整个 `get_workspace()` 失败。
+
+#### 5. 预览版本差异（`7e0791c` vs `9853a4f` vs `708d1e8`）
+
+| 对比维度 | `master` (`9853a4f`) | `Takatimi/planet-orbits` (`7e0791c`) | 合并分支 `708d1e8` / 合入风险与行为差异 |
+|---|---|---|---|
+| **目录与前端文件** | 单环版 `src/Orbit.tsx`（79 行）、`src/orbit.css`、含 `preview/preview.html`（425KB 单文件包） | 多轨道引擎 `src/orbitLayout.ts`（270 行）、`src/orbitMotion.ts`（100 行）、`src/planetTexture.ts`（155 行）及 3 份 `.test.mjs`；**无** `preview/preview.html` | `708d1e8` 虽合并了两分支，但 **`preview/preview.html` 与 `9853a4f` 字节级完全相同**（仍为旧单环 UI，未用 `7e0791c` 重新构建），打开本地预览将与源码严重脱节 |
+| **DTO / API 签名 / `src/native/`** | `Workspace`/`DesktopItem`/`Target`/`AppError` 与 `src/native/*`、`src/host.ts`、`src/session.ts`、`src/main.tsx` | **完全一致**（`git diff 9853a4f..7e0791c -- src/native/ src/main.tsx src/host.ts src/session.ts src/mock.ts` 为空） | DTO、事件名、`CustomEvent.detail`、Mock/真实桥接适配层无冲突 |
+| **动画停动逻辑** | `src/Orbit.tsx:29-38` 仅置 `playbackRate = 0`，**不调用 `pause()`**；悬停整片 `.system` 时所有卫星同停 | `src/orbitMotion.ts:42-88` 在 `globalStop || dragging` 时置 `playbackRate = 0` **并调用 `pause()`**；悬停单颗卫星仅对该卫星平滑减速暂停，其余卫星继续公转 | 行为差异显著：`7e0791c` 停动更彻底且支持单星悬停制动，但引入了多轨道合相碰撞问题 |
+| **后端与图标/交付脚本** | 含 `backend/ui.py:verify_build`、`backend/navigation.py:secure_window(form, url, icon_path)`、`index.html` favicon、`scripts/deliver.ps1` 与 `scripts/shortcut.ps1` 图标校验及 `tests/test_icons.py:test_favicon` | 落后于 `9853a4f`，`secure_window` 仅 2 参数（无 `icon_path`），`backend/ui.py` 无 `.ico` MIME 与 `verify_build`，`index.html` 无 favicon | 若直接反向覆盖合并会回退 `9853a4f` 的窗口图标、favicon 校验与快捷方式安全刷新；需以 `9853a4f` 后端/脚本为基线合入 `7e0791c` 前端并重建 `preview/preview.html` |
+
+---
+
+### 6.3 分类结论汇总（已复现 / 风险 / 未测）
+
+#### A. 已复现（Confirmed / Reproduced）
+
+1. **`REG-M1-01` [P1] 多轨道无防碰撞间距分配，默认 4 卫星及多卫星场景必然发生合相重叠**
+   - **定位**：`7e0791c:src/orbitLayout.ts:54-57,193-262`、`7e0791c:src/orbit.css:40,166-188`
+   - **复现步骤**：导出 `7e0791c` 至 `$env:TEMP`，运行 Node v24.18.1 导入 `src/orbitLayout.ts`，分别计算默认 4 卫星（`work`/`tools`/`media`/`files`）与 12 颗合成卫星（`sat-1`..`sat-12`）的轨道半径、周期与按钮直径。
+   - **实测证据**：默认 4 卫星相邻轨距为 `7.26cqw` / `7.17cqw` / `6.53cqw`，均小于相邻按钮半径和 `12.02cqw` / `11.14cqw` / `12.44cqw`（`files` 与 `tools` 在 `t = 43.29s` 首次合相重叠）；12 颗合成卫星最小轨距仅 `0.08cqw`（`sat-6` & `sat-8`），11/11 对相邻卫星存在碰撞区。
+
+2. **`REG-M1-02` [P1] `master`（`9853a4f`）隐藏/失焦停动仅将 `playbackRate` 置 0 而未调用 `pause()`**
+   - **定位**：`9853a4f:src/Orbit.tsx:29-38`
+   - **复现步骤**：静态核查 `9853a4f:src/Orbit.tsx:28-38` 并对比 `7e0791c:src/orbitMotion.ts:42-48`。
+   - **实测证据**：`9853a4f:src/Orbit.tsx:35` 仅执行 `animations.forEach(a => { a.playbackRate = speed })`，全文件无 `.pause()` 调用；与 `7e0791c` 的 `anim.playbackRate = 0; anim.pause()` 存在停动行为分歧。
+
+3. **`REG-M1-03` [P1] 合并分支 `708d1e8` 与 `master`（`9853a4f`）的 `preview/preview.html` 未同步 `7e0791c` 多轨道前端**
+   - **定位**：`9853a4f:preview/preview.html`、`708d1e8:preview/preview.html`（对比 `7e0791c:src/Orbit.tsx`）
+   - **复现步骤**：执行 `git diff --stat 9853a4f 708d1e8 -- preview/preview.html` 与 `git diff --stat 9853a4f..7e0791c`。
+   - **实测证据**：`git diff --stat 9853a4f 708d1e8 -- preview/preview.html` 输出为空，证明集成提交 `708d1e8` 中的离线预览包仍是 `9853a4f` 旧单环 UI，未包含 `7e0791c` 的多轨道引擎与行星视觉升级。
+
+4. **`REG-M1-04` [P2] 小视口（`<=680px`）下多轨道内轨与恒星标签重叠、外轨与 `.caption` 溢出 `.system` 容器**
+   - **定位**：`7e0791c:src/style.css:39-41`、`7e0791c:src/orbit.css:1-9,40,202-205,265-273`
+   - **复现步骤**：按 CSS 规则代入 `680px` 窄屏（`.stage = 256px` → `.system = 210px`）计算恒星、内轨 `files`（`24.93cqw`）与外轨 `media`（`45.89cqw`）像素边界。
+   - **实测证据**：内轨卫星中心距 `52.4px`，卫星按钮半径 `23.6px` + 恒星半径 `26.8px` = `50.4px`（加 `.star-ring` 与 `.caption` 直接重叠）；外轨卫星外缘 `96.4 + 24.4 = 120.8px > 105px` 容器半径且 `.caption` 在 `top: 98%` 溢出遮挡页脚。
+
+5. **`REG-M1-05` [P2] 中文 Windows ANSI/GBK 编码的 `.url` 快捷方式被 `check_url()` 误拒为 `LAUNCH_FAILED`**
+   - **定位**：`9853a4f:backend/windows.py:26-27`
+   - **复现步骤**：运行 `python -B -m unittest tests/qa/test_m1_security_and_bridge.py -v` 中 `test_shortcut_target_and_url_validators` 用例，构造含中文 `IconFile=C:\桌面\app.ico` 的 GBK 编码 `.url` 文件调用 `check_url()`。
+   - **实测证据**：`check_url()` 仅尝试 `utf-16` / `utf-8-sig`，实测抛出 `UnicodeDecodeError`（`ValueError` 子类），在 `Desktop.launch` 中被映射为 `LAUNCH_FAILED`。
+
+#### B. 风险（Risk / Static Finding）
+
+1. **`RSK-M1-01` [P1] `backend/__main__.py:65-78` 的 `pump()` 后台线程无异常兜底且跨线程读取 WinForms `Handle`**
+   - **触发条件**：窗口最小化/隐藏/关闭或 WebView2 挂起期间 `window.native.Handle.ToInt64()` 或 `window.run_js(...)` 抛错。
+   - **影响**：`pump()` 线程直接终止，此后 `window-visibility-changed` 与 `desktop-changed` 全部失效且无自动恢复。
+2. **`RSK-M1-02` [P1] 后端未实现系统托盘（Tray）隐藏与唤醒**
+   - **位置**：`9853a4f:backend/__main__.py:87-97`
+   - **影响**：当前仅支持最小化与失焦停动，关闭窗口直接退出进程，若 M1 验收包含“隐藏到托盘后停动并可恢复”，该链路尚未实现。
+3. **`RSK-M1-03` [P2] `WindowsShell.check()` 拒绝无 `TargetPath` 的 UWP/Store/MSI 广告 `.lnk` 快捷方式**
+   - **位置**：`9853a4f:backend/windows.py:66-67`
+   - **触发条件**：用户桌面存在微软商店应用（如计算器/终端）或 MSI 广告快捷方式（`IShellLink.GetPath(0)` 返回空字符串）。
+   - **影响**：用户点击启动合法桌面快捷方式返回 `LAUNCH_FAILED`。
+4. **`RSK-M1-04` [P2] `Desktop.scan()` 未对单个桌面根目录 `iterdir()` 做容错隔离**
+   - **位置**：`9853a4f:backend/service.py:76-81`
+   - **触发条件**：`PublicDesktop` 目录缺失或策略受限（`PermissionError` / `FileNotFoundError`）。
+   - **影响**：整表 `get_workspace()` 返回 `ACCESS_DENIED`/`IO_ERROR`，连带阻断用户个人桌面展示。
+5. **`RSK-M1-05` [P2] `src/native/bridge.ts:20-26` 与 `src/host.ts:12` 的 API 就绪判定口径不一致**
+   - **位置**：`9853a4f:src/native/bridge.ts:20-26`（`||` 任一方法存在） vs `9853a4f:src/host.ts:12`（`.every` 三方法齐备）。
+   - **触发条件**：桥接注入分步完成或部分方法缺失时可能提前 resolve 后在调用期报错。
+
+#### C. 未测 / 阻塞（Untested / Blocked）
+
+| 类别 | 未测/阻塞项 | 阻塞原因（离线现状） | 后续回归门槛 |
+|---|---|---|---|
+| **Blocked** | `pywebview` + WebView2 真实窗口运行态联调（含 `bootstrap.html` → `secure_window` → `index.html`、`AllowExternalDrop=False`、外链/`window.open` 实操拦截） | 本机离线环境缺少 `pywebview`（`ModuleNotFoundError: No module named 'webview'`）与 `pythonnet`（`clr`），严禁联网安装 | 在具备离线兼容 wheel（`pywebview` + `pythonnet` + `watchdog`）的隔离环境中启动 `python -m backend` 实测 |
+| **Blocked** | 最小化/失焦/隐藏后真实 WebView2 渲染进程 CPU 占用率实测（目标趋近 0%） | 同上，且不能启动真实浏览器/宿主窗口 | 运行真实宿主并记录 Task Manager / Performance Counter 渲染进程 CPU 曲线 |
+| **Untested** | 真实浏览器/WebView2 渲染下的高频拖拽、窗口动态缩放（Resize）、长文件名截断与帧率一致性视觉回归 | 本轮红线禁止打开用户浏览器且无无头浏览器运行时 | 合入 `7e0791c` + `9853a4f` 并重建 `dist/` 与 `preview/preview.html` 后，在 WebView2 运行态做 UI 交互与缩放回归 |
+| **Untested** | `watchdog` 文件系统监听在模拟桌面批量创建/删除 50 文件时的端到端防抖与前端刷新稳定性 | 离线环境 `watchdog` 未安装（仅对 `Debounce` 类做过单测） | 补齐离线 `watchdog` wheel 后在 `$env:TEMP` 模拟目录实测 |
+
+---
+
+### 6.4 M1 验收清单（Acceptance Checklist）
+
+| 验收编号 | 验收维度 | 验收项 | 基线对象 | 判定 | 依据 / 说明 |
+|---|---|---|---|---|---|
+| `AC-M1-01` | 轨道与稳定性 | 默认 M1 卫星与多卫星场景无轨道/节点/标签碰撞重叠 | `7e0791c` | **Fail** | `REG-M1-01`：默认 4 卫星相邻轨距 `6.53–7.26cqw` 小于按钮半径和 `11.14–12.44cqw`，`t=43.29s` 必现合相重叠；12 卫星最小轨距 `0.08cqw` |
+| `AC-M1-02` | 轨道与稳定性 | 小视口（`<=680px`）及极端尺寸无溢出与恒星重叠 | `7e0791c` | **Fail** | `REG-M1-04`：外轨卫星及 `.caption` 溢出 `.system`，内轨与恒星光环/标签重叠 |
+| `AC-M1-03` | 轨道与稳定性 | `targets` 增删改序不导致已有行星轨道跳变且确定性可复现 | `7e0791c` | **Pass** | `src/orbitLayout.test.mjs` 实测通过（16/16 Node 测试全绿） |
+| `AC-M1-04` | 隐藏停动 | 隐藏/最小化/失焦/拖拽时前端真正暂停动画且零 rAF 空转 | `9853a4f` / `7e0791c` | **Fail**（`9853a4f`） / **Pass**（`7e0791c` 逻辑层） | `REG-M1-02`：`9853a4f:src/Orbit.tsx` 未调用 `pause()`；`7e0791c:src/orbitMotion.ts` 已调用 `pause()` 且单测通过 |
+| `AC-M1-05` | 隐藏停动 | 后端 `pump()` 持续可靠派发 `window-visibility-changed` 且支持托盘隐藏与恢复 | `9853a4f` | **Blocked** | 缺 `pywebview`/`pythonnet` 无法动态运行；静态审计发现 `pump()` 无异常保护（`RSK-M1-01`）且未实现系统托盘（`RSK-M1-02`） |
+| `AC-M1-06` | 桥接权限 | `window.pywebview.api` 仅暴露 3 个白名单方法，无私有属性泄漏 | `9853a4f` | **Pass** | `tests/qa/test_m1_security_and_bridge.py::test_api_public_surface_whitelist` 实测通过 |
+| `AC-M1-07` | 桥接权限 | 位置参数缺参/多参/非法类型统一返回脱敏 `{ok:false,error}` 信封，零 traceback/路径泄漏 | `9853a4f` | **Pass** | `test_positional_args_missing_extra_and_bad_types`、`test_untrusted_origin_rejected_with_not_ready`、`test_error_sanitization_blocks_paths_and_tracebacks` 实测通过 |
+| `AC-M1-08` | 桥接权限 | 外部导航/iframe/`window.open`/拖入文件隔离与本源 CSP 防护 | `9853a4f` | **Pass**（单测/回环层） / **Blocked**（WebView2 运行态） | `test_navigation_guards_block_external_frames_and_popups` 与 `test_loopback_origin_headers_and_path_isolation` 实测通过；真实 WebView2 运行态受离线缺依赖阻塞 |
+| `AC-M1-09` | 文件安全 | 双桌面同名项独立保留、规范化 `id` 稳定、图标缓存按 `id` 隔离 | `9853a4f` | **Pass** | `test_dual_desktop_same_name_distinct_ids_and_icon_isolation` 与 `test_digest_normalization_case_and_extended_prefix` 实测通过 |
+| `AC-M1-10` | 文件安全 | Reparse Point / NTFS Junction 扫描过滤与 `launch_item` TOCTOU 重验拦截 | `9853a4f` | **Pass** | `test_ntfs_junction_excluded_and_toctou_swap_blocked` 与 `test_toctou_modified_file_blocked_before_launch` 实测通过 |
+| `AC-M1-11` | 文件安全 | 路径/命令/协议注入拦截与拖放归属源文件零修改、损坏 `assignments.json` 保留原件 | `9853a4f` | **Pass** | `test_path_and_command_injection_ids_rejected` 与 `test_assign_preserves_source_file_and_corrupt_assignments_preserved` 实测通过 |
+| `AC-M1-12` | 文件安全 | `.lnk` 与 `.url` 校验（含失效/损坏快捷方式、危险协议与中文 Windows GBK `.url`） | `9853a4f` | **Fail** | 危险协议/失效目标/损坏 `.lnk` 拦截通过，但中文 Windows GBK 编码 `.url` 触发 `UnicodeDecodeError` → `LAUNCH_FAILED`（`REG-M1-05`），且 UWP `.lnk` 存在被拒风险（`RSK-M1-03`） |
+| `AC-M1-13` | 预览版本差异 | `preview/preview.html` 与多轨道前端（`7e0791c`）及 `master`（`9853a4f`）保持同步一致 | `708d1e8` / `9853a4f` / `7e0791c` | **Fail** | `REG-M1-03`：`708d1e8` 中 `preview/preview.html` 未按 `7e0791c` 重建，仍停留在旧单环 UI |
+| `AC-M1-14` | 运行态端到端 | WebView2 真实窗口交互、高频拖拽、缩放帧率与后台 CPU 实测 | 合并后基线 | **Untested** | 离线缺 `pywebview`/`pythonnet`/`watchdog` 且禁止打开浏览器，待依赖就绪与上述 `Fail` 项修复后执行 |
