@@ -92,3 +92,36 @@ class Cases(unittest.TestCase):
             self.app.launch(digest("user", nested))
         self.assertEqual(len(self.app.scan()["items"]), 2)
 
+    def test_hardening_persistence_and_digest(self):
+        self.assertEqual(digest("user", r"\\?\C:\a\..\B.txt"), digest("user", "c:/b.txt"))
+        self.assertEqual(digest("public", r"\\?\UNC\Server\Share\A"), digest("public", r"\\server\share\a"))
+        self.app.scan()
+        calls = []
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            calls.append(src)
+            if len(calls) < 3:
+                raise PermissionError("AV lock")
+            return real_replace(src, dst)
+
+        with patch("os.replace", side_effect=flaky_replace):
+            res = self.app.assign(self.key, "tools")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(next(i["targetId"] for i in res["items"] if i["id"] == self.key), "tools")
+        self.assertEqual([p.name for p in self.base.iterdir() if p.is_file()], ["assignments.json"])
+
+        self.app.file.unlink()
+        self.app.file.mkdir()
+        with self.assertRaisesRegex(Failure, "IO_ERROR"):
+            self.app.scan()
+
+        special = self.roots["user"] / "a & b % ^ - (1).txt"
+        special.write_text("ok")
+        self.app.file.rmdir()
+        items = self.app.scan()["items"]
+        skey = digest("user", special)
+        self.assertTrue(any(i["id"] == skey and i["name"] == special.name for i in items))
+        self.app.launch(skey)
+        self.shell.open.assert_called_with(special)
+

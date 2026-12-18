@@ -6,6 +6,7 @@ import re
 import stat
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 TARGETS = dict(main="主星球", work="办公", tools="工具", media="影音", files="文件")
@@ -21,11 +22,13 @@ class Failure(Exception):
 
 
 def digest(source, path):
-    name = ntpath.normcase(ntpath.normpath(str(path)))
-    if name.startswith("\\\\?\\unc\\"):
-        name = "\\\\" + name[8:]
-    else:
-        name = name.removeprefix("\\\\?\\")
+    raw = str(path)
+    lower = raw.lower()
+    if lower.startswith("\\\\?\\unc\\"):
+        raw = "\\\\" + raw[8:]
+    elif lower.startswith("\\\\?\\"):
+        raw = raw[4:]
+    name = ntpath.normcase(ntpath.normpath(raw))
     return hashlib.sha256((source + "\0" + name).encode("utf-16le", "surrogatepass")).hexdigest()
 
 
@@ -49,6 +52,9 @@ class Desktop:
 
     def _load(self):
         try:
+            st = self.file.lstat()
+            if st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or not stat.S_ISREG(st.st_mode):
+                raise Failure("IO_ERROR")
             obj = json.loads(self.file.read_text(encoding="utf-8"))
             if isinstance(obj, dict) and all(valid(k) and isinstance(v, str) and v in TARGETS
                                              for k, v in obj.items()):
@@ -67,7 +73,14 @@ class Desktop:
             tmp.flush()
             os.fsync(tmp.fileno())
             tmp.close()
-            os.replace(tmp.name, self.file)
+            for attempt in range(4):
+                try:
+                    os.replace(tmp.name, self.file)
+                    return
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.02)
 
     def scan(self):
         with self.lock:

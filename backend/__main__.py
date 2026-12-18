@@ -67,13 +67,16 @@ def main():
         while not stop.wait(0.1):
             if not loaded.is_set():
                 continue
-            hwnd = window.native.Handle.ToInt64()
-            active = bool(win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd)
-                          and win32gui.GetForegroundWindow() == hwnd)
+            try:
+                hwnd = window.native.Handle.ToInt64()
+                active = bool(win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd)
+                              and win32gui.GetForegroundWindow() == hwnd)
+            except Exception:
+                continue
             if (sync.is_set() or previous != active) and trusted():
-                sync.clear()
-                dispatch(window, "window-visibility-changed", {"visible": active})
-                previous = active
+                if dispatch(window, "window-visibility-changed", {"visible": active}):
+                    sync.clear()
+                    previous = active
             if pending.due(monotonic()) and trusted():
                 dispatch(window, "desktop-changed", None)
 

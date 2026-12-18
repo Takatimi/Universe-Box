@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from backend.bridge import Api, Debounce, dispatch
-from backend.ui import serve
+from backend.ui import bundle, serve
 from backend.navigation import restrict_navigation, secure_window
 
 
@@ -65,8 +65,22 @@ class Bridge(unittest.TestCase):
         self.assertTrue(queue.due(.3))
         self.assertFalse(queue.due(.4))
         win = Mock()
-        dispatch(win, "window-visibility-changed", dict(visible=False))
+        self.assertTrue(dispatch(win, "window-visibility-changed", dict(visible=False)))
         self.assertIn('"visible": false', win.run_js.call_args.args[0])
+        win.run_js.side_effect = RuntimeError("closed")
+        self.assertFalse(dispatch(win, "desktop-changed", None))
+
+    def test_error_sanitization(self):
+        desktop = Mock()
+        desktop.scan.side_effect = OSError(r"C:\Users\secret\desktop")
+        desktop.launch.side_effect = RuntimeError(r"C:\Users\secret\boom")
+        api = Api(desktop, lambda: True, Mock(), Event())
+        for res in (api.get_workspace(), api.launch_item("a")):
+            self.assertFalse(res["ok"])
+            self.assertNotIn("secret", res["error"]["message"])
+            self.assertNotIn("C:\\", res["error"]["message"])
+        self.assertEqual(api.get_workspace()["error"]["code"], "IO_ERROR")
+        self.assertEqual(api.launch_item("a")["error"]["code"], "INTERNAL")
 
     def test_navigation(self):
         class Hook:
@@ -91,7 +105,9 @@ class Bridge(unittest.TestCase):
         with TemporaryDirectory() as temp:
             folder = Path(temp)
             (folder / "index.html").write_bytes(b"hello")
+            (folder / "assets" / "fake.png").mkdir(parents=True)
             (folder / "secret.txt").write_bytes(b"secret")
+            self.assertEqual(list(bundle(folder).keys()), ["index.html"])
             with serve(folder) as address:
                 url = urlsplit(address)
                 conn = HTTPConnection(url.hostname, url.port, timeout=3)

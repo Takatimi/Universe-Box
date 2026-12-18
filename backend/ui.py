@@ -20,7 +20,7 @@ def bundle(root):
     if base != root.absolute():
         raise ValueError("Invalid dist path")
     for path in [base / "index.html", *(base / "assets").rglob("*")]:
-        if path.suffix in TYPES and (path.suffix != ".html" or path.parent == base):
+        if path.is_file() and path.suffix in TYPES and (path.suffix != ".html" or path.parent == base):
             if path.resolve(strict=True) != path:
                 raise ValueError("Invalid UI asset")
             files[path.relative_to(base).as_posix()] = TYPES[path.suffix], path.read_bytes()

@@ -9,6 +9,17 @@ from urllib.parse import urlsplit
 from .service import Failure
 
 
+LNK_MAGIC = b"\x4c\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
+
+
+def check_lnk_header(path):
+    if path.stat().st_size < 76:
+        raise ValueError()
+    with path.open("rb") as fh:
+        if fh.read(20) != LNK_MAGIC:
+            raise ValueError()
+
+
 def check_target(target):
     if not isinstance(target, str) or not target.strip():
         raise ValueError()
@@ -25,7 +36,10 @@ def check_url(path):
     try:
         parser.read_string(raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff"))
                                       else "utf-8-sig"))
-        url = urlsplit(parser["InternetShortcut"]["URL"])
+        raw_url = parser["InternetShortcut"]["URL"].strip()
+        if not raw_url or any(ch.isspace() or ord(ch) < 32 for ch in raw_url):
+            raise ValueError()
+        url = urlsplit(raw_url)
         if url.scheme not in ("https", "http") or not url.hostname:
             raise ValueError()
     except (configparser.Error, KeyError):
@@ -56,6 +70,7 @@ class WindowsShell:
         if path.suffix.lower() == ".url":
             check_url(path)
         elif path.suffix.lower() == ".lnk":
+            check_lnk_header(path)
             import pythoncom
             from win32com.shell import shell
             with com():
