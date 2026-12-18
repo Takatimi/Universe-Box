@@ -125,3 +125,13 @@ class Cases(unittest.TestCase):
         self.app.launch(skey)
         self.shell.open.assert_called_with(special)
 
+    def test_scan_isolates_single_root_failure(self):
+        missing_public = self.base / "missing_public"
+        self.shell.roots.return_value = {"user": self.roots["user"], "public": missing_public}
+        items = self.app.scan()["items"]
+        self.assertEqual([i["source"] for i in items], ["user"])
+
+        self.shell.roots.return_value = {"user": self.base / "missing_user", "public": missing_public}
+        with self.assertRaises(FileNotFoundError):
+            self.app.scan()
+

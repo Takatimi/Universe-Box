@@ -86,8 +86,15 @@ class Desktop:
         with self.lock:
             mapping = self._load()
             entries, items = {}, []
+            scanned, last_error = 0, None
             for source, root in self.shell.roots().items():
-                for path in root.iterdir():
+                try:
+                    children = list(root.iterdir())
+                except OSError as exc:
+                    last_error = exc
+                    continue
+                scanned += 1
+                for path in children:
                     try:
                         stamp = identity(path)
                     except (Failure, OSError):
@@ -108,6 +115,8 @@ class Desktop:
                     entries[key] = source, path, stamp, icon
                     items.append(dict(id=key, name=path.name, source=source, kind=kind,
                                       iconUrl=icon, targetId=mapping.get(key)))
+            if not scanned and last_error is not None:
+                raise last_error
             self.index = entries
             items.sort(key=lambda i: (i["name"].casefold(), i["source"]))
             return dict(items=items, targets=[dict(id=k, name=v) for k, v in TARGETS.items()])
@@ -120,7 +129,7 @@ class Desktop:
         if key in self.index:
             source, path, stamp, _ = self.index[key]
             try:
-                if (path.parent == self.shell.roots()[source] and digest(source, path) == key
+                if (path.parent == self.shell.roots().get(source) and digest(source, path) == key
                         and identity(path) == stamp):
                     return path
             except FileNotFoundError:
