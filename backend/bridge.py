@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import threading
 
 from .service import Failure, MESSAGES
@@ -56,8 +57,12 @@ class Api:
 
 
 def dispatch(window, name, detail):
-    window.run_js(f"window.dispatchEvent(new CustomEvent({json.dumps(name)},"
-                  f"{{detail:{json.dumps(detail)}}}))")
+    try:
+        window.run_js(f"window.dispatchEvent(new CustomEvent({json.dumps(name)},"
+                      f"{{detail:{json.dumps(detail)}}}))")
+        return True
+    except Exception:
+        return False
 
 
 class Debounce:
@@ -88,7 +93,8 @@ def watch(roots, changed):
 
     observer = Observer()
     for root in set(roots.values()):
-        observer.schedule(Handler(), str(root), recursive=False)
+        if Path(root).is_dir():
+            observer.schedule(Handler(), str(root), recursive=False)
     observer.start()
     return observer
 

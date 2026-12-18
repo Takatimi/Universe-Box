@@ -6,8 +6,9 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
+from backend.__main__ import pump_once
 from backend.bridge import Api, Debounce, dispatch
-from backend.ui import serve
+from backend.ui import bundle, serve
 from backend.navigation import restrict_navigation, secure_window
 
 
@@ -65,8 +66,59 @@ class Bridge(unittest.TestCase):
         self.assertTrue(queue.due(.3))
         self.assertFalse(queue.due(.4))
         win = Mock()
-        dispatch(win, "window-visibility-changed", dict(visible=False))
+        self.assertTrue(dispatch(win, "window-visibility-changed", dict(visible=False)))
         self.assertIn('"visible": false', win.run_js.call_args.args[0])
+        win.run_js.side_effect = RuntimeError("closed")
+        self.assertFalse(dispatch(win, "desktop-changed", None))
+
+    def test_pump_resilience(self):
+        win = Mock()
+        win.native.Handle.ToInt64.side_effect = RuntimeError("disposed")
+        gui = Mock(IsWindowVisible=Mock(return_value=True),
+                   IsIconic=Mock(return_value=False),
+                   GetForegroundWindow=Mock(return_value=42))
+        sync = Event()
+        sync.set()
+        pending = Debounce()
+        pending.change(0.0)
+        # Native handle error does not raise or drop sync/pending.
+        self.assertIsNone(pump_once(win, gui, lambda: True, sync, pending, None, 1.0))
+        self.assertTrue(sync.is_set())
+        self.assertIsNotNone(pending.deadline)
+
+        # trusted() error also preserves state without crashing.
+        win.native.Handle.ToInt64.side_effect = None
+        win.native.Handle.ToInt64.return_value = 42
+        bad_trusted = Mock(side_effect=RuntimeError("url unavailable"))
+        self.assertIsNone(pump_once(win, gui, bad_trusted, sync, pending, None, 1.0))
+        self.assertTrue(sync.is_set())
+        self.assertIsNotNone(pending.deadline)
+
+        # Failed dispatch keeps sync set and re-arms pending desktop-changed.
+        win.run_js.side_effect = RuntimeError("webview suspended")
+        self.assertIsNone(pump_once(win, gui, lambda: True, sync, pending, None, 1.0))
+        self.assertTrue(sync.is_set())
+        self.assertIsNotNone(pending.deadline)
+
+        # Healthy dispatch updates visibility, clears sync, and flushes pending.
+        win.run_js.reset_mock()
+        win.run_js.side_effect = None
+        self.assertTrue(pump_once(win, gui, lambda: True, sync, pending, None, 2.0))
+        self.assertFalse(sync.is_set())
+        self.assertIsNone(pending.deadline)
+        self.assertEqual(win.run_js.call_count, 2)
+
+    def test_error_sanitization(self):
+        desktop = Mock()
+        desktop.scan.side_effect = OSError(r"C:\Users\secret\desktop")
+        desktop.launch.side_effect = RuntimeError(r"C:\Users\secret\boom")
+        api = Api(desktop, lambda: True, Mock(), Event())
+        for res in (api.get_workspace(), api.launch_item("a")):
+            self.assertFalse(res["ok"])
+            self.assertNotIn("secret", res["error"]["message"])
+            self.assertNotIn("C:\\", res["error"]["message"])
+        self.assertEqual(api.get_workspace()["error"]["code"], "IO_ERROR")
+        self.assertEqual(api.launch_item("a")["error"]["code"], "INTERNAL")
 
     def test_navigation(self):
         class Hook:
@@ -91,7 +143,9 @@ class Bridge(unittest.TestCase):
         with TemporaryDirectory() as temp:
             folder = Path(temp)
             (folder / "index.html").write_bytes(b"hello")
+            (folder / "assets" / "fake.png").mkdir(parents=True)
             (folder / "secret.txt").write_bytes(b"secret")
+            self.assertEqual(list(bundle(folder).keys()), ["index.html"])
             with serve(folder) as address:
                 url = urlsplit(address)
                 conn = HTTPConnection(url.hostname, url.port, timeout=3)

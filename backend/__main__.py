@@ -11,6 +11,30 @@ from .ui import serve
 from .windows import WindowsShell
 
 
+def _is_active(window, win32gui):
+    hwnd = window.native.Handle.ToInt64()
+    return bool(win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd)
+                and win32gui.GetForegroundWindow() == hwnd)
+
+
+def pump_once(window, win32gui, trusted, sync, pending, previous, now):
+    try:
+        active = _is_active(window, win32gui)
+        is_trusted = bool(trusted())
+    except Exception:
+        return previous
+    if not is_trusted:
+        return previous
+    if sync.is_set() or previous != active:
+        if dispatch(window, "window-visibility-changed", {"visible": active}):
+            sync.clear()
+            previous = active
+    if pending.due(now):
+        if not dispatch(window, "desktop-changed", None):
+            pending.change(now)
+    return previous
+
+
 def main():
     packages = dict(webview="pywebview", pythonnet="pythonnet", win32api="pywin32",
                     PIL="Pillow", watchdog="watchdog")
@@ -30,7 +54,12 @@ def main():
     guarded = Event()
 
     def trusted():
-        return guarded.is_set() and not stop.is_set() and window.get_current_url() == url
+        if not guarded.is_set() or stop.is_set():
+            return False
+        try:
+            return window.get_current_url() == url
+        except Exception:
+            return False
 
     def on_load():
         if not guarded.is_set() and window.get_current_url() == bootstrap:
@@ -67,15 +96,7 @@ def main():
         while not stop.wait(0.1):
             if not loaded.is_set():
                 continue
-            hwnd = window.native.Handle.ToInt64()
-            active = bool(win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd)
-                          and win32gui.GetForegroundWindow() == hwnd)
-            if (sync.is_set() or previous != active) and trusted():
-                sync.clear()
-                dispatch(window, "window-visibility-changed", {"visible": active})
-                previous = active
-            if pending.due(monotonic()) and trusted():
-                dispatch(window, "desktop-changed", None)
+            previous = pump_once(window, win32gui, trusted, sync, pending, previous, monotonic())
 
     root = Path(__file__).resolve().parents[1]
     dist = root / "dist"

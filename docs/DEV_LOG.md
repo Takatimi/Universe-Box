@@ -19,3 +19,31 @@ e99c2d7 原生导航防护。QA-M1-18~20 启动 5 项 Node 通过，React 重载
 001a124 后正式入口在 WinForms UI 线程设置 pywebview 原生窗口 Icon，随启动页安装导航保护。Vite 相对 favicon 引用同一 ICO，回环服务仅增加 .ico 类型。模拟窗口、导航、回环等 6/6，图标测试 3/3，含模拟哈希路径与过期内容拒绝。缺 node_modules，未运行 Vite 或图形界面。
 
 d0bbe55 后接入 scripts/deliver.ps1 构建后校验。产物 favicon 须与源 ICO 一致，随后才调用 shortcut.ps1。仅创建或刷新 Universe Box.lnk，已有链接须匹配标识、工作目录、参数和 pythonw 目标，替换前复核哈希。隔离 COM 测试覆盖缺图标、首次写入、旧图标恢复、异目标冲突、损坏链接、相邻文件保留，未启动链接。含 Pillow 的 Python 18/18，Node 5/5，PowerShell 四脚本解析通过，System.Drawing.Icon 可读取 32×32。py -3.12 缺 webview、win32api、pythonnet、PIL、watchdog，且无 node_modules，未运行完整交付、真实桌面刷新或 UI。Rust 草稿未改。
+
+2026-12-18 [Takatimi/backend-m1-m2] M1 后端安全收尾与 QA-M1-18 至 32 逐项核验：
+- 防御性加固：
+  1. `backend/windows.py` 新增 `check_lnk_header`（校验 >=76 字节及 `0x4C`+LinkCLSID 魔数），在 COM 前拦截损坏 `.lnk`；`check_url` 增加控制字符/空白符拦截。
+  2. `backend/service.py` 在 `digest()` 中先于 `ntpath.normpath` 去除 `\\?\` / `\\?\UNC\` 前缀；`_load()` 增加 `FILE_ATTRIBUTE_REPARSE_POINT` 与常规文件校验；`_save()` 为 `os.replace` 增加 `PermissionError` 有限重试（4 次，20ms 间隔）以应对 Windows 杀软短暂锁定。
+  3. `backend/bridge.py` 与 `backend/__main__.py` 对 `dispatch()` 的 `window.run_js` 及 `pump()` 句柄读取增加异常兜底（失败返回 `False`，不误清 `sync` 标志）；`watch()` 仅调度存在的目录；`backend/ui.py` `bundle()` 增加 `path.is_file()` 校验。
+- `QA-M1-18`~`32` 覆盖、失败与阻塞：
+  - 离线通过：`QA-M1-21`（白名单 API 仅 3 方法）、`QA-M1-22`（位置参数校验返回 `INVALID_ARGUMENT`）、`QA-M1-23`（信封契约与 `test_error_sanitization` 路径脱敏）、`QA-M1-29`（`digest` 大小写/`\\?\`/`\\?\UNC\`/双桌面隔离）、`QA-M1-30`（`test_lnk_header` 损坏头拦截与 `check_url`/`check_target`）、`QA-M1-31`（真实 `mklink /J` `test_junction`）、`QA-M1-32`（`test_hardening_persistence_and_digest` 含 `& % ^ - (1)` 文件名、AV 锁定重试与源文件零修改）。
+  - 模拟/静态覆盖但真机阻塞：`QA-M1-18`~`20`（`host.test.mjs` 5/5 覆盖，缺 `webview`/`pythonnet`/前端构建环境阻塞真机冷启动与 StrictMode 重载）、`QA-M1-24`~`26`（`test_navigation` 与 `test_origin` 离线通过，缺 `webview` 阻塞 WebView2 实测）、`QA-M1-27`~`28`（`test_events` 与静态核对通过，缺 `webview` 阻塞窗口隐藏/失焦与 CPU 实测）；真实 COM `IShellLink` 与 `ShellExecute` 启动因离线限制未测。
+- 自测：`python -B -m compileall -q backend tests` 与 `test_bridge.py` (7/7)、`test_service.py` (6/6)、`test_windows.py` (3/3) 全部通过。
+
+2026-12-18 [Takatimi/backend-m1-m2] 新增 M2 契约草案（`docs/CONTRACT.md`）：覆盖多星球（`role`、`parentId`、`order`、`TARGET_PROTECTED`）、卫星自定义（`orbitIndex`/`orbitRadius`/`orbitSpeed`/`planetTheme`）、置顶（`set_pinned` 与稳定排序）、外部引用（`pick_external_items`/`remove_external_item`，禁前端传路径、禁删改原件、禁 UNC/重解析点）与拼音搜索（前端离线过滤为主，可选 `pinyinKeys`），定义兼容 M1 的 DTO/API/事件/原子迁移语义并列出前后端评审问题。
+
+2026-12-18 [Takatimi/backend-m1-m2] 合入 QA 独立回归（`Takatimi/qa-m1 @ b4a986e` / `19ea819`）与 `master @ 5c57e1e` 收尾项：
+- `REG-M1-05` [P2] 中文 Windows GBK/ANSI `.url` 快捷方式启动失败（`05e0dca`）：`backend/windows.py` 新增 `_decode_url()`，按 UTF-16 BOM → NUL 字节拒绝 → `utf-8-sig` → `gb18030` → `mbcs` 安全解码，保留 `http`/`https` 白名单与控制字符拦截；`tests/test_windows.py` 新增 GBK 合法 `.url`、UTF-16、GBK 危险协议与 NUL 字节单测（3/3 通过）。
+- `RSK-M1-01` [P1] `pump()` 线程异常保护与 `master @ 5c57e1e` 对齐（`097b6c7`）：`backend/__main__.py` 抽出 `pump_once()` 并对 `Handle.ToInt64()`、`win32gui` 及 `trusted()` 全链路加异常兜底，`dispatch` 失败不误清 `sync` 且重武装 `pending`；对齐 `dist/index.html` 启动预检；`tests/test_bridge.py` 新增 `test_pump_resilience`（8/8 通过）。
+- `RSK-M1-04` [P2] 单侧桌面目录异常隔离（`287386e`）：`backend/service.py` `Desktop.scan()` 逐根目录捕获 `OSError`/`PermissionError`，单侧（如 `PublicDesktop`）缺失或受限时仍正常返回另一侧，全部失败才向上报错；`_resolve()` 使用 `.get(source)` 防 `KeyError`；`tests/test_service.py` 新增 `test_scan_isolates_single_root_failure`（7/7 通过）。
+- `RSK-M1-02`（系统托盘）与 `RSK-M1-03`（无 `TargetPath` UWP `.lnk`）：在 `docs/CONTRACT.md` 明确划归 M2 边界并加入前后端评审问题第 7 项（M1 保持关闭即退出、最小化/失焦/隐藏停动及“无法核验的快捷方式拒绝启动”红线）。
+- `requirements.txt` 安装策略（`4df2961`）：将 `--only-binary=:all:` 收敛为 `--only-binary=pywebview,pythonnet,pywin32,Pillow,watchdog,clr-loader,cffi`，保持核心与原生包强制 wheel，同时放行 `pywebview` 的纯 Python sdist 依赖 `proxy_tools`；离线通过 `pip._internal` `PackageFinder` 验证 `format_control` 生效。
+- `QA-M1-18`~`32` 逐项覆盖/失败/阻塞核对：
+  - `QA-M1-18`/`19`/`20`（`pywebviewready` 时序/missed-event/重载）：前端单测覆盖（`host.test.mjs`），真机冷启动与 StrictMode 重载受离线缺 `pywebview`/`pythonnet` 阻塞。
+  - `QA-M1-21`/`22`/`23`（`js_api` 白名单/位置参数/信封与脱敏）：离线通过（`test_bridge.py` + QA `test_m1_security_and_bridge.py`）。
+  - `QA-M1-24`/`25`/`26`（拖入导航/弹窗/非本源隔离）：回环与导航钩子单测离线通过，真机 WebView2 运行态受缺 `pywebview`/`pythonnet` 阻塞。
+  - `QA-M1-27`/`28`（隐藏停动与双源联动）：`test_events` 与 `test_pump_resilience` 离线通过，真机窗口态与 CPU 占用受缺依赖阻塞；系统托盘划归 M2。
+  - `QA-M1-29`（双桌面同名隔离与 `digest` 规范化）：离线通过（`test_names_cache` + `test_hardening_persistence_and_digest`）。
+  - `QA-M1-30`（损坏/失效 `.lnk` 与 `.url` 校验，含 GBK `.url`）：离线通过（`test_windows.py`），真实 COM `IShellLink` 运行态未测。
+  - `QA-M1-31`（NTFS Junction 拦截与 TOCTOU）：真实 `mklink /J` 临时目录离线通过（`test_junction`）。
+  - `QA-M1-32`（启动注入拦截、特殊字符文件名与原子持久化源文件零修改）：离线通过（`test_assign` + `test_launch` + `test_hardening_persistence_and_digest`），真实 `ShellExecute` 与 `watchdog` 端到端未测。
