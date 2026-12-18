@@ -47,3 +47,8 @@ d0bbe55 后接入 scripts/deliver.ps1 构建后校验。产物 favicon 须与源
   - `QA-M1-30`（损坏/失效 `.lnk` 与 `.url` 校验，含 GBK `.url`）：离线通过（`test_windows.py`），真实 COM `IShellLink` 运行态未测。
   - `QA-M1-31`（NTFS Junction 拦截与 TOCTOU）：真实 `mklink /J` 临时目录离线通过（`test_junction`）。
   - `QA-M1-32`（启动注入拦截、特殊字符文件名与原子持久化源文件零修改）：离线通过（`test_assign` + `test_launch` + `test_hardening_persistence_and_digest`），真实 `ShellExecute` 与 `watchdog` 端到端未测。
+
+2026-12-18 [master] M1 验收签收与首个本地回退点：
+- 已按序完成前端多轨道交付（`6b77c1e`）、`.gitignore` `.venv/` 忽略（`dbdba45`）、`.venv`/`dist` 启动与交付脚本适配（`5c57e1e`）、QA 回归接入（`c0ad96f`）、后端 M1 安全加固与 M2 契约草案（`4f9696c`）、前端 4 项 QA 缺陷修复与预览同步（`5d184c0` / `6c1bfbc`）及 QA 最终独立复测签收（`9b2e818` ← `c98b16a`）无冲突合入。
+- 项目内隔离依赖（`.venv` Python 3.12.8：`pywebview 6.2.1`、`pythonnet 3.2.1`、`pywin32 312`、`pillow 13.0.0`、`watchdog 7.1.1`；本地 `node_modules` Vite `6.4.6`）下完成全量自动与无侵入实机验收：`tsc --noEmit` 通过、`backend.ui.verify_build` 通过、前端 Node 26/26、后端核心 Python 24/24、独立 QA 回归 21/21（合计 71/71 全绿），双桌面只读扫描 61 项与透明图标提取、GBK `.url`、隔离 `watchdog` 50 文件防抖及回环 CSP/门禁均通过。
+- 本地首个回退快照：在最终全绿 `master` HEAD 创建本地附注标签 `m1-snapshot-1`（不推送），并按 `docs/ROLLBACK_GUIDE.md` 执行 `.\scripts\rotate-rollback.ps1 -Accepted` 落盘首份 `.rollback` ZIP 与 SHA-256 归档；用户真实桌面既有预览版 `Universe Box.lnk` 保持未改动，待用户授权后切换并开展 `AC-M1-14` 双击目视验收。
