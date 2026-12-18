@@ -7,3 +7,4 @@ winget install -e --id Rustlang.Rustup
 rustup default stable-x86_64-pc-windows-msvc
 npm install -g pnpm@10
 ```
+2026-12-18 微软构建工具首轮组件下载取消，日志 0x8013153B，原因未确定。后端工程师独占安装并已重试，Rust 下载中，rustup 初次复查无已安装工具链。
