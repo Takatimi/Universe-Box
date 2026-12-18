@@ -444,3 +444,84 @@
 | `AC-M1-12` | 文件安全 | `.lnk` 与 `.url` 校验（含失效/损坏快捷方式、危险协议与中文 Windows GBK `.url`） | `9853a4f` | **Fail** | 危险协议/失效目标/损坏 `.lnk` 拦截通过，但中文 Windows GBK 编码 `.url` 触发 `UnicodeDecodeError` → `LAUNCH_FAILED`（`REG-M1-05`），且 UWP `.lnk` 存在被拒风险（`RSK-M1-03`） |
 | `AC-M1-13` | 预览版本差异 | `preview/preview.html` 与多轨道前端（`7e0791c`）及 `master`（`9853a4f`）保持同步一致 | `708d1e8` / `9853a4f` / `7e0791c` | **Fail** | `REG-M1-03`：`708d1e8` 中 `preview/preview.html` 未按 `7e0791c` 重建，仍停留在旧单环 UI |
 | `AC-M1-14` | 运行态端到端 | WebView2 真实窗口交互、高频拖拽、缩放帧率与后台 CPU 实测 | 合并后基线 | **Untested** | 离线缺 `pywebview`/`pythonnet`/`watchdog` 且禁止打开浏览器，待依赖就绪与上述 `Fail` 项修复后执行 |
+
+
+---
+
+## 7. M1 最终独立回归复测与验收签收（2026-12-18 · 基线 `master` `6c1bfbc`）
+
+> **复测性质**：将 `master`（`6c1bfbc`）无冲突 fast-forward 合并至独立 QA 分支 `Takatimi/qa-m1`，在不修改任何产品代码、不弹出 GUI 窗口抢占桌面焦点、不执行全局安装、不执行 `git push` 的前提下，对原 5 项 Fail 缺陷（`REG-M1-01` ~ `REG-M1-05`）、5 项静态风险（`RSK-M1-01` ~ `RSK-M1-05`）及全部 M1 验收项执行独立回归复测，并只读调用项目内隔离真依赖环境 `D:/software/Universe Box/.venv/Scripts/python.exe` 完成真依赖验证。
+
+### 7.1 复测基线与真依赖环境快照
+
+| 检查项 | 核验结果 |
+|---|---|
+| QA 分支与合并基线 | `Takatimi/qa-m1` 已无冲突 fast-forward 合并 `master` `6c1bfbc`（`chore(preview): resync preview.html with merged master dist CSS`） |
+| 真依赖隔离环境（只读调用） | `D:/software/Universe Box/.venv/Scripts/python.exe` — Python `3.12.8`，已验证可导入 `pywebview 6.2.1`、`pythonnet 3.2.1`、`pywin32 312`、`pillow 13.0.0`、`watchdog 7.1.1` |
+| 正式构建产物校验（只读） | `backend.ui.verify_build(Path("D:/software/Universe Box"))` → **Pass** |
+| 离线预览一致性（只读） | `preview/preview.html`（`449,884` 字节）与 `D:/software/Universe Box/dist/assets/index-CQVngEb8.css` 及 `index-B67XXGnP.js` 精确匹配（`cssMatch=True`, `jsMatch=True`） |
+| 独立 QA 测试基线 | [tests/qa/test_m1_security_and_bridge.py](../tests/qa/test_m1_security_and_bridge.py) 默认目标已对齐 `HEAD`，新增 `REG-M1-01`~`REG-M1-04`、`RSK-M1-01`、`RSK-M1-04` 与真实 `watchdog` 监听回归用例 |
+
+### 7.2 原 5 项 Fail 缺陷（`REG-M1-01` ~ `REG-M1-05`）逐项复测结论
+
+| 缺陷编号 | 级别 | 修复提交 | 复测核验依据 | 最终状态 |
+|---|---|---|---|---|
+| `REG-M1-01` | P1 | `5134b4f`（`src/orbitLayout.ts` / `src/Orbit.tsx`） | 4 条量化同心轨道（`19.0 / 27.4 / 35.8 / 44.2 cqw`，轨距 `8.4cqw > 7.77cqw` 最大卫星直径），同轨共用开普勒周期与离散相槽（共 72 槽）。`src/orbitLayout.test.mjs` 与独立 QA `test_reg_m1_01_multi_orbit_collision_free_layout` 均实测默认 4 卫星及 12/72 合成卫星零碰撞、零内轨侵占恒星、零外轨越界。 | **已通过（自动/无侵入实机）** |
+| `REG-M1-02` | P1 | `4aedb13`（`src/orbitMotion.ts` / `src/Orbit.tsx`） | `syncOrbitAnimations` 与 `bindOrbitPauseLifecycle` 完整覆盖 `visibilitychange`、`blur`/`focus`、`pagehide`/`pageshow`、`prefers-reduced-motion` 及拖拽停动，均显式置 `playbackRate = 0` 并调用 `anim.pause()`（零 rAF 调度），恢复时平稳续播且卸载清理全部监听。`src/orbitMotion.test.mjs` 与独立 QA `test_reg_m1_02_pause_lifecycle_invokes_pause_on_hide_blur_pagehide` 通过。 | **已通过（自动/无侵入实机）**（后台真实进程 CPU 待用户目视验收） |
+| `REG-M1-03` | P1 | `0ae2956` + `6c1bfbc`（`scripts/build-preview.mjs` / `preview/preview.html` / `src/previewSync.test.mjs`） | `preview/preview.html` 自包含 CSP、内联 base64 favicon，无外部 `./assets/`/`<script src>`/`<link rel="stylesheet">`，包含多轨道/停动/响应式特征且剔除旧单环 CSS，并与 `D:/software/Universe Box/dist/` CSS/JS 完全一致。`src/previewSync.test.mjs` 与独立 QA `test_reg_m1_03_preview_html_self_contained_and_synced` 通过。 | **已通过（自动/无侵入实机）** |
+| `REG-M1-04` | P2 | `4718394`（`src/orbit.css` / `src/style.css`） | `.stage` 启用 `overflow: hidden`；`@media (max-width: 680px)` 与 `@container (max-width: 340px)` 将 `.system` 调整为 `min(82cqw, 78cqh)`、`.world` 缩至 `clamp(14px, 7.4cqw, 26px)`、`.ring` 缩至 `155%` 并收紧 `.caption` 截断。`src/orbitResponsive.test.mjs` 与独立 QA `test_reg_m1_04_responsive_small_viewport_guards_and_geometry` 几何核算零重叠零溢出。 | **已通过（自动/无侵入实机）** |
+| `REG-M1-05` | P2 | `05e0dca`（`backend/windows.py`） | `_decode_url()` 在校验 UTF-16 BOM 与拒绝 NUL 字节后依次尝试 `utf-8-sig` / `gb18030` / `mbcs`，同时保持 `http`/`https` 白名单与控制字符拦截。`tests/test_windows.py` 与独立 QA `test_shortcut_target_and_url_validators` 证实含中文 `IconFile` 的 GBK `.url` 安全解析通过，且含 `file://` 或 NUL 字节的恶意 `.url` 仍被阻断。 | **已通过（自动/无侵入实机）** |
+
+### 7.3 原 5 项静态风险（`RSK-M1-01` ~ `RSK-M1-05`）逐项复测结论
+
+| 风险编号 | 级别 | 关联提交 / 文件 | 复测结论 | 最终状态 |
+|---|---|---|---|---|
+| `RSK-M1-01` | P1 | `097b6c7`（`backend/__main__.py`） | 拆分 `pump_once()` 并对 `_is_active()`、`trusted()` 与 `window.get_current_url()` 增加退出期异常保护，`dispatch()` 内部捕获异常返回 `False`，后台事件线程不再因瞬态异常崩溃。`tests/test_bridge.py::test_pump_resilience` 与独立 QA `test_pump_once_resilient_to_window_and_trusted_exceptions` 均通过。 | **已通过（自动/无侵入实机）** |
+| `RSK-M1-02` | P1 | `522b286`（`docs/CONTRACT.md:40,149`） | 契约已明示 M1 为“窗口关闭直接退出（最小化/失焦/隐藏即停动）”，系统托盘（Tray）隐藏与唤醒归入 M2。 | **M2 边界项** |
+| `RSK-M1-03` | P2 | `522b286`（`docs/CONTRACT.md:40,149`） | 契约已明示 M1 拒绝无本地 `TargetPath` 的无法核验快捷方式，UWP/AUMID 无路径快捷方式支持归入 M2。 | **M2 边界项** |
+| `RSK-M1-04` | P2 | `287386e`（`backend/service.py:89-120`） | `Desktop.scan()` 已对单个桌面根目录 `root.iterdir()` 做 `OSError` 隔离，仅当全部桌面目录均失败时抛出异常。`tests/test_service.py::test_scan_isolates_single_root_failure` 与独立 QA `test_scan_isolates_single_desktop_root_failure` 均通过。 | **已通过（自动/无侵入实机）** |
+| `RSK-M1-05` | P2 | `src/native/bridge.ts:20-26` vs `src/host.ts:12` | `bridge.ts` 仍以 `||` 判定就绪而 `host.ts` 使用 `.every`；但应用挂载入口由 `connectHost`（`.every`）先行门控且后端 `Api` 原子暴露三方法，实际运行无触发路径，不阻塞 M1（建议 M2 顺手统一为 `.every`）。 | **遗留低危静态观察（M1 不阻塞）** |
+
+> 另核验 `4df2961`（`requirements.txt` 仅对核心原生依赖启用 `--only-binary`，兼容纯 Python 传递依赖 `proxy_tools`）：配置清晰且与隔离 `.venv` 实机依赖一致。本轮复测**未发现新的 P0/P1/P2 缺陷**。
+
+### 7.4 全量测试执行汇总
+
+| 测试套件 | 执行命令 | 通过数 / 结果 |
+|---|---|---|
+| 后端单元测试（真依赖 `.venv`） | `& "D:/software/Universe Box/.venv/Scripts/python.exe" -B -m unittest discover -s tests -p "test_*.py" -v` | **24 / 24 passed**（8.181s） |
+| 前端 Node 单元测试 | `node --test src/*.test.mjs` | **26 / 26 passed**（509ms） |
+| 独立 QA 回归套件（真依赖 `.venv`，含真实 `watchdog`） | `& "D:/software/Universe Box/.venv/Scripts/python.exe" -B -m unittest tests/qa/test_m1_security_and_bridge.py -v` | **21 / 21 passed**（2.516s） |
+| 独立 QA 回归套件（系统 Python） | `python -B -m unittest tests/qa/test_m1_security_and_bridge.py -v` | **21 / 21 passed**（1.362s） |
+| 正式产物完整性只读校验 | `verify_build(Path("D:/software/Universe Box"))`（`.venv` 只读调用） | **Pass** |
+| 离线预览与正式产物同步校验 | 比对 `preview/preview.html` 与 `D:/software/Universe Box/dist/assets/*` | **Pass**（CSS/JS 精确一致） |
+
+### 7.5 刷新后的 M1 验收清单（最终签收版）
+
+> 状态分类：**已通过（自动/无侵入实机）** / **M2 边界项** / **待用户最终双击目视验收项**。
+
+| 验收编号 | 验收维度 | 验收项 | 刷新状态 | 复测依据 |
+|---|---|---|---|---|
+| `AC-M1-01` | 轨道与稳定性 | 默认 M1 卫星与多卫星场景无轨道/节点/标签碰撞重叠 | **已通过（自动/无侵入实机）** | `REG-M1-01` 已修复；4 轨量化布局 + 72 槽防碰撞单测与 QA 核验通过 |
+| `AC-M1-02` | 轨道与稳定性 | 小视口（`<=680px`）及极端尺寸无溢出与恒星重叠 | **已通过（自动/无侵入实机）** | `REG-M1-04` 已修复；响应式规则与几何边界校验通过 |
+| `AC-M1-03` | 轨道与稳定性 | `targets` 增删改序不导致已有行星轨道跳变且确定性可复现 | **已通过（自动/无侵入实机）** | `src/orbitLayout.test.mjs` & `src/orbitIntegration.test.mjs` 全绿 |
+| `AC-M1-04` | 隐藏停动 | 隐藏/最小化/失焦/拖拽时前端真正暂停动画且零 rAF 空转 | **已通过（自动/无侵入实机）** | `REG-M1-02` 已修复；`pause()` 与全生命周期事件单测及 QA 核验通过 |
+| `AC-M1-05` | 隐藏停动 | 后端 `pump()` 持续可靠派发 `window-visibility-changed`（托盘隐藏/唤醒归 M2） | **已通过（自动/无侵入实机）** + **M2 边界项**（托盘） | `RSK-M1-01` 已修复并验证通过；系统托盘由 `docs/CONTRACT.md` 明确划归 M2（`RSK-M1-02`） |
+| `AC-M1-06` | 桥接权限 | `window.pywebview.api` 仅暴露 3 个白名单方法，无私有属性泄漏 | **已通过（自动/无侵入实机）** | `test_api_public_surface_whitelist` 通过 |
+| `AC-M1-07` | 桥接权限 | 位置参数缺参/多参/非法类型统一返回脱敏 `{ok:false,error}` 信封，零 traceback/路径泄漏 | **已通过（自动/无侵入实机）** | `test_positional_args_missing_extra_and_bad_types`、`test_untrusted_origin_rejected_with_not_ready`、`test_error_sanitization_blocks_paths_and_tracebacks` 通过 |
+| `AC-M1-08` | 桥接权限 | 外部导航/iframe/`window.open`/拖入文件隔离与本源 CSP 防护 | **已通过（自动/无侵入实机）** | `test_navigation_guards_block_external_frames_and_popups`、`test_loopback_origin_headers_and_path_isolation`、`tests/test_bridge.py` 通过 |
+| `AC-M1-09` | 文件安全 | 双桌面同名项独立保留、规范化 `id` 稳定、图标缓存按 `id` 隔离、单侧根目录故障隔离 | **已通过（自动/无侵入实机）** | `test_dual_desktop_same_name_distinct_ids_and_icon_isolation`、`test_digest_normalization_case_and_extended_prefix`、`test_scan_isolates_single_desktop_root_failure` 通过 |
+| `AC-M1-10` | 文件安全 | Reparse Point / NTFS Junction 扫描过滤与 `launch_item` TOCTOU 重验拦截 | **已通过（自动/无侵入实机）** | `test_ntfs_junction_excluded_and_toctou_swap_blocked`、`test_toctou_modified_file_blocked_before_launch` 通过 |
+| `AC-M1-11` | 文件安全 | 路径/命令/协议注入拦截、拖放归属源文件零修改、损坏 `assignments.json` 保留原件、`watchdog` 监听 | **已通过（自动/无侵入实机）** | `test_path_and_command_injection_ids_rejected`、`test_assign_preserves_source_file_and_corrupt_assignments_preserved`、`test_real_watchdog_observer_and_debounce_in_temp_dir` 通过 |
+| `AC-M1-12` | 文件安全 | `.lnk` 与 `.url` 校验（含失效/损坏快捷方式、危险协议与中文 Windows GBK `.url`；UWP 归 M2） | **已通过（自动/无侵入实机）** + **M2 边界项**（UWP） | `REG-M1-05` 已修复并验证通过；UWP/AUMID 无路径 `.lnk` 由 `docs/CONTRACT.md` 明确划归 M2（`RSK-M1-03`） |
+| `AC-M1-13` | 预览版本差异 | `preview/preview.html` 自包含且与正式 `dist/` 多轨道前端保持同步一致 | **已通过（自动/无侵入实机）** | `REG-M1-03` 已修复；`src/previewSync.test.mjs`、`test_reg_m1_03_preview_html_self_contained_and_synced` 及实机 `dist/` 比对全绿 |
+| `AC-M1-14` | 运行态端到端目视验收 | 真实图形窗口视觉效果（行星纹理/轨道/缩放）、拖拽手感、真实桌面项双击启动与最小化/失焦后台 CPU 实测 | **待用户最终双击目视验收项** | 受无侵入自动化约束（禁止弹窗抢占用户焦点与模拟键鼠），交由用户双击应用最终目视确认 |
+
+### 7.6 最终 QA 签收结论
+
+- **结论**：**同意 Universe Box M1（基线 `master` `6c1bfbc`）进入最终快照与用户双击验收。**
+- **签收依据**：原 5 项 Fail 缺陷（`REG-M1-01` ~ `REG-M1-05`）与 2 项可修复静态风险（`RSK-M1-01`、`RSK-M1-04`）均已闭环修复并通过自动化与真依赖只读验证；2 项边界风险（`RSK-M1-02` 托盘、`RSK-M1-03` UWP）已在 `docs/CONTRACT.md` 明确划归 M2；后端（24/24）、前端（26/26）、独立 QA（21/21）测试 100% 通过，无新增 P0/P1 缺陷。
+- **用户双击目视验收建议清单（`AC-M1-14`）**：
+  1. 双击启动桌面快捷方式，确认窗口图标、深空主星球与 4 轨道卫星视觉无重叠、无裁切；
+  2. 悬停单颗卫星观察平滑减速暂停与移出恢复，拖拽桌面项至不同卫星并验证双击启动；
+  3. 缩小窗口至 `<=680px` 观察响应式排版不溢出；
+  4. 最小化或切换窗口失焦后，在任务管理器确认 WebView2 渲染进程 CPU 占用趋近 0%，切回窗口后动画正常续播。

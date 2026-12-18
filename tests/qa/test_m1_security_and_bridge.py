@@ -1,22 +1,26 @@
-"""Offline independent QA regression tests for Universe Box M1 (Python 3.12 stdlib only).
+"""Independent QA regression tests for Universe Box M1.
 
-Exports the target baseline commit (`master`, verified against 9853a4f) via
-`git archive` into an isolated `$env:TEMP` directory, tests backend bridge
-permissions, navigation/origin isolation, and file security boundaries without
-touching the real Windows Desktop or mutating workspace product files, and
-cleans up all temporary files automatically.
+Exports the target baseline commit (default: `HEAD`) via `git archive` into an
+isolated `$env:TEMP` directory, tests backend bridge permissions, navigation and
+origin isolation, file security boundaries, pump/scan resilience, and frontend
+M1 regression fixes (REG-M1-01..05) without touching the real Windows Desktop or
+mutating workspace product files, and cleans up all temporary files automatically.
 """
 
 from __future__ import annotations
 
 import http.client
 import importlib
+import importlib.util
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -24,7 +28,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-TARGET_REF = os.environ.get("UBOX_QA_TARGET_REF", "9853a4f")
+TARGET_REF = os.environ.get("UBOX_QA_TARGET_REF", "HEAD")
 
 
 class FakeShell:
@@ -66,6 +70,7 @@ class M1SecurityAndBridgeQA(unittest.TestCase):
     _export_root: Path
     _resolved_sha: str
     _backend_bridge = None
+    _backend_main = None
     _backend_navigation = None
     _backend_service = None
     _backend_ui = None
@@ -102,6 +107,7 @@ class M1SecurityAndBridgeQA(unittest.TestCase):
                 del sys.modules[mod_name]
 
         cls._backend_bridge = importlib.import_module("backend.bridge")
+        cls._backend_main = importlib.import_module("backend.__main__")
         cls._backend_navigation = importlib.import_module("backend.navigation")
         cls._backend_service = importlib.import_module("backend.service")
         cls._backend_ui = importlib.import_module("backend.ui")
@@ -448,14 +454,25 @@ class M1SecurityAndBridgeQA(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_url(oversize)
 
-        # Confirmed P2 edge case on Chinese Windows: GBK/ANSI-encoded .url with Chinese IconFile
-        # raises UnicodeDecodeError (ValueError) in check_url -> LAUNCH_FAILED.
+        # REG-M1-05 fixed: GBK/ANSI-encoded .url with Chinese IconFile is decoded safely.
         gbk_url = self.user_desktop / "cn_ansi.url"
         gbk_url.write_bytes(
             "[InternetShortcut]\r\nURL=https://example.com\r\nIconFile=C:\\桌面\\app.ico\r\n".encode("gbk")
         )
-        with self.assertRaises(UnicodeDecodeError):
-            check_url(gbk_url)
+        check_url(gbk_url)
+
+        # NUL-byte or dangerous-scheme GBK .url files remain blocked.
+        nul_url = self.user_desktop / "nul_byte.url"
+        nul_url.write_bytes(b"[InternetShortcut]\r\nURL=https://example.com\x00\r\n")
+        with self.assertRaises(ValueError):
+            check_url(nul_url)
+
+        gbk_evil = self.user_desktop / "cn_evil.url"
+        gbk_evil.write_bytes(
+            "[InternetShortcut]\r\nURL=file:///C:/桌面/secret.txt\r\n".encode("gbk")
+        )
+        with self.assertRaises(ValueError):
+            check_url(gbk_evil)
 
     def test_assign_preserves_source_file_and_corrupt_assignments_preserved(self) -> None:
         src = self.user_desktop / "KeepMe.txt"
@@ -482,6 +499,291 @@ class M1SecurityAndBridgeQA(unittest.TestCase):
         res_err = self.api.get_workspace()
         self._assert_sanitized_error(res_err, "IO_ERROR")
         self.assertEqual(assignments.read_bytes(), corrupt_bytes)
+
+    # ------------------------------------------------------------------
+    # 4. Backend resilience (RSK-M1-01, RSK-M1-04) & real watchdog check
+    # ------------------------------------------------------------------
+
+    def test_pump_once_resilient_to_window_and_trusted_exceptions(self) -> None:
+        pump_once = self._backend_main.pump_once
+        pending = self._backend_bridge.Debounce()
+        sync = threading.Event()
+        sync.set()
+
+        class BrokenHandle:
+            def ToInt64(self):
+                raise RuntimeError("cross-thread WinForms handle disposed")
+
+        broken_win = SimpleNamespace(
+            native=SimpleNamespace(Handle=BrokenHandle()),
+            run_js=lambda code: (_ for _ in ()).throw(RuntimeError("webview closing")),
+        )
+        fake_win32gui = SimpleNamespace(
+            IsWindowVisible=lambda h: True,
+            IsIconic=lambda h: False,
+            GetForegroundWindow=lambda: h_ok,
+        )
+        h_ok = 4242
+
+        # Handle exception must not crash pump_once; preserves previous state.
+        prev = pump_once(broken_win, fake_win32gui, lambda: True, sync, pending, True, 1.0)
+        self.assertIs(prev, True)
+
+        # trusted() exception must not crash pump_once.
+        ok_win = SimpleNamespace(
+            native=SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda: h_ok)),
+            run_js=lambda code: None,
+        )
+        prev2 = pump_once(
+            ok_win,
+            fake_win32gui,
+            lambda: (_ for _ in ()).throw(RuntimeError("url unavailable")),
+            sync,
+            pending,
+            False,
+            2.0,
+        )
+        self.assertIs(prev2, False)
+
+        # Normal tick dispatches visibility and clears sync.
+        scripts: list[str] = []
+        good_win = SimpleNamespace(
+            native=SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda: h_ok)),
+            run_js=lambda code: scripts.append(code),
+        )
+        prev3 = pump_once(good_win, fake_win32gui, lambda: True, sync, pending, None, 3.0)
+        self.assertIs(prev3, True)
+        self.assertFalse(sync.is_set())
+        self.assertEqual(len(scripts), 1)
+
+    def test_scan_isolates_single_desktop_root_failure(self) -> None:
+        (self.user_desktop / "Personal.txt").write_text("ok", encoding="utf-8")
+        # Remove public desktop directory to simulate missing/inaccessible PublicDesktop.
+        shutil.rmtree(self.public_desktop)
+
+        ws = self.api.get_workspace()
+        self.assertTrue(ws["ok"])
+        names = [item["name"] for item in ws["data"]["items"]]
+        self.assertEqual(names, ["Personal.txt"])
+
+        # When BOTH roots are inaccessible, scan must fail with sanitized IO_ERROR.
+        shutil.rmtree(self.user_desktop)
+        ws_both_bad = self.api.get_workspace()
+        self._assert_sanitized_error(ws_both_bad, "IO_ERROR")
+
+    def test_real_watchdog_observer_and_debounce_in_temp_dir(self) -> None:
+        if not importlib.util.find_spec("watchdog"):
+            self.skipTest("watchdog not installed in this Python interpreter")
+
+        events = []
+        done = threading.Event()
+
+        def on_change():
+            events.append(time.monotonic())
+            done.set()
+
+        observer = self._backend_bridge.watch({"user": self.user_desktop}, on_change)
+        try:
+            for idx in range(5):
+                (self.user_desktop / f"batch_{idx}.txt").write_text(str(idx), encoding="utf-8")
+            self.assertTrue(done.wait(timeout=3.0), "watchdog did not detect temp file creation")
+        finally:
+            observer.stop()
+            observer.join(timeout=3.0)
+
+        self.assertGreaterEqual(len(events), 1)
+
+    # ------------------------------------------------------------------
+    # 5. Frontend regression verification (REG-M1-01 ~ REG-M1-04)
+    # ------------------------------------------------------------------
+
+    def _run_node(self, script: str) -> str:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node runtime not available")
+        proc = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            cwd=self._export_root,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"node failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        return proc.stdout.strip()
+
+    def test_reg_m1_01_multi_orbit_collision_free_layout(self) -> None:
+        script = r"""
+import assert from 'node:assert/strict';
+import {
+  deriveSolarSystem,
+  minOrbitSeparationCqw,
+  MAX_PLANET_DIAMETER_CQW,
+  SUN_RADIUS_CQW,
+  ORBIT_LANES,
+} from './src/orbitLayout.ts';
+
+function verifyNoCollision(targets) {
+  const bodies = deriveSolarSystem(targets);
+  const sats = bodies.filter(b => !b.isStar);
+  for (const s of sats) {
+    assert.ok(s.radiusCqw - MAX_PLANET_DIAMETER_CQW / 2 > SUN_RADIUS_CQW, `inner clearance failed for ${s.id}`);
+    assert.ok(s.radiusCqw + MAX_PLANET_DIAMETER_CQW / 2 < 50, `outer clearance failed for ${s.id}`);
+  }
+  for (let i = 0; i < sats.length; i++) {
+    for (let j = i + 1; j < sats.length; j++) {
+      const sep = minOrbitSeparationCqw(sats[i], sats[j]);
+      const needed = (sats[i].sizeScale + sats[j].sizeScale) * 3.7;
+      assert.ok(sep > needed, `collision between ${sats[i].id} and ${sats[j].id}: sep=${sep} <= ${needed}`);
+    }
+  }
+}
+
+verifyNoCollision([{id:'main'},{id:'work'},{id:'tools'},{id:'media'},{id:'files'}]);
+const twelve = [{id:'main'}, ...Array.from({length: 12}, (_, i) => ({id: `sat-${i+1}`}))];
+verifyNoCollision(twelve);
+assert.equal(ORBIT_LANES.length, 4);
+console.log('REG-M1-01-OK');
+"""
+        out = self._run_node(script)
+        self.assertEqual(out, "REG-M1-01-OK")
+
+    def test_reg_m1_02_pause_lifecycle_invokes_pause_on_hide_blur_pagehide(self) -> None:
+        orbit_tsx = (self._export_root / "src" / "Orbit.tsx").read_text(encoding="utf-8")
+        self.assertIn("bindOrbitPauseLifecycle", orbit_tsx)
+        self.assertIn("anim.pause()", orbit_tsx)
+
+        script = r"""
+import assert from 'node:assert/strict';
+import { bindOrbitPauseLifecycle } from './src/orbitMotion.ts';
+
+function makeTarget() {
+  const map = new Map();
+  return {
+    addEventListener(t, fn) { (map.get(t) ?? map.set(t, new Set()).get(t)).add(fn); },
+    removeEventListener(t, fn) { map.get(t)?.delete(fn); },
+    emit(t) { for (const fn of map.get(t) ?? []) fn(); },
+    count(t) { return map.get(t)?.size ?? 0; },
+  };
+}
+
+const anim = {
+  animationName: 'orbit',
+  planetId: 'work',
+  playbackRate: 1,
+  playState: 'running',
+  pauseCalls: 0,
+  playCalls: 0,
+  pause() { this.pauseCalls++; this.playState = 'paused'; },
+  play() { this.playCalls++; this.playState = 'running'; },
+};
+
+let hidden = false;
+let focused = true;
+let reduced = false;
+let rafCalls = 0;
+
+const docTarget = makeTarget();
+const doc = {
+  get hidden() { return hidden; },
+  hasFocus: () => focused,
+  addEventListener: docTarget.addEventListener,
+  removeEventListener: docTarget.removeEventListener,
+};
+const win = makeTarget();
+const mediaTarget = makeTarget();
+const reducedMedia = {
+  get matches() { return reduced; },
+  addEventListener: mediaTarget.addEventListener,
+  removeEventListener: mediaTarget.removeEventListener,
+};
+
+const cleanup = bindOrbitPauseLifecycle({
+  doc,
+  win,
+  reducedMedia,
+  getAnimations: () => [anim],
+  visible: true,
+  dragging: false,
+  pausedIds: new Set(),
+  requestFrame: () => { rafCalls++; return rafCalls; },
+  cancelFrame: () => {},
+});
+
+// Blur -> immediate pause, zero rAF
+win.emit('blur');
+assert.equal(anim.playState, 'paused');
+assert.equal(anim.playbackRate, 0);
+assert.equal(rafCalls, 0);
+
+// Focus -> resumes
+win.emit('focus');
+assert.equal(anim.playState, 'running');
+
+// Pagehide -> immediate pause
+win.emit('pagehide');
+assert.equal(anim.playState, 'paused');
+win.emit('pageshow');
+assert.equal(anim.playState, 'running');
+
+// Document hidden -> immediate pause
+hidden = true;
+docTarget.emit('visibilitychange');
+assert.equal(anim.playState, 'paused');
+hidden = false;
+docTarget.emit('visibilitychange');
+assert.equal(anim.playState, 'running');
+
+// Reduced motion -> immediate pause
+reduced = true;
+mediaTarget.emit('change');
+assert.equal(anim.playState, 'paused');
+
+cleanup();
+assert.equal(win.count('blur'), 0);
+assert.equal(win.count('pagehide'), 0);
+assert.equal(docTarget.count('visibilitychange'), 0);
+console.log('REG-M1-02-OK');
+"""
+        out = self._run_node(script)
+        self.assertEqual(out, "REG-M1-02-OK")
+
+    def test_reg_m1_03_preview_html_self_contained_and_synced(self) -> None:
+        preview = self._export_root / "preview" / "preview.html"
+        self.assertTrue(preview.is_file(), "preview/preview.html missing")
+        html = preview.read_text(encoding="utf-8")
+
+        self.assertRegex(html, r"Content-Security-Policy")
+        self.assertRegex(html, r'href="data:image/x-icon;base64,[A-Za-z0-9+/=]+"')
+        self.assertNotRegex(html, r'(?:src|href)="\./assets/')
+        self.assertNotRegex(html, r'<script[^>]+src="')
+        self.assertNotRegex(html, r'<link[^>]+rel="stylesheet"')
+
+        for marker in ("orbit-track", "planet-rig", "star-ring", "terminator", "visibilitychange", "pagehide"):
+            self.assertIn(marker, html, f"preview.html missing expected multi-orbit marker: {marker}")
+        self.assertTrue("max-width:680px" in html or "max-width: 680px" in html)
+        self.assertNotIn("border:1px solid #81d9ff38", html)
+
+    def test_reg_m1_04_responsive_small_viewport_guards_and_geometry(self) -> None:
+        orbit_css = (self._export_root / "src" / "orbit.css").read_text(encoding="utf-8")
+        style_css = (self._export_root / "src" / "style.css").read_text(encoding="utf-8")
+
+        self.assertIn("overflow: hidden", style_css)
+        self.assertIn("@container (max-width: 340px)", orbit_css)
+        self.assertIn("@media (max-width: 680px)", orbit_css)
+        self.assertIn("width: min(82cqw, 78cqh)", orbit_css)
+        self.assertIn("clamp(14px, 7.4cqw, 26px)", orbit_css)
+
+        # Geometry check at 680px viewport: .sky=340px -> .stage=256px -> .system=min(82% of 680, 78% of 256)=199.68px
+        system_px = min(0.82 * 680.0, 0.78 * (340.0 - 48.0 - 36.0))
+        cqw = system_px / 100.0
+        sun_radius = 0.19 * system_px / 2.0
+        max_world_px = min(26.0, max(14.0, 7.4 * cqw)) * 1.05
+        max_sat_radius = max_world_px / 2.0
+
+        inner_center = 19.0 * cqw
+        outer_center = 44.2 * cqw
+        self.assertGreater(inner_center - max_sat_radius, sun_radius)
+        self.assertLess(outer_center + max_sat_radius, system_px / 2.0)
 
 
 if __name__ == "__main__":
