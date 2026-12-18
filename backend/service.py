@@ -142,7 +142,10 @@ def _validate_tree(targets):
         tid = raw.get("id")
         if not isinstance(tid, str) or not TARGET_ID_RE.fullmatch(tid) or tid in by_id:
             raise ValueError("invalid target id")
-        name = _validate_name(raw.get("name"))
+        try:
+            name = _validate_name(raw.get("name"))
+        except Failure:
+            raise ValueError("invalid target name") from None
         role = raw.get("role")
         if role not in ("main", "satellite"):
             raise ValueError("invalid target role")
@@ -158,7 +161,10 @@ def _validate_tree(targets):
         entry = dict(id=tid, name=name, role=role, parentId=parent_id, order=order, pinned=pinned)
         for opt in ("orbitIndex", "orbitRadius", "orbitSpeed", "planetTheme"):
             if opt in raw and raw[opt] is not None:
-                entry[opt] = _validate_target_optional(opt, raw[opt])
+                try:
+                    entry[opt] = _validate_target_optional(opt, raw[opt])
+                except Failure:
+                    raise ValueError(f"invalid target {opt}") from None
         by_id[tid] = entry
         cleaned_targets.append(entry)
 
@@ -172,7 +178,10 @@ def _validate_tree(targets):
             pid = t["parentId"]
             if not pid or pid not in by_id or by_id[pid]["role"] != "main":
                 raise ValueError("satellite must reference existing main target")
-            _check_no_cycle(by_id, t["id"], pid)
+            try:
+                _check_no_cycle(by_id, t["id"], pid)
+            except Failure:
+                raise ValueError("target cycle detected") from None
     if main_count < 1:
         raise ValueError("at least one main target required")
     return cleaned_targets
@@ -225,7 +234,7 @@ class Desktop:
         self.lock = threading.RLock()
 
     def _validate_state(self, obj):
-        if not isinstance(obj, dict) or obj.get("schemaVersion") != SCHEMA_VERSION:
+        if not isinstance(obj, dict) or not _is_int(obj.get("schemaVersion")) or obj.get("schemaVersion") != SCHEMA_VERSION:
             raise ValueError("invalid schema")
         targets = _validate_tree(obj.get("targets"))
         target_ids = {t["id"] for t in targets}
@@ -299,9 +308,7 @@ class Desktop:
             return self._validate_state(obj)
         except FileNotFoundError:
             pass
-        except Failure:
-            raise
-        except (ValueError, RecursionError):
+        except (Failure, ValueError, RecursionError):
             raise Failure("IO_ERROR") from None
 
         try:

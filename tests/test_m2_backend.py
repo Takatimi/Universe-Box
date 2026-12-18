@@ -143,6 +143,49 @@ class M2BackendTests(unittest.TestCase):
             self._assert_err(self.api.get_workspace(), "IO_ERROR")
             self.assertEqual(ws_file.read_bytes(), raw)
 
+    def test_corrupt_workspace_target_fields_return_io_error_while_api_returns_invalid_argument(self):
+        ws_file = self.data_dir / "workspace.json"
+        base_main = {"id": "main", "name": "主星球", "role": "main", "parentId": None, "order": 0, "pinned": False}
+        corrupt_cases = (
+            {**base_main, "name": "   "},
+            {**base_main, "name": "a" * 25},
+            {**base_main, "name": "bad\nname"},
+            {**base_main, "name": 123},
+            {**base_main, "planetTheme": "bad theme!"},
+            {**base_main, "planetTheme": ""},
+            {**base_main, "planetTheme": 42},
+            {**base_main, "orbitIndex": -1},
+            {**base_main, "orbitIndex": 16},
+            {**base_main, "orbitIndex": True},
+            {**base_main, "orbitRadius": 0.1},
+            {**base_main, "orbitRadius": 5.0},
+            {**base_main, "orbitSpeed": 0.1},
+            {**base_main, "orbitSpeed": 9.9},
+        )
+        for bad_target in corrupt_cases:
+            raw = json.dumps({"schemaVersion": 2, "targets": [bad_target]}).encode("utf-8")
+            ws_file.write_bytes(raw)
+            self._assert_err(self.api.get_workspace(), "IO_ERROR")
+            self.assertEqual(ws_file.read_bytes(), raw)
+
+        # Corrupt legacy assignments.json (invalid target value) also returns IO_ERROR and preserves file
+        ws_file.unlink()
+        legacy_path = self.data_dir / "assignments.json"
+        bad_legacy = json.dumps({self.a_id: "nonexistent_target"}).encode("utf-8")
+        legacy_path.write_bytes(bad_legacy)
+        self._assert_err(self.api.get_workspace(), "IO_ERROR")
+        self.assertEqual(legacy_path.read_bytes(), bad_legacy)
+        self.assertFalse(ws_file.exists())
+        legacy_path.unlink()
+
+        # Normal API calls with invalid target.name or planetTheme still return INVALID_ARGUMENT
+        self.assertTrue(self.api.get_workspace()["ok"])
+        for bad_name in ("   ", "a" * 25, "bad\nname"):
+            self._assert_err(self.api.create_target(bad_name, "satellite", "main"), "INVALID_ARGUMENT")
+            self._assert_err(self.api.update_target("work", {"name": bad_name}), "INVALID_ARGUMENT")
+        for bad_theme in ("bad theme!", "", 42):
+            self._assert_err(self.api.update_target("work", {"planetTheme": bad_theme}), "INVALID_ARGUMENT")
+
     def test_atomic_save_cleans_temp_file_on_permanent_failure(self):
         self.assertTrue(self.api.get_workspace()["ok"])
         with patch("os.replace", side_effect=PermissionError("locked")):
