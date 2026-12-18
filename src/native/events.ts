@@ -60,7 +60,11 @@ export async function onDesktopChanged(callback: () => void): Promise<UnlistenFn
   assertCallback(callback, eventName);
 
   return subscribeWindowCustomEvent(eventName, (detail) => {
-    if (detail !== null && detail !== undefined) {
+    if (
+      detail !== null &&
+      detail !== undefined &&
+      (typeof detail !== 'object' || Array.isArray(detail))
+    ) {
       return;
     }
     callback();
