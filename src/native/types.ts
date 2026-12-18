@@ -46,22 +46,51 @@ export type UnlistenFn = () => void;
 
 export type NativeAdapterErrorCode =
   | AppErrorCode
-  | 'TAURI_UNAVAILABLE'
+  | 'PYWEBVIEW_UNAVAILABLE'
   | 'BRIDGE_ERROR'
   | 'INVALID_RESPONSE';
 
 export type NativeErrorSource = 'backend' | 'adapter';
 
-export const TAURI_COMMANDS = {
+export type PyWebviewSuccessEnvelope<T> = {
+  ok: true;
+  data: T;
+};
+
+export type PyWebviewErrorEnvelope = {
+  ok: false;
+  error: {
+    code: string;
+    message: string;
+  };
+};
+
+export type PyWebviewEnvelope<T> =
+  | PyWebviewSuccessEnvelope<T>
+  | PyWebviewErrorEnvelope;
+
+export type PyWebviewApi = {
+  get_workspace: () => Promise<unknown> | unknown;
+  assign_item: (itemId: string, targetId: string | null) => Promise<unknown> | unknown;
+  launch_item: (itemId: string) => Promise<unknown> | unknown;
+};
+
+export type PyWebviewNamespace = {
+  api?: Partial<PyWebviewApi>;
+};
+
+export const NATIVE_COMMANDS = {
   GET_WORKSPACE: 'get_workspace',
   ASSIGN_ITEM: 'assign_item',
   LAUNCH_ITEM: 'launch_item',
 } as const;
 
-export const TAURI_EVENTS = {
+export const NATIVE_EVENTS = {
   DESKTOP_CHANGED: 'desktop-changed',
   WINDOW_VISIBILITY_CHANGED: 'window-visibility-changed',
 } as const;
+
+export const PYWEBVIEW_READY_EVENT = 'pywebviewready' as const;
 
 export const APP_ERROR_CODES: ReadonlySet<AppErrorCode> = new Set<AppErrorCode>([
   'NOT_READY',

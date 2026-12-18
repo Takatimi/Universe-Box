@@ -56,3 +56,19 @@
   - 命令：`node --test "<scratch>\test-events.mjs"`（通过 Node `module.registerHooks` mock `@tauri-apps/api/event`）。
   - 结果：`4/4` 通过（涵盖事件投递、非法载荷过滤、幂等取消监听、取消后屏蔽迟到回调、非法 callback 参数拦截、非 Tauri 运行时 `TAURI_UNAVAILABLE` 及 teardown 异常容错）。
 
+---
+
+## 3. 切换至 Python 3.12 + pywebview 宿主（严格离线）
+
+- **背景**：按协调者新指令，M1 宿主由 Tauri 切换为 Python 3.12 + pywebview，严格保持离线，禁止任何下载或联网安装。保留已有 DTO、错误模型与校验逻辑，保持 `src/native/index.ts` 对 UI 的导出接口完全不变。
+
+### 3.1 适配类型、错误归一化与信封解包校验（`types.ts` / `errors.ts` / `validators.ts`）
+
+- **实现内容**：
+  - `src/native/types.ts`：新增 `PyWebviewApi`、`PyWebviewNamespace`、`PyWebviewEnvelope<T>`、`NATIVE_COMMANDS`、`NATIVE_EVENTS`、`PYWEBVIEW_READY_EVENT`，错误码将 `TAURI_UNAVAILABLE` 替换为 `PYWEBVIEW_UNAVAILABLE`；所有契约 DTO（`Target`、`DesktopItem`、`Workspace`、`AppError`、`DesktopChanged`、`WindowVisibilityChanged`、`UnlistenFn`）保持不变。
+  - `src/native/errors.ts`：新增 `getBrowserWindow()`、`isPyWebviewRuntime()`、`normalizeBackendEnvelopeError()`，保留绝对路径脱敏与后端 `AppError` / 桥接错误分类。
+  - `src/native/validators.ts`：新增 `unwrapEnvelope(value, operation)`，统一解包 `{ ok: true, data }` 与 `{ ok: false, error: { code, message } }`，并在错误分支映射为带路径脱敏的 `NativeAdapterError`。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-core.mjs"`
+  - 结果：`4/4` 通过（涵盖路径脱敏、成功/失败/未知码/畸形信封解包、缺失 pywebview 与桥接错误分类、Workspace DTO 校验）。
+

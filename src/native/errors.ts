@@ -4,6 +4,7 @@ import {
   type AppErrorCode,
   type NativeAdapterErrorCode,
   type NativeErrorSource,
+  type PyWebviewNamespace,
 } from './types';
 
 const WINDOWS_ABSOLUTE_PATH_PATTERN = /[a-zA-Z]:\\[^\s"'`<>|]+/g;
@@ -60,22 +61,22 @@ export function isNativeAdapterError(value: unknown): value is NativeAdapterErro
   return value instanceof NativeAdapterError;
 }
 
-export function isTauriRuntime(): boolean {
+export function getBrowserWindow(): (Window & { pywebview?: PyWebviewNamespace }) | null {
   if (typeof globalThis === 'undefined') {
-    return false;
+    return null;
   }
 
-  const g = globalThis as Record<string, unknown>;
-  if ('__TAURI_INTERNALS__' in g && g.__TAURI_INTERNALS__ != null) {
-    return true;
+  const win = (globalThis as Record<string, unknown>).window;
+  if (typeof win !== 'object' || win === null) {
+    return null;
   }
 
-  if ('isTauri' in g && g.isTauri === true) {
-    return true;
-  }
+  return win as Window & { pywebview?: PyWebviewNamespace };
+}
 
-  const win = g.window as Record<string, unknown> | undefined;
-  return Boolean(win && '__TAURI_INTERNALS__' in win && win.__TAURI_INTERNALS__ != null);
+export function isPyWebviewRuntime(): boolean {
+  const win = getBrowserWindow();
+  return Boolean(win && typeof win.pywebview === 'object' && win.pywebview !== null);
 }
 
 function tryParseSerializedAppError(raw: unknown): AppError | null {
@@ -92,12 +93,29 @@ function tryParseSerializedAppError(raw: unknown): AppError | null {
           return parsed;
         }
       } catch {
-        // Ignore invalid JSON string and fall through to bridge error normalization.
+        // Ignore non-JSON strings and fall through to bridge error normalization.
       }
     }
   }
 
   return null;
+}
+
+export function normalizeBackendEnvelopeError(
+  rawError: { code: string; message: string },
+  operation: string,
+): NativeAdapterError {
+  const code: NativeAdapterErrorCode = APP_ERROR_CODES.has(rawError.code as AppErrorCode)
+    ? (rawError.code as AppErrorCode)
+    : 'INTERNAL';
+
+  return new NativeAdapterError({
+    code,
+    message: rawError.message,
+    source: 'backend',
+    operation,
+    cause: rawError,
+  });
 }
 
 export function normalizeNativeError(error: unknown, operation: string): NativeAdapterError {
@@ -116,10 +134,10 @@ export function normalizeNativeError(error: unknown, operation: string): NativeA
     });
   }
 
-  if (!isTauriRuntime()) {
+  if (!isPyWebviewRuntime()) {
     return new NativeAdapterError({
-      code: 'TAURI_UNAVAILABLE',
-      message: `Tauri runtime is not available for "${operation}"`,
+      code: 'PYWEBVIEW_UNAVAILABLE',
+      message: `pywebview runtime is not available for "${operation}"`,
       source: 'adapter',
       operation,
       cause: error,
@@ -131,7 +149,7 @@ export function normalizeNativeError(error: unknown, operation: string): NativeA
       ? error.message
       : typeof error === 'string'
         ? error
-        : `Tauri bridge call failed for "${operation}"`;
+        : `pywebview bridge call failed for "${operation}"`;
 
   return new NativeAdapterError({
     code: 'BRIDGE_ERROR',

@@ -1,4 +1,4 @@
-import { NativeAdapterError } from './errors';
+import { NativeAdapterError, normalizeBackendEnvelopeError } from './errors';
 import type {
   DesktopItem,
   DesktopItemKind,
@@ -67,6 +67,36 @@ export function assertCallback<T extends (...args: never[]) => void>(
   if (typeof callback !== 'function') {
     invalidArgument(operation, 'callback must be a function');
   }
+}
+
+export function unwrapEnvelope(value: unknown, operation: string): unknown {
+  if (!isRecord(value) || typeof value.ok !== 'boolean') {
+    invalidResponse(operation, 'pywebview response must be an envelope { ok, data | error }');
+  }
+
+  if (value.ok) {
+    if (!('data' in value)) {
+      invalidResponse(operation, 'pywebview success envelope is missing "data"');
+    }
+    return value.data;
+  }
+
+  if (!isRecord(value.error)) {
+    invalidResponse(operation, 'pywebview error envelope is missing "error" object');
+  }
+
+  if (typeof value.error.code !== 'string' || value.error.code.trim().length === 0) {
+    invalidResponse(operation, 'pywebview error envelope is missing valid "error.code"');
+  }
+
+  if (typeof value.error.message !== 'string') {
+    invalidResponse(operation, 'pywebview error envelope is missing valid "error.message"');
+  }
+
+  throw normalizeBackendEnvelopeError(
+    { code: value.error.code, message: value.error.message },
+    operation,
+  );
 }
 
 export function validateTarget(value: unknown, operation: string, index: number): Target {
@@ -161,7 +191,7 @@ export function validateWorkspace(value: unknown, operation: string): Workspace 
 
 export function validateLaunchResult(value: unknown, operation: string): null {
   if (value !== null && value !== undefined) {
-    invalidResponse(operation, 'launch_item response must be null');
+    invalidResponse(operation, 'launch_item response data must be null');
   }
 
   return null;
