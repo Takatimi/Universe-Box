@@ -14,3 +14,5 @@ a9ef70f 轨道交互。
 Python 宿主切换，离线 node --test src/host.test.mjs 4/4，通过默认等待、显式 mock、宿主屏蔽和清理。
 71d7d19 宿主检测。
 bacc96d 补充已注入完整 API 的晚加载路径与初始隐藏。离线 Node 5/5、tsc、Vite、Edge 默认0条、?mock=1 交互、pywebview空对象阻止示例及缺适配层提示均通过。
+b3e5c82 Python 宿主入口。
+离线清理核实 ub05bb，8份源码副本哈希与工作树相同，解除94个内部 junction，剩余清理受阻详见失败记录。未变更共享缓存。
