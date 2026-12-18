@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from backend.bridge import Api, Debounce, dispatch
 from backend.ui import serve
+from backend.navigation import restrict_navigation
 
 
 class Bridge(unittest.TestCase):
@@ -54,6 +55,25 @@ class Bridge(unittest.TestCase):
         win = Mock()
         dispatch(win, "window-visibility-changed", dict(visible=False))
         self.assertIn('"visible": false', win.run_js.call_args.args[0])
+
+    def test_navigation(self):
+        class Hook:
+            def __iadd__(self, handler):
+                self.handler = handler
+                return self
+
+        core = Mock(NavigationStarting=Hook(), FrameNavigationStarting=Hook(),
+                    NewWindowRequested=Hook())
+        app = "http://127.0.0.1:8123/token/index.html"
+        restrict_navigation(core, app)
+        for destination in [app, app + "?mock=1", "file:///x", "https://example.invalid"]:
+            args = Mock(Uri=destination, Cancel=False, Handled=False)
+            core.NavigationStarting.handler(None, args)
+            self.assertEqual(args.Cancel, destination != app)
+            core.FrameNavigationStarting.handler(None, args)
+            self.assertTrue(args.Cancel)
+            core.NewWindowRequested.handler(None, args)
+            self.assertTrue(args.Handled)
 
     def test_origin(self):
         with TemporaryDirectory() as temp:

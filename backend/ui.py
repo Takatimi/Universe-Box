@@ -1,4 +1,4 @@
-﻿"""Serve only a fixed, in-memory Vite build on a private loopback origin."""
+"""Serve only a fixed, in-memory Vite build on a private loopback origin."""
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import secrets
@@ -28,6 +28,7 @@ def bundle(root):
 @contextmanager
 def serve(root):
     files = bundle(root)
+    files["bootstrap.html"] = TYPES[".html"], b"<!doctype html><title>Universe Box</title>"
     prefix = "/" + secrets.token_hex(24) + "/"
 
     class Local(BaseHTTPRequestHandler):

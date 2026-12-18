@@ -5,6 +5,7 @@ from threading import Event
 from time import monotonic
 
 from .bridge import Api, Debounce, dispatch, watch
+from .navigation import secure_window
 from .service import Desktop
 from .ui import serve
 from .windows import WindowsShell
@@ -26,18 +27,30 @@ def main():
     def changed():
         pending.change(monotonic())
 
+    guarded = Event()
+
     def trusted():
-        return not stop.is_set() and window.get_current_url() == url
+        return guarded.is_set() and not stop.is_set() and window.get_current_url() == url
 
     def on_load():
+        if not guarded.is_set() and window.get_current_url() == bootstrap:
+            try:
+                secure_window(window.native, url)
+                guarded.set()
+                window.load_url(url)
+            except Exception:
+                guarded.clear()
+                window.destroy()
+                raise
+            return
         if not trusted():
             window.destroy()
             return
         window.run_js("""
             for (const type of ['dragover', 'drop']) {
                 window.addEventListener(type, e => {
-                    if (e.dataTransfer?.types.includes('Files')) {
-                        e.preventDefault()
+                    e.preventDefault()
+                    if (e.dataTransfer?.types.some(t => ['Files', 'text/uri-list'].includes(t))) {
                         e.stopImmediatePropagation()
                     }
                 }, true)
@@ -68,7 +81,9 @@ def main():
         api = Api(desktop, trusted, changed, sync)
         webview.settings["ALLOW_FILE_URLS"] = False
         webview.settings["ALLOW_DOWNLOADS"] = False
-        window = webview.create_window("Universe Box", url=url, js_api=api,
+        webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
+        bootstrap = url.removesuffix("index.html") + "bootstrap.html"
+        window = webview.create_window("Universe Box", url=bootstrap, js_api=api,
                                        width=1100, height=740)
         window.events.loaded += on_load
         window.events.closed += stop.set
