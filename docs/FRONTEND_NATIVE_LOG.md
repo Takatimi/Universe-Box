@@ -90,3 +90,23 @@
   - 命令：`node --test "<scratch>\test-commands.mjs"`
   - 结果：`5/5` 通过（涵盖位置参数核对、`null` 清除归属、`{ ok: false, error }` 路径脱敏映射、畸形 DTO 拦截、前置参数校验以及等待 `pywebviewready` 就绪后调用）。
 
+### 3.4 事件监听切换至 `window` `CustomEvent`（`events.ts`）
+
+- **实现内容**：
+  - 移除 `@tauri-apps/api/event` 依赖，改为在 `window` 上通过 `addEventListener` / `removeEventListener` 监听 `CustomEvent` 并读取 `event.detail`。
+  - `onDesktopChanged(callback)` 监听 `desktop-changed`（校验 `detail` 为 `null`/`undefined`）；`onWindowVisibilityChanged(callback)` 监听 `window-visibility-changed`（校验 `detail` 为 `{ visible: boolean }` 并向 `callback` 传入 `boolean`）。
+  - 返回 `Promise<UnlistenFn>`，解绑函数严格幂等、防重复解绑、防解绑后触发回调，并安全吸收 teardown 异常；缺少 `window` 时返回 `PYWEBVIEW_UNAVAILABLE`。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-events.mjs"`
+  - 结果：`3/3` 通过（涵盖 `desktop-changed` 与 `window-visibility-changed` 投递、畸形载荷过滤、幂等解绑无泄漏、非法 callback 与缺 `window` 错误处理）。
+
+### 3.5 本轮临时下载依赖清理记录
+
+- **清理绝对路径**（均归属本会话外部临时目录 `C:\Users\Takatimi\AppData\Roaming\orca\agy-sessions\b22b72ee8c2796d6ebda7b165a41533b\brain\1cf89eab-5513-4e0d-9b4c-b6587e8f3f5a\scratch`）：
+  - `...\scratch\node_modules`（含此前临时下载的 `typescript`、`@tauri-apps/api`）— 已删除
+  - `...\scratch\package.json` — 已删除
+  - `...\scratch\package-lock.json` — 已删除
+  - `...\scratch\tsconfig.verify.json` — 已删除
+- **未触及项**：仓库源码、`docs/` 日志及系统/全局 npm 缓存均未受影响。
+- **剩余项**：该外部临时目录中仅保留 6 个零外部依赖的本地 Node 24 测试脚本（`mock-loader.mjs`、`test-*.mjs`），无任何已下载第三方依赖残留。
+

@@ -1,73 +1,66 @@
-import { listen, type Event } from '@tauri-apps/api/event';
-import { NativeAdapterError, normalizeNativeError } from './errors';
-import {
-  TAURI_EVENTS,
-  type DesktopChanged,
-  type UnlistenFn,
-  type WindowVisibilityChanged,
-} from './types';
+import { getBrowserWindow, NativeAdapterError } from './errors';
+import { NATIVE_EVENTS, type UnlistenFn } from './types';
 import { assertCallback, isWindowVisibilityChangedPayload } from './validators';
 
-function createSafeUnlisten(
-  rawUnlisten: UnlistenFn,
-  onDispose: () => void,
-): UnlistenFn {
+function extractCustomEventDetail(event: Event): unknown {
+  if ('detail' in event) {
+    return (event as CustomEvent<unknown>).detail;
+  }
+  return null;
+}
+
+function subscribeWindowCustomEvent(
+  eventName: string,
+  handler: (detail: unknown) => void,
+): Promise<UnlistenFn> {
+  const win = getBrowserWindow();
+  if (
+    !win ||
+    typeof win.addEventListener !== 'function' ||
+    typeof win.removeEventListener !== 'function'
+  ) {
+    return Promise.reject(
+      new NativeAdapterError({
+        code: 'PYWEBVIEW_UNAVAILABLE',
+        message: `Browser window event target is not available for "${eventName}"`,
+        source: 'adapter',
+        operation: eventName,
+      }),
+    );
+  }
+
   let disposed = false;
 
-  return () => {
+  const listener: EventListener = (event: Event) => {
     if (disposed) {
       return;
     }
+    handler(extractCustomEventDetail(event));
+  };
 
+  win.addEventListener(eventName, listener);
+
+  const unlisten: UnlistenFn = () => {
+    if (disposed) {
+      return;
+    }
     disposed = true;
-    onDispose();
-
     try {
-      rawUnlisten();
+      win.removeEventListener(eventName, listener);
     } catch {
       // Suppress teardown errors so unmount cleanup remains safe and idempotent.
     }
   };
-}
 
-async function subscribeEvent<TPayload>(
-  eventName: string,
-  handler: (event: Event<TPayload>) => void,
-): Promise<UnlistenFn> {
-  let active = true;
-
-  try {
-    const rawUnlisten = await listen<TPayload>(eventName, (event) => {
-      if (!active) {
-        return;
-      }
-      handler(event);
-    });
-
-    if (typeof rawUnlisten !== 'function') {
-      throw new NativeAdapterError({
-        code: 'INVALID_RESPONSE',
-        message: `listen("${eventName}") did not return an unlisten function`,
-        source: 'adapter',
-        operation: eventName,
-      });
-    }
-
-    return createSafeUnlisten(rawUnlisten, () => {
-      active = false;
-    });
-  } catch (error) {
-    active = false;
-    throw normalizeNativeError(error, eventName);
-  }
+  return Promise.resolve(unlisten);
 }
 
 export async function onDesktopChanged(callback: () => void): Promise<UnlistenFn> {
-  const eventName = TAURI_EVENTS.DESKTOP_CHANGED;
+  const eventName = NATIVE_EVENTS.DESKTOP_CHANGED;
   assertCallback(callback, eventName);
 
-  return subscribeEvent<DesktopChanged>(eventName, (event) => {
-    if (event.payload !== null && event.payload !== undefined) {
+  return subscribeWindowCustomEvent(eventName, (detail) => {
+    if (detail !== null && detail !== undefined) {
       return;
     }
     callback();
@@ -77,13 +70,13 @@ export async function onDesktopChanged(callback: () => void): Promise<UnlistenFn
 export async function onWindowVisibilityChanged(
   callback: (visible: boolean) => void,
 ): Promise<UnlistenFn> {
-  const eventName = TAURI_EVENTS.WINDOW_VISIBILITY_CHANGED;
+  const eventName = NATIVE_EVENTS.WINDOW_VISIBILITY_CHANGED;
   assertCallback(callback, eventName);
 
-  return subscribeEvent<WindowVisibilityChanged>(eventName, (event) => {
-    if (!isWindowVisibilityChangedPayload(event.payload)) {
+  return subscribeWindowCustomEvent(eventName, (detail) => {
+    if (!isWindowVisibilityChangedPayload(detail)) {
       return;
     }
-    callback(event.payload.visible);
+    callback(detail.visible);
   });
 }
