@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { syncOrbitAnimations } from './orbitMotion.ts'
+import { bindOrbitPauseLifecycle, syncOrbitAnimations } from './orbitMotion.ts'
 
 function createFakeAnim(planetId, animationName = 'orbit', initialRate = 1) {
   return {
@@ -137,4 +137,176 @@ test('leaving hover resumes a paused satellite and smoothly accelerates back to 
   assert.equal(work.playbackRate, 1)
   assert.equal(work.playState, 'running')
   assert.equal(queue.length, 0)
+})
+
+function createMockEventTarget() {
+  const listeners = new Map()
+  return {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      listeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn)
+    },
+    emit(type) {
+      for (const fn of listeners.get(type) ?? []) fn()
+    },
+    listenerCount(type) {
+      return listeners.get(type)?.size ?? 0
+    },
+  }
+}
+
+test('REG-M1-02: window blur/focus and visibilitychange invoke pause() and resume cleanly', () => {
+  const docTarget = createMockEventTarget()
+  const doc = {
+    hidden: false,
+    focused: true,
+    hasFocus() {
+      return this.focused
+    },
+    addEventListener: docTarget.addEventListener.bind(docTarget),
+    removeEventListener: docTarget.removeEventListener.bind(docTarget),
+  }
+  const win = createMockEventTarget()
+  const reducedTarget = createMockEventTarget()
+  const reducedMedia = {
+    matches: false,
+    addEventListener: reducedTarget.addEventListener.bind(reducedTarget),
+    removeEventListener: reducedTarget.removeEventListener.bind(reducedTarget),
+  }
+
+  const work = createFakeAnim('work', 'orbit', 1)
+  const tools = createFakeAnim('tools', 'orbit', 1)
+  let clock = 0
+  let nextId = 1
+  const pending = new Map()
+
+  const dispose = bindOrbitPauseLifecycle({
+    doc,
+    win,
+    reducedMedia,
+    getAnimations: () => [work, tools],
+    visible: true,
+    dragging: false,
+    pausedIds: new Set(),
+    durationMs: 200,
+    now: () => clock,
+    requestFrame: cb => {
+      const id = nextId++
+      pending.set(id, cb)
+      return id
+    },
+    cancelFrame: id => {
+      pending.delete(id)
+    },
+  })
+
+  // Initially active and running
+  assert.equal(work.playState, 'running')
+  assert.equal(tools.playState, 'running')
+  assert.equal(work.pauseCalls, 0)
+
+  // Window loses focus (blur) -> immediately calls pause() with zero rAF
+  doc.focused = false
+  win.emit('blur')
+  assert.equal(work.playbackRate, 0)
+  assert.equal(work.playState, 'paused')
+  assert.equal(work.pauseCalls, 1)
+  assert.equal(tools.playbackRate, 0)
+  assert.equal(tools.playState, 'paused')
+  assert.equal(tools.pauseCalls, 1)
+  assert.equal(pending.size, 0)
+
+  // Document also becomes hidden; regaining focus while hidden MUST stay paused
+  doc.hidden = true
+  docTarget.emit('visibilitychange')
+  doc.focused = true
+  win.emit('focus')
+  assert.equal(work.playState, 'paused')
+  assert.equal(tools.playState, 'paused')
+  assert.equal(pending.size, 0)
+
+  // Document becomes visible again -> play() called and smooth ramp restores rate to 1
+  clock = 100
+  doc.hidden = false
+  docTarget.emit('visibilitychange')
+  assert.equal(work.playState, 'running')
+  assert.equal(work.playCalls, 1)
+  assert.equal(tools.playState, 'running')
+  assert.equal(tools.playCalls, 1)
+  assert.equal(pending.size, 1)
+
+  clock = 300
+  const [id, cb] = pending.entries().next().value
+  pending.delete(id)
+  cb()
+  assert.equal(work.playbackRate, 1)
+  assert.equal(tools.playbackRate, 1)
+  assert.equal(pending.size, 0)
+
+  // pagehide pauses immediately; pageshow resumes
+  win.emit('pagehide')
+  assert.equal(work.playState, 'paused')
+  assert.equal(work.playbackRate, 0)
+  assert.equal(tools.playState, 'paused')
+
+  clock = 400
+  win.emit('pageshow')
+  assert.equal(work.playState, 'running')
+  assert.equal(pending.size, 1)
+
+  // Reduced-motion media query turning on cancels ramp and pauses immediately
+  reducedMedia.matches = true
+  reducedTarget.emit('change')
+  assert.equal(pending.size, 0)
+  assert.equal(work.playState, 'paused')
+  assert.equal(work.playbackRate, 0)
+
+  // Cleanup removes all registered listeners
+  dispose()
+  assert.equal(docTarget.listenerCount('visibilitychange'), 0)
+  assert.equal(win.listenerCount('blur'), 0)
+  assert.equal(win.listenerCount('focus'), 0)
+  assert.equal(win.listenerCount('pagehide'), 0)
+  assert.equal(win.listenerCount('pageshow'), 0)
+  assert.equal(reducedTarget.listenerCount('change'), 0)
+})
+
+test('REG-M1-02: mounts paused when window is initially unfocused and resumes on focus', () => {
+  const docTarget = createMockEventTarget()
+  const doc = {
+    hidden: false,
+    hasFocus: () => false,
+    addEventListener: docTarget.addEventListener.bind(docTarget),
+    removeEventListener: docTarget.removeEventListener.bind(docTarget),
+  }
+  const win = createMockEventTarget()
+  const reducedMedia = Object.assign(createMockEventTarget(), { matches: false })
+  const work = createFakeAnim('work', 'orbit', 1)
+
+  const dispose = bindOrbitPauseLifecycle({
+    doc,
+    win,
+    reducedMedia,
+    getAnimations: () => [work],
+    visible: true,
+    dragging: false,
+    pausedIds: new Set(),
+    durationMs: 0,
+    requestFrame: () => 0,
+    cancelFrame: () => {},
+  })
+
+  assert.equal(work.playState, 'paused')
+  assert.equal(work.playbackRate, 0)
+  assert.equal(work.pauseCalls, 1)
+
+  win.emit('focus')
+  assert.equal(work.playState, 'running')
+  assert.equal(work.playbackRate, 1)
+  assert.equal(work.playCalls, 1)
+
+  dispose()
 })

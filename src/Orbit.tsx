@@ -1,6 +1,6 @@
 ﻿import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { deriveCelestialBody, type CelestialBody, type SatelliteOrbit } from './orbitLayout'
-import { syncOrbitAnimations, type OrbitAnimationLike } from './orbitMotion'
+import { deriveSolarSystem, type CelestialBody, type SatelliteOrbit } from './orbitLayout'
+import { bindOrbitPauseLifecycle, type OrbitAnimationLike } from './orbitMotion'
 import { derivePlanetTexture, deriveStarTexture } from './planetTexture'
 import './orbit.css'
 
@@ -139,10 +139,10 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
   const [focusedId, setFocusedId] = useState<string | null>(null)
   const [over, setOver] = useState<string>()
 
-  const bodies = useMemo(
-    () => targets.map(target => ({ target, body: deriveCelestialBody(target.id) })),
-    [targets],
-  )
+  const bodies = useMemo(() => {
+    const derived = deriveSolarSystem(targets)
+    return targets.map((target, index) => ({ target, body: derived[index] }))
+  }, [targets])
   const layoutKey = targets.map(t => t.id).join('\0')
 
   useEffect(() => {
@@ -157,26 +157,15 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
     if (hoveredId) pausedIds.add(hoveredId)
     if (focusedId) pausedIds.add(focusedId)
 
-    let cancelRamp = () => {}
-
-    function adjust() {
-      cancelRamp()
-      const globalStop = document.hidden || !visible || reduced.matches
-      cancelRamp = syncOrbitAnimations(collectOrbitAnimations(root!), {
-        globalStop,
-        dragging,
-        pausedIds,
-      })
-    }
-
-    adjust()
-    document.addEventListener('visibilitychange', adjust)
-    reduced.addEventListener('change', adjust)
-    return () => {
-      cancelRamp()
-      document.removeEventListener('visibilitychange', adjust)
-      reduced.removeEventListener('change', adjust)
-    }
+    return bindOrbitPauseLifecycle({
+      doc: document,
+      win: window,
+      reducedMedia: reduced,
+      getAnimations: () => collectOrbitAnimations(root),
+      visible,
+      dragging,
+      pausedIds,
+    })
   }, [visible, dragging, hoveredId, focusedId, layoutKey])
 
   const satelliteEntries = bodies.filter(
@@ -184,21 +173,32 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
       !entry.body.isStar,
   )
 
+  const orbitTracks = useMemo(() => {
+    const byRadius = new Map<number, { radiusCqw: number; ids: string[] }>()
+    for (const { target, body } of satelliteEntries) {
+      const existing = byRadius.get(body.radiusCqw)
+      if (existing) {
+        existing.ids.push(target.id)
+      } else {
+        byRadius.set(body.radiusCqw, { radiusCqw: body.radiusCqw, ids: [target.id] })
+      }
+    }
+    return [...byRadius.values()].sort((a, b) => a.radiusCqw - b.radiusCqw)
+  }, [satelliteEntries])
+
   return (
     <div className="system" ref={system}>
-      {satelliteEntries.map(({ target, body }) => {
-        const active =
-          hoveredId === target.id ||
-          focusedId === target.id ||
-          selected === target.id ||
-          (dragging && over === target.id)
+      {orbitTracks.map(track => {
+        const active = track.ids.some(
+          id => hoveredId === id || focusedId === id || selected === id || (dragging && over === id),
+        )
         return (
           <span
-            key={`track-${target.id}`}
+            key={`track-${track.radiusCqw}`}
             className="orbit-track"
             aria-hidden="true"
             data-active={active}
-            style={{ '--orbit-radius': `${body.radiusCqw}cqw` } as CSSProperties}
+            style={{ '--orbit-radius': `${track.radiusCqw}cqw` } as CSSProperties}
           />
         )
       })}
