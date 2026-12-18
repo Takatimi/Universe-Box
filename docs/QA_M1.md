@@ -1,7 +1,8 @@
 # Universe Box M1 独立缺陷调查与回归验证报告
 
 > **调查性质**：基于 `master` 提交 `49142e3` 的独立只读缺陷调查与契约审计（不修改任何产品代码、不触碰真实桌面、不安装任何工具或依赖）。  
-> **报告日期**：2026-12-18
+> **报告日期**：2026-12-18  
+> **增量更新说明**：保留 `28b95cb` 前序调查记录（第 1–4 节）；针对项目负责人最新架构切换通知（宿主切换为 `Python 3.12 + pywebview (WebView2) + React/Vite`），在第 5 节增量补充宿主只读探测、新增测试用例矩阵、离线 Python PoC 实证、宿主缺陷检查重点与阻塞/未测清单。
 
 ---
 
@@ -184,3 +185,106 @@
 3. **前端事件监听清理与防重入（`QA-M1-17`）**：在 React StrictMode 或组件反复挂载/卸载下验证 `unlisten` 正确调用无重复触发；快速连点 `launch_item` 与高频连续拖放无竞态报错与状态回弹。
 4. **桌面批量变更压力测试**：在模拟桌面目录一次性批量创建/重命名/删除 50 个文件，验证 `desktop-changed` 防抖合并、串行刷新不丢最终态且 UI 不卡顿。
 5. **异常恢复回归**：破坏 `assignments.json`（截断/非法 JSON/只读权限）后冷启动与拖放，验证错误提示清晰、旧状态保留、前端回滚且绝不触碰任何桌面原件。
+
+---
+
+## 5. 架构切换增量审计：Python 3.12 + pywebview 宿主（2026-12-18 增量更新）
+
+> **更新依据**：项目负责人最新架构切换通知——桌面宿主由 Tauri 切换为 `Python 3.12 + pywebview（系统 WebView2）+ React/Vite`，沿用既有 DTO 与事件名；桥接层通过 `window.pywebview.api` 暴露按位置传参的 `get_workspace()`、`assign_item(itemId, targetId)`、`launch_item(itemId)`，统一返回 `{ ok: true, data }` 或 `{ ok: false, error: { code, message } }`；前端必须在 `pywebviewready` 后调用；后端事件经由 `window` 的 `CustomEvent` 派发且载荷位于 `event.detail`。  
+> **离线与红线核验**：本轮严格离线（未下载或安装任何 Python/npm 包或系统组件），未改产品代码、未动真实桌面；所有 Python 3.12 文件安全 PoC 仅在 `$env:TEMP\ubox-qa-m1-py-*` / `$env:TEMP\ubox-qa-m1-lnk-*` 中执行并于 `finally` 块清理完毕（`temp_cleaned: true`）。
+
+### 5.1 本机离线 Python 3.12 与 pywebview 只读探测快照
+
+| 检查项 | 状态 | 离线只读探测证据 |
+|---|---|---|
+| 默认 `python`（PATH 首位） | 可用 | `Python 3.12.7`（`D:\software\anaconda3\python.exe`） |
+| 另一本机 Python（`py -0p` 默认） | 可用 | `Python 3.12.8`（`E:\ProgramFiles\python\python.exe`） |
+| `pywebview`（`import webview`） | **缺失（阻塞）** | 两套 Python 3.12 均报错 `ModuleNotFoundError: No module named 'webview'` |
+| `pythonnet`（`import clr`） | **缺失（阻塞）** | `D:\software\anaconda3\python.exe` 中 `import clr` 失败（Windows 下 `pywebview` 使用 EdgeChromium/WinForms 后端通常依赖 `pythonnet`） |
+| `win32com` / `PIL` | 可用（Anaconda） | `D:\software\anaconda3\python.exe` 中 `mod_win32com: true`、`mod_PIL: true` |
+| `WebView2 Runtime` | 可用 | `159.0.4402.55`（系统已预装，与 1.2 节一致） |
+| 仓库契约与代码现状 | **未同步 / 未合入** | `Takatimi/qa-m1`（基于 `28b95cb`）仍仅有 `docs/CONTRACT.md`（仍为 Tauri `invoke`/`listen` 契约）、`docs/ISSUES_AND_FAILURES.md` 与本报告；Python 宿主与 React/Vite 代码尚未合入 |
+
+### 5.2 新宿主增量测试用例矩阵（`QA-M1-18` ~ `QA-M1-32`）
+
+> 状态说明沿用第 2 节：`已验证问题`（静态审计及/或离线 Python `$env:TEMP` PoC 已证实缺陷/陷阱）、`阻塞`（因离线环境缺少 `pywebview`/`pythonnet` 及仓库尚未合入 Python 宿主与前端代码无法动态执行）、`未测`（待前后端与离线依赖就绪后联调补测）。
+
+| 用例编号 | 方向 | 场景 | 前置条件 | 复现步骤 | 预期结果（附新宿主契约依据） | 实际结果 / 离线 PoC 与审计证据 | 判定状态 |
+|---|---|---|---|---|---|---|---|
+| `QA-M1-18` | 1. `pywebviewready` 时序 | `pywebviewready` 触发前调用 `window.pywebview.api` 竞态 | Python + pywebview 宿主与 React/Vite 前端 | 1. 在页面脚本顶层或首次渲染阶段（`pywebviewready` 之前）直接调用 `get_workspace()`。<br>2. 观察是否触发 `TypeError: Cannot read properties of undefined` 或未捕获 Promise rejection。 | 前端桥接封装层必须等待 `pywebviewready` 后再调用 `window.pywebview.api`，ready 前的调用应排队或返回受控 `NOT_READY` 状态，不得崩溃或静默丢弃。 | 宿主与前端代码未合入且本机无 `pywebview`；另 `docs/CONTRACT.md` 尚未更新 `pywebviewready` 初始化时序约束。 | **阻塞** |
+| `QA-M1-19` | 1. `pywebviewready` 时序 | 监听器晚于 `pywebviewready` 注册（missed event）导致永久挂起 | Python + pywebview 宿主与 React/Vite 前端 | 1. 模拟前端模块异步加载（如代码分割或延迟挂载的 React `useEffect`）在 `pywebviewready` 已触发之后才调用 `window.addEventListener('pywebviewready', ...)`。<br>2. 观察首屏是否一直停留在 loading 态。 | 桥接初始化必须具备 missed-event 兜底：若 `window.pywebview?.api?.get_workspace` 已就绪（或入口 `<head>` 预埋同步监听标志），应立即 resolve，不得死等已错过的事件。 | 宿主与前端代码未合入且本机无 `pywebview`；若仅依赖 `addEventListener('pywebviewready', ...)` 无就绪态探测，必然存在 missed-event 卡死风险（列为缺陷检查重点 `DEF-M1-10`）。 | **阻塞** |
+| `QA-M1-20` | 1. `pywebviewready` 时序 | 重复注册、React StrictMode 双挂载与页面重载（reload）幂等性 | Python + pywebview 宿主与 React/Vite 前端 | 1. 在 React StrictMode 下挂载/卸载/再挂载根组件。<br>2. 触发页面 reload（`location.reload()` 或开发期 HMR），检查 `pywebviewready` 与 `CustomEvent` 监听器数量及 `get_workspace()` 调用次数。 | 卸载时移除 `pywebviewready` 与 `desktop-changed` / `window-visibility-changed` 监听；页面重载后能重新完成握手，不产生重复回调或内存泄漏。 | 前端与宿主尚未落地，待联调验证。 | **未测** |
+| `QA-M1-21` | 2. 桥接权限 | `js_api` 白名单暴露校验（防止私有属性/方法与宿主对象泄漏） | Python + pywebview 宿主 | 1. 在 DevTools/页面脚本检查 `Object.keys(window.pywebview.api)` 及其原型链。<br>2. 尝试调用 `_internal_*`、`__dict__`、`window` 引用、服务层对象方法。 | `window.pywebview.api` 仅暴露 `get_workspace`、`assign_item`、`launch_item` 三个白名单方法；严禁传入持有 `webview.Window` / 文件系统 service 公开属性的实例作为 `js_api` 导致内部能力泄漏。 | 离线静态审计确认 `pywebview` 会遍历 `js_api` 实例的非下划线可调用属性；若后端将控制器/窗口/状态对象直接挂在 `js_api` 公开属性上，JS 侧可直接触达；动态验证因缺少 `pywebview` 阻塞。 | **阻塞** |
+| `QA-M1-22` | 2. 桥接权限 | 按位置传参缺参、多参、异常类型导致 Python `TypeError` 或 traceback 泄漏 | 本机 Python 3.12.7（静态/Mock PoC）；动态需 `pywebview` | 1. 依次调用 `assign_item("only_one")`、`assign_item("a", "b", "extra")`、`assign_item(null, 123)`、`launch_item({})`、`get_workspace("extra")`。<br>2. 检查返回信封及异常堆栈是否暴露 Python 类名/文件名/行号。 | 后端桥接入口必须拦截参数个数与类型错误，统一返回 `{ ok: false, error: { code: "INVALID_ARGUMENT", message } }`，严禁向上抛出未捕获 `TypeError` 或泄漏 Python traceback 与本地路径。 | 离线 Python 3.12 Mock PoC 实证：普通位置参数方法缺参抛出 `TypeError: MockApi.assign_item() missing 1 required positional argument: 'target_id'`，多参抛出 `TypeError: MockApi.assign_item() takes 3 positional arguments but 4 were given`（若不包 `*args` + 参数校验 + 顶层异常兜底，pywebview 会将异常信息回传前端）。 | **已验证问题** |
+| `QA-M1-23` | 2. 桥接权限 | 统一返回信封 `{ ok, data/error }` 契约一致性与错误脱敏 | Python + pywebview 宿主 | 1. 分别触发成功、业务失败（`ITEM_NOT_FOUND`、`TARGET_NOT_FOUND`、`ACCESS_DENIED`）与内部异常（模拟只读 `assignments.json` / 未知异常）。<br>2. 校验返回结构与 `error.message` 内容。 | 所有 3 个接口均返回 `{ ok: true, data }` 或 `{ ok: false, error: { code, message } }`；`code` 属于既定枚举；`message` 不含绝对路径、用户名或 Python traceback。 | 宿主代码未合入且 `docs/CONTRACT.md` 仍写旧 Tauri “业务失败 reject AppError”，尚未同步为信封契约（见 `DEF-M1-11`）。 | **阻塞** |
+| `QA-M1-24` | 3. 外部导航 | 拖入本地文件或外部链接触发 WebView2 默认导航劫持 | Python + pywebview 宿主与 React/Vite 前端 | 1. 从资源管理器拖入 `.txt`/`.html`/图片/快捷方式，或从浏览器拖入 `https://...` 链接至窗口任意空白区与星球区。<br>2. 观察页面 URL 是否跳转到 `file:///...` 或外部站点。 | 前端全局拦截 `dragover`/`drop`（`preventDefault()`）且宿主侧拦截非本源导航；拖入外部文件/链接不得劫持当前页面，也不得移动/修改源文件。 | 宿主与前端未合入且无 `pywebview`；结合 `DEF-M1-03`，WebView2 默认允许拖放触发导航，若未双层拦截将直接导致页面跳离应用。 | **阻塞** |
+| `QA-M1-25` | 3. 外部导航 | `target="_blank"`、`window.open`、外链点击与快捷键跳出拦截 | Python + pywebview 宿主与 React/Vite 前端 | 1. 在页面内触发 `window.open('https://example.com')`、`<a href="https://example.com" target="_blank">`、中键点击、Backspace/Alt+Left 导航。<br>2. 检查是否弹出不受控 WebView2 子窗口或离开应用本源。 | WebView2 宿主侧拦截 `NewWindowRequested` / 非本源 `NavigationStarting`，禁止在应用窗口内打开任意外部网页或弹出脱离策略的 WebView 窗口。 | 宿主未合入且无 `pywebview`，动态验证阻塞。 | **阻塞** |
+| `QA-M1-26` | 3. 外部导航 | 非本源页面接触 `window.pywebview.api` 的隔离与拦截 | Python + pywebview 宿主 | 1. 尝试通过重定向、`location.href`、`iframe` 或拖入本地 HTML 文件加载非本源页面。<br>2. 在非本源上下文探测 `window.pywebview` / `window.pywebview.api` 是否可访问并可执行 `get_workspace()` / `launch_item()`。 | 宿主严格限制仅允许应用本源（打包本地资源或受控 localhost/随机 token 端口）加载，阻断一切非本源导航与跨源 iframe 桥接注入，防止任意外部页面调用桌面桥接 API。 | 静态安全审计确认：若 `pywebview` 仅靠前端拦截而未在 WebView2 导航层封堵非本源页面，一旦发生导航逃逸，注入的 `window.pywebview.api` 将直接暴露给不可信页面（见 `DEF-M1-12`）；动态验证阻塞。 | **阻塞** |
+| `QA-M1-27` | 4. 隐藏停动 | 最小化、隐藏到托盘、失焦与恢复时的 `CustomEvent.detail` 派发闭环 | Python + pywebview 宿主与 React/Vite 前端 | 1. 依次执行：最小化窗口、隐藏到系统托盘、点击其他应用使窗口失焦，再逐一恢复显示与聚焦。<br>2. 监听 `window.addEventListener('window-visibility-changed', e => ...)`，记录 `e.detail` 与 `document.visibilityState`。 | 每次状态切换均通过 `window.dispatchEvent(new CustomEvent('window-visibility-changed', { detail }))` 正确派发；隐藏/最小化/失焦后动画停止且后台 CPU 趋近 0%；恢复后准确续播。 | 宿主与前端未合入且无 `pywebview`；另需特别防范 Windows WebView2 失焦/遮挡时 `document.visibilityState` 仍为 `"visible"` 及隐藏态调用 `evaluate_js` 丢事件的缺陷（见 `DEF-M1-13`）。 | **阻塞** |
+| `QA-M1-28` | 4. 隐藏停动 | `document.visibilityState` 与后端 `CustomEvent` 双源联动与冲突仲裁 | Python + pywebview 宿主与 React/Vite 前端 | 1. 模拟先收到 `visibilitychange`（`hidden`）再收到迟到的宿主 `CustomEvent`，或冷启动时窗口已在托盘隐藏态。<br>2. 验证前端动画调度器状态与 CPU 占用。 | 前端以“任一来源指示不可见/最小化/失焦即暂停、两者均活跃才运行”的保守状态机驱动，且首屏握手后同步宿主当前真实窗口态，杜绝状态错位空转。 | 前端与宿主未落地，待联调验证。 | **未测** |
+| `QA-M1-29` | 5. 文件安全（Python 宿主） | 双桌面同名冲突与 Python 路径规范化哈希漂移 | 本机 Python 3.12.7（`$env:TEMP` PoC） | 1. 在 `$env:TEMP` 构造 `user_desktop\Demo.lnk` 与 `public_desktop\Demo.lnk`。<br>2. 分别对混合大小写、`lower()`、`\\?\` 前缀路径计算 UTF-16LE SHA-256，并验证带 `<source>\0` + `os.path.normcase(os.path.abspath(...))` 时的隔离性。 | 双桌面同名项各自生成唯一且稳定的 `id`；大小写/`\\?\` 变体经统一规范化后哈希一致；后端图标缓存按 `id`（而非 `name`）隔离。 | 离线 Python 3.12 PoC 实证：未规范化时 `hash_mixed = 995e6769218c69d9`、`hash_lower = 761d6fdc0ee2adec`、`hash_verbatim = 851464bc4a5700a4` 三者互异；加入 `<source>\0` 与规范化后 `dual_same_name_distinct_with_source = true`（`temp_cleaned = true`）。契约仍需补齐规范化细则（延续 `DEF-M1-01`）。 | **已验证问题** |
+| `QA-M1-30` | 5. 文件安全（Python 宿主） | Python 侧失效/损坏 `.lnk` 解析静默空目标与 `os.path.islink()` 误判 | 本机 Python 3.12.7 + `win32com`（`$env:TEMP` PoC） | 1. 在 `$env:TEMP` 创建指向不存在目标的 `BrokenTarget.lnk` 及非法二进制头 `Corrupt.lnk`。<br>2. 依次用 `os.path.islink`、`FILE_ATTRIBUTE_REPARSE_POINT` 与 `WScript.Shell.CreateShortcut` 检测其行为。 | 扫描与启动能准确识别 `.lnk` 为普通快捷方式文件，安全处理目标不存在或头部损坏的 `.lnk`，不崩溃、不静默假成功、不泄露绝对路径。 | 离线 Python 3.12 PoC 实证：`lnk_islink = false`、`lnk_is_reparse = false`；`BrokenTarget.lnk` 本身 `exists = true` 但目标 `exists = false`；**`Corrupt.lnk` 经 `WScript.Shell.CreateShortcut` 解析时不抛异常（`corrupt_lnk_error = null`），静默返回空字符串 `TargetPath = ''`**（`temp_cleaned = true`）。若后端未做魔数/目标存在性校验，损坏 `.lnk` 会被静默放行。 | **已验证问题** |
+| `QA-M1-31` | 5. 文件安全（Python 宿主） | Python 3.12 下 NTFS Junction 的 `os.path.islink()` 返回 `False` 越界陷阱 | 本机 Python 3.12.7（`$env:TEMP` PoC） | 1. 在 `$env:TEMP` 创建 `outside_secret\secret.txt` 与 `user_desktop\escape_junction`（`mklink /J`）。<br>2. 对比 `os.path.islink`、`os.path.isjunction`、`os.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT`、`os.path.abspath` 与 `Path.resolve()`。 | 扫描阶段与 `launch_item` 重验阶段均必须拦截所有 Reparse Point（含 Symlink、NTFS Junction、挂载点），且禁止通过 `Path.resolve()` 跟随链接逃逸桌面目录。 | 离线 Python 3.12 PoC 实证关键陷阱：**`junc_islink = false`**，仅靠 `os.path.islink()` 无法拦截 NTFS Junction！同时 `junc_isjunction = true`、`junc_reparse_attr = true`、`junc_abspath_inside = true`，而 `Path.resolve()` 直接逃逸到桌面外（`junc_resolve_escaped = true`，`temp_cleaned = true`）。见 `DEF-M1-14`。 | **已验证问题** |
+| `QA-M1-32` | 5. 文件安全（Python 宿主） | `os.startfile` / `subprocess` 注入风险与拖放原子写入源文件零修改 | 本机 Python 3.12.7（`$env:TEMP` PoC + 静态审计） | 1. 在 `$env:TEMP` 模拟 `assign_item` 临时文件 + `os.replace` 写入 `assignments.json`，比对源桌面文件 `st_ino`/`st_mtime_ns`/`st_size`。<br>2. 审计 Python 宿主启动链路对 `os.startfile` / `subprocess` 的参数与协议面风险（含特殊字符文件名、URL 协议、UNC 路径）。 | 1. `assign_item` 仅更新应用数据目录 `assignments.json`，源文件零修改（`st_ino`/`st_mtime_ns`/`st_size` 不变）。<br>2. `launch_item` 严禁 `subprocess(..., shell=True)`，严禁将未重验字符串传入 `os.startfile`（防止 `http://`/`ms-msdt:`/`\\server\share` 协议或 UNC 注入），必须重验为 KnownFolder 非 Reparse Point 直接子项后再调用。 | 离线 Python 3.12 PoC 实证原子写入后 `source_unchanged = true`（`temp_cleaned = true`）；启动注入动态 Fuzz 因宿主代码未合入暂列未测/阻塞，静态风险与硬性防护要求已登记为 `DEF-M1-15`。 | **阻塞** |
+
+### 5.3 新宿主新增已验证问题与高危缺陷检查重点（`DEF-M1-10` ~ `DEF-M1-15`）
+
+> 说明：以下为针对 `Python 3.12 + pywebview` 宿主架构新增的 **6 项关键问题/陷阱（P1：5 项，P2：1 项）**，其中 3 项已通过离线 Python 3.12 PoC 在 `$env:TEMP` 实证，其余 3 项基于新宿主契约与现有 `docs/CONTRACT.md` 静态审计确认。
+
+#### `DEF-M1-10` [P1] `pywebviewready` 缺少 missed-event 兜底与重复初始化幂等约定
+- **现象**：前端若仅在 React `useEffect` 或异步 chunk 中注册 `window.addEventListener('pywebviewready', ...)`，一旦 `pywebviewready` 先于监听注册触发，前端将永久错过事件导致白屏/无限加载；反之，页面 reload 或 React StrictMode 双挂载若未清理监听与去重，会引发重复握手与重复 `CustomEvent` 回调。
+- **根因定位**：新宿主初始化时序要求“必须在 `pywebviewready` 后调用”，但当前仓库契约尚未规定 missed-event 就绪探测（如 `Boolean(window.pywebview?.api?.get_workspace)` + 入口 HTML 同步捕获标记）及重载/卸载清理规范。
+- **修复建议**：
+  1. 在 `index.html` 早期同步脚本记录 `window.__PYWEBVIEW_READY__ = true`（收到 `pywebviewready` 时置位），前端桥接模块采用单例 Promise：`if (window.__PYWEBVIEW_READY__ || window.pywebview?.api?.get_workspace) resolve()`，否则监听一次 `pywebviewready`；
+  2. 所有 `CustomEvent` 监听在组件卸载时必须 `removeEventListener`，确保 StrictMode 与重载幂等。
+
+#### `DEF-M1-11` [P1] `docs/CONTRACT.md` 尚未同步为 `pywebview` 契约，且位置参数桥接存在 `TypeError`/traceback 泄漏风险
+- **现象**：仓库 `docs/CONTRACT.md` 仍冻结 Tauri 契约（对象参数 `{ itemId, targetId }`、失败 reject `AppError`、`@tauri-apps/api/event`），与最新 `pywebview` 宿主基线（位置参数 `assign_item(itemId, targetId)`、统一信封 `{ ok, data/error }`、`CustomEvent.detail`）直接冲突；同时 Python 离线 PoC 实证，按位置传参若缺参/多参或类型异常，普通 Python 方法会直接抛出 `TypeError` 并携带类名/方法签名，未兜底时可能向前端泄漏 Python traceback 或本地路径。
+- **最小复现路径**：离线 Python 3.12 Mock PoC 调用 `assign_item('only_one_arg')` 与 `assign_item('a', 'b', 'extra')`，分别抛出含完整方法签名的 `TypeError`。
+- **修复建议**：
+  1. 尽快更新 `docs/CONTRACT.md` 冻结 `pywebview` 桥接契约（位置参数、信封结构、`CustomEvent.detail`、`pywebviewready`）；
+  2. Python `js_api` 使用专用窄门面类（仅定义 `get_workspace`、`assign_item`、`launch_item` 三个公开方法，内部依赖存为私有属性或闭包），对外方法使用 `*args` 显式校验参数个数与类型，外层统一 `try/except Exception` 转换为 `{ "ok": False, "error": { "code": ..., "message": <脱敏固定文案> } }`，禁止任何未捕获异常或 traceback 透出。
+
+#### `DEF-M1-12` [P1] WebView2 外部导航劫持与非本源页面接触 `window.pywebview.api` 风险
+- **现象**：WebView2 默认允许拖入本地文件或点击外链/调用 `window.open` 触发导航；若仅在前端拦截而未在宿主层封堵非本源导航与新窗口请求，一旦发生导航逃逸，外部/本地恶意 HTML 页面可能仍能访问 `window.pywebview.api` 并调用 `get_workspace` / `launch_item`。
+- **修复建议**：
+  1. 前端全局监听 `dragover` / `drop` 调用 `e.preventDefault()` 阻止浏览器默认打开文件；
+  2. 宿主侧严格限制 WebView2 导航白名单仅允许本源地址，拦截 `target="_blank"`、`window.open`、非本源跳转与非本源 `iframe` 桥接访问。
+
+#### `DEF-M1-13` [P1] `pywebview` 隐藏到托盘/最小化/失焦与 `document.visibilityState` 联动闭环隐患
+- **现象**：Windows WebView2 下窗口失焦或被其他窗口覆盖时 `document.visibilityState` 通常仍为 `"visible"`；仅依赖前端 `visibilitychange` 无法满足“失焦即停动”。另一方面，窗口隐藏到托盘或处于后台挂起态时，Python 侧通过 `window.evaluate_js(...)` 派发 `CustomEvent` 可能在页面尚未 ready 时丢失或因 WebView 销毁/挂起抛错，导致前端状态与真实窗口态脱节。
+- **修复建议**：
+  1. 宿主在最小化、隐藏到托盘、失焦及恢复时统一派发 `CustomEvent('window-visibility-changed', { detail: { visible, focused, minimized } })`（或在既有 `{ visible }` 上明确将最小化/失焦映射为 `visible: false` 并写入契约），并对 `evaluate_js` 做异常捕获与就绪门控；
+  2. 前端将 `CustomEvent.detail` 与 `document.visibilityState` 做保守合并（任一不可见即暂停 rAF/CSS 动画），并在 `pywebviewready` 首次同步时读取初始窗口活跃态。
+
+#### `DEF-M1-14` [P1] Python 3.12 在 Windows 上 `os.path.islink()` 对 NTFS Junction 返回 `False`（越界逃逸实证）
+- **现象**：离线 Python 3.12 PoC 在 `$env:TEMP` 中创建 NTFS Junction 后实证：`os.path.islink(junc)` 返回 **`False`**，`os.path.abspath(junc)` 仍表现为桌面内路径，而 `Path(junc).resolve()` 直接逃逸至桌面外目录（`junc_resolve_escaped = true`）。若 Python 宿主沿用跨平台习惯仅检查 `os.path.islink()`，将完全漏放桌面内的 NTFS Junction 越界。
+- **最小复现路径**：`$env:TEMP\ubox-qa-m1-py-*` 中 `mklink /J user_desktop\escape_junction outside_secret`，Python 3.12.7 输出 `junc_islink: false`、`junc_isjunction: true`、`junc_reparse_attr: true`、`junc_abspath_inside: true`、`junc_resolve_escaped: true`（测试目录已清理）。
+- **修复建议**：
+  1. 桌面扫描与 `launch_item` TOCTOU 重验必须同时检查 `os.path.islink(p)`、`os.path.isjunction(p)` 以及 `bool(os.lstat(p).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)`，命中即拒绝/跳过；
+  2. 严禁使用 `Path.resolve()` 生成 `DesktopItem.id` 或校验桌面归属；规范化仅在字符串/KnownFolder 直接子项层面处理（去 `\\?\`、统一分隔符、按 Windows 规则折叠大小写）。
+
+#### `DEF-M1-15` [P2] Python 宿主 `os.startfile`/`subprocess` 注入面与损坏 `.lnk` 静默空目标风险
+- **现象**：
+  1. 离线 Python 3.12 PoC 实证：`WScript.Shell.CreateShortcut` 读取损坏的 `.lnk`（非法二进制头）时不抛异常，静默返回 `TargetPath == ''`；读取目标不存在的 `.lnk` 时 `.lnk` 本身 `exists() == True` 而目标不存在。
+  2. `os.startfile` 在 Windows 上直接封装 `ShellExecuteW`，若被传入未严格重验的输入，可直接激活任意 URL 协议（`http://`、`ms-msdt:`、`file://`）或 UNC 共享路径（`\\server\share`）；而 `subprocess.Popen(..., shell=True)` 遇到桌面文件名中含 `&`、`|`、`^`、`%` 等元字符时存在命令注入风险。
+- **修复建议**：
+  1. `launch_item` 严禁使用 `subprocess(..., shell=True)` 或任何命令拼接；仅在根据 `itemId` 查表并重验“仍是桌面 KnownFolder 的非 Reparse Point 直接子项、绝对本地驱动器路径、非 UNC/非协议 URI”后，方可调用 `os.startfile(verified_path)` 或 `ShellExecuteW`；
+  2. 解析 `.lnk` 时增加头部魔数（`0x0000004C`）与目标存在性健壮检查，避免损坏快捷方式静默假成功或崩溃，并统一做错误信息路径脱敏。
+
+### 5.4 新宿主阻塞项（Blocked）与未测项（Untested）汇总
+
+#### 新增阻塞项（严格离线，未执行任何安装）
+
+| 阻塞类别 | 具体阻塞原因 | 受影响用例 | 解除条件 |
+|---|---|---|---|
+| 离线 Python 依赖缺失 | 本机两套 Python 3.12（`3.12.7` / `3.12.8`）均缺少 `pywebview`（`ModuleNotFoundError: No module named 'webview'`），且默认环境缺少 `pythonnet`（`clr`） | `QA-M1-18`、`QA-M1-19`、`QA-M1-21`、`QA-M1-23`~`QA-M1-27` | 在允许联网或提供离线 wheel 包的环境中安装 `pywebview` 及 Windows WebView2 所需依赖 |
+| 产品代码与契约未合入 | 当前分支尚未合入 Python 宿主代码与 React/Vite 前端实现，且 `docs/CONTRACT.md` 仍停留在 Tauri v1 契约 | `QA-M1-18`~`QA-M1-28`、`QA-M1-32` | 合入 Python 3.12 + pywebview 宿主与 React/Vite 前端，并同步更新 `docs/CONTRACT.md` |
+
+#### 新增未测项（待代码与 `pywebview` 环境就绪后联调补测）
+
+1. **`pywebviewready` 时序与重载幂等（`QA-M1-18`~`QA-M1-20`）**：冷启动竞态、延迟挂载组件 missed-event 兜底、React StrictMode 双挂载与页面 reload 后监听清理。
+2. **桥接白名单与运行时 Fuzz（`QA-M1-21`~`QA-M1-23`）**：验证 `Object.keys(window.pywebview.api)` 仅含 3 个白名单方法，对位置参数缺参/多参/异常类型/超长载荷做全量 Fuzz，确认 100% 返回 `{ ok, data/error }` 信封且零 traceback/绝对路径泄漏。
+3. **WebView2 外部导航与跨源隔离（`QA-M1-24`~`QA-M1-26`）**：拖入本地 HTML/图片/外链、`window.open`、`target="_blank"`、非本源页面探测 `window.pywebview.api` 全部被拦截。
+4. **隐藏停动与 CPU 实测（`QA-M1-27`~`QA-M1-28`）**：实测最小化、隐藏到托盘、失焦与恢复时的 `CustomEvent.detail` 与 `document.visibilityState` 联动，以及隐藏后渲染进程 CPU 趋近 0%。
+5. **Python 宿主文件安全端到端回归（`QA-M1-29`~`QA-M1-32`）**：在隔离模拟桌面目录端到端验证双桌面同名项图标缓存隔离、损坏/失效 `.lnk`、TOCTOU Junction 替换拦截、含 `&`/`|`/`%`/空格/`-` 特殊字符文件名安全启动，以及 `assignments.json` 原子写入被杀软短暂锁定时的重试与损坏恢复。
