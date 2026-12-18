@@ -1,10 +1,12 @@
 """Serve only a fixed, in-memory Vite build on a private loopback origin."""
 from contextlib import contextmanager
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import secrets
 import threading
 
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript",
+         ".ico": "image/x-icon",
          ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png",
          ".woff2": "font/woff2", ".webp": "image/webp", ".jpg": "image/jpeg"}
 POLICY = ("default-src 'none'; script-src 'self'; img-src 'self' data:; "
@@ -23,6 +25,22 @@ def bundle(root):
                 raise ValueError("Invalid UI asset")
             files[path.relative_to(base).as_posix()] = TYPES[path.suffix], path.read_bytes()
     return files
+
+
+def verify_build(root):
+    files = bundle(root / "dist")
+    icons = []
+
+    class Head(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            link = dict(attrs)
+            if tag == "link" and link.get("rel") == "icon":
+                icons.append(link.get("href", "").removeprefix("./"))
+
+    Head().feed(files["index.html"][1].decode("utf-8"))
+    expected = (root / "assets/icons/universe-box.ico").read_bytes()
+    if len(icons) != 1 or files.get(icons[0]) != (TYPES[".ico"], expected):
+        raise ValueError("Missing or stale favicon in dist")
 
 
 @contextmanager

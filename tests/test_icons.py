@@ -4,12 +4,32 @@ import subprocess
 import tempfile
 import unittest
 
+from backend.ui import verify_build
+
 ROOT = Path(__file__).resolve().parents[1]
 ICONS = ROOT / "assets" / "icons"
 SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 
 
 class Icons(unittest.TestCase):
+    def test_favicon(self):
+        html = (ROOT / "index.html").read_text(encoding="utf8")
+        source = "./assets/icons/universe-box.ico"
+        self.assertIn(source, html)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "assets/icons").mkdir(parents=True)
+            shutil.copy(ICONS / "universe-box.ico", root / source)
+            dist = root / "dist"
+            (dist / "assets").mkdir(parents=True)
+            hashed = "./assets/universe-box-ABC.ico"
+            (dist / "index.html").write_text(html.replace(source, hashed), encoding="utf8")
+            shutil.copy(root / source, dist / hashed)
+            verify_build(root)
+            (dist / hashed).write_bytes(b"stale")
+            with self.assertRaises(ValueError):
+                verify_build(root)
+
     def test_transparency(self):
         try:
             from PIL import Image
