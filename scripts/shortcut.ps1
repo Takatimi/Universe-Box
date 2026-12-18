@@ -1,9 +1,23 @@
 ﻿param(
     [Parameter(Mandatory)][string]$Desktop,
     [Parameter(Mandatory)][string]$Root,
-    [Parameter(Mandatory)][string]$Pythonw
+    [string]$Pythonw
 )
 $ErrorActionPreference = 'Stop'
+if (!$Pythonw) {
+    $VenvPythonw = Join-Path $Root '.venv\Scripts\pythonw.exe'
+    if (Test-Path -LiteralPath $VenvPythonw -PathType Leaf) {
+        if ((Get-Item -LiteralPath $VenvPythonw -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Invalid .venv pythonw'
+        }
+        $Pythonw = $VenvPythonw
+    } else {
+        $PyExe = & py -3.12 -c "import sys; print(sys.executable)"
+        if ($LASTEXITCODE -ne 0) { throw 'Python 3.12 required' }
+        $Pythonw = Join-Path (Split-Path $PyExe) 'pythonw.exe'
+    }
+}
+if (!(Test-Path -LiteralPath $Pythonw -PathType Leaf)) { throw 'pythonw missing' }
 $Icon = Join-Path $Root 'assets\icons\universe-box.ico'
 if (!(Test-Path -LiteralPath $Icon -PathType Leaf)) { throw 'Application icon missing' }
 $Shell = New-Object -ComObject WScript.Shell

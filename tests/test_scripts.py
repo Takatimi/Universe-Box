@@ -56,6 +56,23 @@ class Scripts(unittest.TestCase):
         self.run_script(*args, ok=False)
         self.assertEqual(link.read_bytes(), b"unrelated")
 
+    def test_shortcut_prefers_venv(self):
+        app = self.base / "Universe Box"
+        icon = app / "assets/icons/universe-box.ico"
+        icon.parent.mkdir(parents=True)
+        shutil.copy(ROOT / "assets/icons/universe-box.ico", icon)
+        venv_pythonw = app / ".venv/Scripts/pythonw.exe"
+        venv_pythonw.parent.mkdir(parents=True)
+        venv_pythonw.write_bytes(b"stub")
+        self.run_script("shortcut", "-Desktop", self.base, "-Root", app)
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                        "$ErrorActionPreference='Stop'; "
+                        "$link=(New-Object -ComObject WScript.Shell).CreateShortcut("
+                        "(Join-Path $PWD 'Universe Box.lnk')); "
+                        "$expected=Join-Path $PWD 'Universe Box\\.venv\\Scripts\\pythonw.exe'; "
+                        "if ($link.TargetPath -ne $expected) { throw $link.TargetPath }"],
+                       cwd=self.base, check=True)
+
     def test_rotation(self):
         def git(*args):
             subprocess.run(["git", *args], cwd=self.base, check=True, capture_output=True)

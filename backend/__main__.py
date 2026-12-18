@@ -78,7 +78,10 @@ def main():
                 dispatch(window, "desktop-changed", None)
 
     root = Path(__file__).resolve().parents[1]
-    with serve(root / "dist") as url:
+    dist = root / "dist"
+    if not (dist / "index.html").is_file():
+        raise SystemExit("缺少正式前端产物 dist/index.html，请先执行 npm run build")
+    with serve(dist) as url:
         api = Api(desktop, trusted, changed, sync)
         webview.settings["ALLOW_FILE_URLS"] = False
         webview.settings["ALLOW_DOWNLOADS"] = False
