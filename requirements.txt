@@ -1,0 +1,8 @@
+﻿--only-binary=:all:
+pywebview>=5.4
+pythonnet>=3.0.3
+pywin32>=306
+Pillow>=10.2
+watchdog>=4
+# M2
+pypinyin>=0.51
