@@ -80,3 +80,13 @@
   - 命令：`node --test "<scratch>\test-bridge.mjs"`
   - 结果：`4/4` 通过（涵盖已就绪直出、空 `api: {}` + 并发共享 Promise + `pywebviewready` 触发、超时清理与后续重试成功、缺 `window` 即时失败）。
 
+### 3.3 命令适配切换至 pywebview 位置参数与信封解包（`commands.ts`）
+
+- **实现内容**：
+  - 移除 `@tauri-apps/api/core` 依赖，改为通过 `waitForPyWebviewApi` 获取 `window.pywebview.api`。
+  - 严格按位置参数调用 `api.get_workspace()`、`api.assign_item(itemId, targetId)`、`api.launch_item(itemId)`。
+  - 返回值统一经 `unwrapEnvelope` 解包 `{ ok: true, data }` / `{ ok: false, error: { code, message } }`，成功后沿用 `validateWorkspace` / `validateLaunchResult` 校验 DTO，异常经 `normalizeNativeError` 归一化并保留路径脱敏。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-commands.mjs"`
+  - 结果：`5/5` 通过（涵盖位置参数核对、`null` 清除归属、`{ ok: false, error }` 路径脱敏映射、畸形 DTO 拦截、前置参数校验以及等待 `pywebviewready` 就绪后调用）。
+
