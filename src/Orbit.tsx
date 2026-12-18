@@ -255,7 +255,7 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
               e.dataTransfer.dropEffect = 'move'
               setOver(id)
             }}
-            onDragLeave={() => setOver(undefined)}
+            onDragLeave={() => setOver(prev => (prev === id ? undefined : prev))}
             onDrop={e => {
               e.preventDefault()
               setOver(undefined)
