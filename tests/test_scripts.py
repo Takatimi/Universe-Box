@@ -22,10 +22,36 @@ class Scripts(unittest.TestCase):
         self.assertEqual(result.returncode == 0, ok, result.stderr.decode("mbcs", "replace"))
 
     def test_shortcut(self):
-        args = ("shortcut", "-Desktop", self.base, "-Root", ROOT, "-Pythonw", sys.executable)
-        self.run_script(*args)
-        self.run_script(*args)
+        app = self.base / "Universe Box"
+        icon = app / "assets/icons/universe-box.ico"
+        icon.parent.mkdir(parents=True)
+        args = ("shortcut", "-Desktop", self.base, "-Root", app, "-Pythonw", sys.executable)
         link = self.base / "Universe Box.lnk"
+        neighbor = self.base / "Other.lnk"
+        neighbor.write_bytes(b"keep")
+        self.run_script(*args, ok=False)
+        self.assertFalse(link.exists())
+        shutil.copy(ROOT / "assets/icons/universe-box.ico", icon)
+
+        def inspect(command):
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                            "$ErrorActionPreference='Stop'; "
+                            "$link=(New-Object -ComObject WScript.Shell).CreateShortcut("
+                            "(Join-Path $PWD 'Universe Box.lnk')); " + command],
+                           cwd=self.base, check=True)
+
+        check = (r"$icon=Join-Path $PWD 'Universe Box\assets\icons\universe-box.ico'; "
+                 r"if (($link.IconLocation -replace ',\s*0$', '') -ne $icon) { throw 'Bad icon' }")
+        self.run_script(*args)
+        inspect(check)
+        inspect("$link.IconLocation=$link.TargetPath+',0'; $link.Save()")
+        self.run_script(*args)
+        inspect(check)
+        inspect("$link.TargetPath=Join-Path $PWD 'another.exe'; $link.Save()")
+        before = link.read_bytes()
+        self.run_script(*args, ok=False)
+        self.assertEqual(link.read_bytes(), before)
+        self.assertEqual(neighbor.read_bytes(), b"keep")
         link.write_bytes(b"unrelated")
         self.run_script(*args, ok=False)
         self.assertEqual(link.read_bytes(), b"unrelated")

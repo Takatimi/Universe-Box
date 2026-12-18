@@ -13,3 +13,9 @@ master 5db069c 起按序合并 UI 87046a3 → 1401663、适配层 c01fc25 → 47
 e99c2d7 原生导航防护。QA-M1-18~20 启动 5 项 Node 通过，React 重载未实测。21~23 白名单与参数错误通过，24~26 导航为模拟及回环测试，27~28 静态核对双源暂停，CPU 未测。29~32 真实临时 Junction、同名 ID、归类源文件字节和元数据、空或不存在及 UNC 快捷目标校验通过，真实 COM 与 Shell 启动未测。Python 14/14。ub05bb 两目录已确认不在原位置。
 
 37b653e 后离线收尾。assets/icons 下 1254×1254 RGBA PNG 为源图，scripts/build-icon.ps1 生成 16、20、24、32、40、48、64、96、128、256 像素 ICO。含 Pillow 的本地 Python 运行 test_icons 两项通过，逐帧 alpha 范围 0–255、四角全透明，隔离重建字节一致。
+
+863c862 后提交独立预览 preview/preview.html。仅预览默认使用内存样例，无需 ?mock=1。内联模块通过 Node 语法检查，内嵌 ICO 与正式文件一致，未发现本机路径或个人账号。未提交重复构建目录、另一入口及两张未引用 JPG。未打开浏览器。
+
+001a124 后正式入口在 WinForms UI 线程设置 pywebview 原生窗口 Icon，随启动页安装导航保护。Vite 相对 favicon 引用同一 ICO，回环服务仅增加 .ico 类型。模拟窗口、导航、回环等 6/6，图标测试 3/3，含模拟哈希路径与过期内容拒绝。缺 node_modules，未运行 Vite 或图形界面。
+
+d0bbe55 后接入 scripts/deliver.ps1 构建后校验。产物 favicon 须与源 ICO 一致，随后才调用 shortcut.ps1。仅创建或刷新 Universe Box.lnk，已有链接须匹配标识、工作目录、参数和 pythonw 目标，替换前复核哈希。隔离 COM 测试覆盖缺图标、首次写入、旧图标恢复、异目标冲突、损坏链接、相邻文件保留，未启动链接。含 Pillow 的 Python 18/18，Node 5/5，PowerShell 四脚本解析通过，System.Drawing.Icon 可读取 32×32。py -3.12 缺 webview、win32api、pythonnet、PIL、watchdog，且无 node_modules，未运行完整交付、真实桌面刷新或 UI。Rust 草稿未改。

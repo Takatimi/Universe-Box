@@ -3,15 +3,27 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from backend.bridge import Api, Debounce, dispatch
 from backend.ui import serve
-from backend.navigation import restrict_navigation
+from backend.navigation import restrict_navigation, secure_window
 
 
 class Bridge(unittest.TestCase):
+    def test_form_icon(self):
+        drawing = Mock()
+        form = Mock(Controls=[Mock()], Invoke=lambda install: install())
+        icon = Path(__file__).resolve().parents[1] / "assets/icons/universe-box.ico"
+        with patch.dict("sys.modules", {"System": Mock(Action=lambda f: f),
+                                        "System.Drawing": drawing}), \
+                patch("backend.navigation.restrict_navigation") as restrict:
+            secure_window(form, "app", icon)
+        drawing.Icon.assert_called_once_with(str(icon))
+        self.assertIs(form.Icon, drawing.Icon.return_value)
+        restrict.assert_called_once_with(form.Controls[0].CoreWebView2, "app")
+
     def test_api(self):
         sync = Event()
         desktop, changed = Mock(), Mock()

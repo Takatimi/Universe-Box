@@ -35,7 +35,7 @@ def main():
     def on_load():
         if not guarded.is_set() and window.get_current_url() == bootstrap:
             try:
-                secure_window(window.native, url)
+                secure_window(window.native, url, root / "assets/icons/universe-box.ico")
                 guarded.set()
                 window.load_url(url)
             except Exception:
@@ -77,7 +77,8 @@ def main():
             if pending.due(monotonic()) and trusted():
                 dispatch(window, "desktop-changed", None)
 
-    with serve(Path(__file__).resolve().parents[1] / "dist") as url:
+    root = Path(__file__).resolve().parents[1]
+    with serve(root / "dist") as url:
         api = Api(desktop, trusted, changed, sync)
         webview.settings["ALLOW_FILE_URLS"] = False
         webview.settings["ALLOW_DOWNLOADS"] = False

@@ -15,11 +15,13 @@ def restrict_navigation(core, url):
     core.Settings.AreDefaultContextMenusEnabled = False
 
 
-def secure_window(form, url):
+def secure_window(form, url, icon_path):
     # WinForms controls and WebView2 event registration require the UI thread.
     from System import Action
+    from System.Drawing import Icon
 
     def install():
+        form.Icon = Icon(str(icon_path))
         controls = list(form.Controls)
         while controls:
             control = controls.pop()
