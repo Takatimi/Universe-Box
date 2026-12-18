@@ -78,7 +78,7 @@ test('M2 mock: pin/unpin items & targets, pick external items, and missing exter
   assert.equal(missingItem.source, 'external')
   await assert.rejects(
     () => mock.launchItem(missingItem.id),
-    err => err.code === 'LAUNCH_FAILED',
+    err => err.code === 'ITEM_NOT_FOUND',
   )
 
   // Remove missing external item succeeds

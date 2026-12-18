@@ -30,6 +30,7 @@ export {
   type DesktopItemSource,
   type NativeAdapterErrorCode,
   type NativeErrorSource,
+  type PickMode,
   type PinKind,
   type PyWebviewApi,
   type PyWebviewEnvelope,

@@ -2,6 +2,7 @@ import { waitForPyWebviewApi } from './bridge';
 import { NativeAdapterError, normalizeNativeError } from './errors';
 import {
   NATIVE_COMMANDS,
+  type PickMode,
   type PinKind,
   type PyWebviewApi,
   type TargetPatch,
@@ -12,6 +13,7 @@ import {
   assertValidItemId,
   assertValidNonEmptyTargetId,
   assertValidOrderedIds,
+  assertValidPickMode,
   assertValidPinKind,
   assertValidPinned,
   assertValidTargetId,
@@ -140,11 +142,18 @@ export async function setPinned(
 
 export async function pickExternalItems(
   targetId: string | null,
+  mode?: PickMode,
 ): Promise<Workspace> {
   const command = NATIVE_COMMANDS.PICK_EXTERNAL_ITEMS;
   assertValidTargetId(targetId, command);
+  if (mode !== undefined) {
+    assertValidPickMode(mode, command);
+  }
 
-  const data = await invokePyWebviewMethod(command, targetId);
+  const data =
+    mode === undefined
+      ? await invokePyWebviewMethod(command, targetId)
+      : await invokePyWebviewMethod(command, targetId, mode);
   return validateWorkspace(data, command);
 }
 

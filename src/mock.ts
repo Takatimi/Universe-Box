@@ -1,5 +1,6 @@
 ﻿import type {
   DesktopItem,
+  PickMode,
   PinKind,
   Target,
   TargetPatch,
@@ -8,8 +9,9 @@
 } from './native/types'
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/
+const THEME_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/
 const MAX_TARGET_NAME_LENGTH = 24
-const MAX_TARGETS = 36
+const MAX_TARGETS = 64
 
 function makeError(code: string, message: string): Error & { code: string } {
   const err = new Error(message) as Error & { code: string }
@@ -160,7 +162,7 @@ export async function launchItem(itemId: string): Promise<void> {
     throw makeError('ITEM_NOT_FOUND', '条目已失效')
   }
   if (item.missing) {
-    throw makeError('LAUNCH_FAILED', '外部原件已失联，无法启动')
+    throw makeError('ITEM_NOT_FOUND', '外部原件已失联，无法启动')
   }
 }
 
@@ -214,15 +216,24 @@ export async function updateTarget(targetId: string, patch: TargetPatch): Promis
     updated.name = validateName(patch.name)
   }
   if (patch.parentId !== undefined) {
+    if (patch.parentId === targetId) {
+      throw makeError('INVALID_ARGUMENT', '星球不能将自身设为父级')
+    }
     if (resolveRole(existing) === 'main') {
       if (patch.parentId !== null) {
         throw makeError('INVALID_ARGUMENT', '主星球不能归属于其他星球')
       }
       updated.parentId = null
     } else {
-      const parent = targets.find(t => t.id === patch.parentId && resolveRole(t) === 'main')
+      if (patch.parentId === null) {
+        throw makeError('INVALID_ARGUMENT', '卫星必须归属于主星球')
+      }
+      const parent = targets.find(t => t.id === patch.parentId)
       if (!parent) {
         throw makeError('TARGET_NOT_FOUND', '所属主星球不存在')
+      }
+      if (resolveRole(parent) !== 'main') {
+        throw makeError('INVALID_ARGUMENT', '父级目标必须为主星球')
       }
       updated.parentId = parent.id
     }
@@ -234,29 +245,45 @@ export async function updateTarget(targetId: string, patch: TargetPatch): Promis
     updated.order = patch.order
   }
   if (patch.orbitIndex !== undefined) {
-    if (!Number.isInteger(patch.orbitIndex) || patch.orbitIndex < 0) {
-      throw makeError('INVALID_ARGUMENT', '轨道序号必须为非负整数')
+    if (patch.orbitIndex === null) {
+      delete updated.orbitIndex
+    } else {
+      if (!Number.isInteger(patch.orbitIndex) || patch.orbitIndex < 0 || patch.orbitIndex > 15) {
+        throw makeError('INVALID_ARGUMENT', '轨道序号必须为 0..15 的整数')
+      }
+      updated.orbitIndex = patch.orbitIndex
     }
-    updated.orbitIndex = patch.orbitIndex
   }
   if (patch.orbitRadius !== undefined) {
-    if (!Number.isFinite(patch.orbitRadius) || patch.orbitRadius <= 0) {
-      throw makeError('INVALID_ARGUMENT', '轨道半径倍率必须为正数')
+    if (patch.orbitRadius === null) {
+      delete updated.orbitRadius
+    } else {
+      if (!Number.isFinite(patch.orbitRadius) || patch.orbitRadius < 0.5 || patch.orbitRadius > 2.0) {
+        throw makeError('INVALID_ARGUMENT', '轨道半径倍率需在 0.5 到 2.0 之间')
+      }
+      updated.orbitRadius = patch.orbitRadius
     }
-    updated.orbitRadius = patch.orbitRadius
   }
   if (patch.orbitSpeed !== undefined) {
-    if (!Number.isFinite(patch.orbitSpeed) || patch.orbitSpeed <= 0) {
-      throw makeError('INVALID_ARGUMENT', '公转速度倍率必须为正数')
+    if (patch.orbitSpeed === null) {
+      delete updated.orbitSpeed
+    } else {
+      if (!Number.isFinite(patch.orbitSpeed) || patch.orbitSpeed < 0.25 || patch.orbitSpeed > 4.0) {
+        throw makeError('INVALID_ARGUMENT', '公转速度倍率需在 0.25 到 4.0 之间')
+      }
+      updated.orbitSpeed = patch.orbitSpeed
     }
-    updated.orbitSpeed = patch.orbitSpeed
   }
   if (patch.planetTheme !== undefined) {
-    const cleanTheme = patch.planetTheme.trim()
-    if (cleanTheme.length === 0 || cleanTheme.length > 32) {
-      throw makeError('INVALID_ARGUMENT', '星球主题无效')
+    if (patch.planetTheme === null) {
+      delete updated.planetTheme
+    } else {
+      const cleanTheme = patch.planetTheme.trim()
+      if (!THEME_PATTERN.test(cleanTheme)) {
+        throw makeError('INVALID_ARGUMENT', '星球主题无效')
+      }
+      updated.planetTheme = cleanTheme
     }
-    updated.planetTheme = cleanTheme
   }
 
   targets = targets.map(t => (t.id === targetId ? updated : t))
@@ -356,11 +383,21 @@ export async function setPinned(kind: PinKind, id: string, pinned: boolean): Pro
   throw makeError('INVALID_ARGUMENT', '无效的置顶类型')
 }
 
-export async function pickExternalItems(targetId: string | null): Promise<Workspace> {
+export async function pickExternalItems(
+  targetId: string | null,
+  mode?: PickMode,
+): Promise<Workspace> {
   if (targetId !== null && !targets.some(t => t.id === targetId)) {
     throw makeError('TARGET_NOT_FOUND', '目标星球不存在')
   }
-  const sample = externalSamples[(nextExternalSeq - 1) % externalSamples.length]
+  if (mode !== undefined && mode !== 'file' && mode !== 'folder') {
+    throw makeError('INVALID_ARGUMENT', '无效的选择模式')
+  }
+  const pool = mode
+    ? externalSamples.filter(entry => entry.kind === mode)
+    : externalSamples
+  const list = pool.length > 0 ? pool : externalSamples
+  const sample = list[(nextExternalSeq - 1) % list.length]
   const id = `demo-ext-picked-${nextExternalSeq++}`
   const suffix = nextExternalSeq > externalSamples.length + 1 ? ` (${nextExternalSeq - 1})` : ''
   const added: DesktopItem = {

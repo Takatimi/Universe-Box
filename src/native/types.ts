@@ -17,11 +17,13 @@ export type TargetPatch = {
   name?: string;
   parentId?: string | null;
   order?: number;
-  orbitIndex?: number;
-  orbitRadius?: number;
-  orbitSpeed?: number;
-  planetTheme?: string;
+  orbitIndex?: number | null;
+  orbitRadius?: number | null;
+  orbitSpeed?: number | null;
+  planetTheme?: string | null;
 };
+
+export type PickMode = 'file' | 'folder';
 
 export type DesktopItemSource = 'user' | 'public' | 'external';
 
@@ -116,7 +118,10 @@ export type PyWebviewApi = {
   ) => Promise<unknown> | unknown;
   reorder_targets: (orderedIds: string[]) => Promise<unknown> | unknown;
   set_pinned: (kind: PinKind, id: string, pinned: boolean) => Promise<unknown> | unknown;
-  pick_external_items: (targetId: string | null) => Promise<unknown> | unknown;
+  pick_external_items: (
+    targetId: string | null,
+    mode?: PickMode,
+  ) => Promise<unknown> | unknown;
   remove_external_item: (itemId: string) => Promise<unknown> | unknown;
 };
 

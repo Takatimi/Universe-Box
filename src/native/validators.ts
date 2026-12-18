@@ -3,6 +3,7 @@ import type {
   DesktopItem,
   DesktopItemKind,
   DesktopItemSource,
+  PickMode,
   PinKind,
   Target,
   TargetPatch,
@@ -25,9 +26,15 @@ const VALID_KINDS: ReadonlySet<DesktopItemKind> = new Set<DesktopItemKind>([
 
 const VALID_ROLES: ReadonlySet<TargetRole> = new Set<TargetRole>(['main', 'satellite']);
 const VALID_PIN_KINDS: ReadonlySet<PinKind> = new Set<PinKind>(['item', 'target']);
+const VALID_PICK_MODES: ReadonlySet<PickMode> = new Set<PickMode>(['file', 'folder']);
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+const THEME_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/;
 const MAX_TARGET_NAME_LENGTH = 24;
-const MAX_THEME_LENGTH = 32;
+const MAX_ORBIT_INDEX = 15;
+const MIN_ORBIT_RADIUS = 0.5;
+const MAX_ORBIT_RADIUS = 2.0;
+const MIN_ORBIT_SPEED = 0.25;
+const MAX_ORBIT_SPEED = 4.0;
 
 const ALLOWED_PATCH_KEYS: ReadonlySet<string> = new Set([
   'name',
@@ -154,30 +161,47 @@ export function assertValidTargetPatch(
       }
       sanitized.order = val;
     } else if (key === 'orbitIndex') {
-      if (!isFiniteNumber(val) || !Number.isInteger(val) || val < 0) {
-        invalidArgument(operation, 'patch.orbitIndex must be a non-negative integer');
+      if (val === null) {
+        sanitized.orbitIndex = null;
+      } else {
+        if (!isFiniteNumber(val) || !Number.isInteger(val) || val < 0 || val > MAX_ORBIT_INDEX) {
+          invalidArgument(operation, `patch.orbitIndex must be an integer in 0..${MAX_ORBIT_INDEX} or null`);
+        }
+        sanitized.orbitIndex = val;
       }
-      sanitized.orbitIndex = val;
     } else if (key === 'orbitRadius') {
-      if (!isFiniteNumber(val) || val <= 0) {
-        invalidArgument(operation, 'patch.orbitRadius must be a positive finite number');
+      if (val === null) {
+        sanitized.orbitRadius = null;
+      } else {
+        if (!isFiniteNumber(val) || val < MIN_ORBIT_RADIUS || val > MAX_ORBIT_RADIUS) {
+          invalidArgument(
+            operation,
+            `patch.orbitRadius must be a finite number in ${MIN_ORBIT_RADIUS}..${MAX_ORBIT_RADIUS} or null`,
+          );
+        }
+        sanitized.orbitRadius = val;
       }
-      sanitized.orbitRadius = val;
     } else if (key === 'orbitSpeed') {
-      if (!isFiniteNumber(val) || val <= 0) {
-        invalidArgument(operation, 'patch.orbitSpeed must be a positive finite number');
+      if (val === null) {
+        sanitized.orbitSpeed = null;
+      } else {
+        if (!isFiniteNumber(val) || val < MIN_ORBIT_SPEED || val > MAX_ORBIT_SPEED) {
+          invalidArgument(
+            operation,
+            `patch.orbitSpeed must be a finite number in ${MIN_ORBIT_SPEED}..${MAX_ORBIT_SPEED} or null`,
+          );
+        }
+        sanitized.orbitSpeed = val;
       }
-      sanitized.orbitSpeed = val;
     } else if (key === 'planetTheme') {
-      if (
-        typeof val !== 'string' ||
-        val.trim().length === 0 ||
-        val.trim().length > MAX_THEME_LENGTH ||
-        CONTROL_CHAR_PATTERN.test(val)
-      ) {
-        invalidArgument(operation, 'patch.planetTheme must be a valid theme identifier');
+      if (val === null) {
+        sanitized.planetTheme = null;
+      } else {
+        if (typeof val !== 'string' || !THEME_PATTERN.test(val.trim())) {
+          invalidArgument(operation, 'patch.planetTheme must match [a-zA-Z0-9_-]{1,32} or be null');
+        }
+        sanitized.planetTheme = val.trim();
       }
-      sanitized.planetTheme = val.trim();
     }
   }
 
@@ -218,6 +242,15 @@ export function assertValidPinKind(kind: unknown, operation: string): asserts ki
 export function assertValidPinned(pinned: unknown, operation: string): asserts pinned is boolean {
   if (typeof pinned !== 'boolean') {
     invalidArgument(operation, 'pinned must be a boolean');
+  }
+}
+
+export function assertValidPickMode(
+  mode: unknown,
+  operation: string,
+): asserts mode is PickMode {
+  if (typeof mode !== 'string' || !VALID_PICK_MODES.has(mode as PickMode)) {
+    invalidArgument(operation, 'mode must be "file" or "folder"');
   }
 }
 
