@@ -35,3 +35,14 @@
   - 命令：`node --test "<scratch>\test-core.mjs"`（使用 Node `v24.18.1` 内置 TypeScript 剥离直接加载 `src/native/*.ts`）。
   - 结果：`4/4` 通过（路径脱敏、AppError 对象/JSON 识别、非 Tauri 与桥接错误区分、Workspace 契约校验与非法参数/响应拦截）。
 
+### 2.2 Tauri Commands 适配（`commands.ts`）
+
+- **实现内容**：
+  - `getWorkspace()`：调用 `invoke('get_workspace')`，经 `validateWorkspace` 严格校验后返回 `Workspace`。
+  - `assignItem(itemId, targetId)`：前置校验 `itemId` 与 `targetId`（支持 `null` 清除归属），以 camelCase `{ itemId, targetId }` 调用 `invoke('assign_item', ...)` 并校验返回的 `Workspace`。
+  - `launchItem(itemId)`：前置校验 `itemId`，调用 `invoke('launch_item', { itemId })` 并校验 `null` 响应。
+  - 所有调用统一经 `normalizeNativeError` 归一后端 `AppError`、非 Tauri 运行时与桥接异常。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-commands.mjs"`（通过 Node `module.registerHooks` mock `@tauri-apps/api/core`）。
+  - 结果：`8/8` 通过（涵盖 `getWorkspace`、`assignItem` 含 `null` 清除、`launchItem`、参数拦截、后端 `AppError` 透传、非法响应 `INVALID_RESPONSE`、非 Tauri 运行时 `TAURI_UNAVAILABLE`）。
+
