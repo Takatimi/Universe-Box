@@ -46,13 +46,43 @@ class Bridge(unittest.TestCase):
     def test_surface_and_invalid_arguments(self):
         desktop = Mock()
         api = Api(desktop, lambda: True, Mock(), Event())
-        self.assertEqual({k for k in dir(api) if not k.startswith("_")},
-                         {"get_workspace", "assign_item", "launch_item"})
+        self.assertEqual(
+            {k for k in dir(api) if not k.startswith("_")},
+            {
+                "get_workspace",
+                "assign_item",
+                "launch_item",
+                "create_target",
+                "update_target",
+                "delete_target",
+                "reorder_targets",
+                "set_pinned",
+                "pick_external_items",
+                "remove_external_item",
+            },
+        )
         for method, args in [(api.get_workspace, ("extra",)), (api.assign_item, ()),
                              (api.assign_item, ("a",)), (api.assign_item, ("a", "b", 1)),
                              (api.assign_item, (None, 123)), (api.assign_item, ("a", {})),
                              (api.launch_item, ()), (api.launch_item, ({},)),
-                             (api.launch_item, ("a", "b"))]:
+                             (api.launch_item, ("a", "b")),
+                             (api.create_target, ()), (api.create_target, ("x",)),
+                             (api.create_target, ("x", "main", 123)),
+                             (api.create_target, ("x", "main", None, "extra")),
+                             (api.update_target, ()), (api.update_target, ("t", "not-dict")),
+                             (api.update_target, ("t", {}, "extra")),
+                             (api.delete_target, ()), (api.delete_target, ("t",)),
+                             (api.delete_target, ("t", 123)),
+                             (api.delete_target, ("t", None, "extra")),
+                             (api.reorder_targets, ()), (api.reorder_targets, ("not-list",)),
+                             (api.reorder_targets, (["a"], "extra")),
+                             (api.set_pinned, ()), (api.set_pinned, ("item", "id", "yes")),
+                             (api.set_pinned, ("item", "id", True, "extra")),
+                             (api.pick_external_items, ()), (api.pick_external_items, (123,)),
+                             (api.pick_external_items, (None, 123)),
+                             (api.pick_external_items, (None, "file", "extra")),
+                             (api.remove_external_item, ()), (api.remove_external_item, (123,)),
+                             (api.remove_external_item, ("id", "extra"))]:
             result = method(*args)
             self.assertFalse(result["ok"])
             self.assertEqual(result["error"]["code"], "INVALID_ARGUMENT")

@@ -1,0 +1,609 @@
+"""Offline unit and integration tests for Universe Box M2 backend."""
+import json
+import math
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from backend.__main__ import make_picker
+from backend.bridge import Api
+from backend.service import Desktop, Failure, MAX_TARGETS, _check_no_cycle, digest
+from backend.tray import TrayController
+from backend.windows import LNK_MAGIC, WindowsShell, check_aumid
+
+
+class _FakeShell:
+    def __init__(self, user_dir, public_dir):
+        self._roots = {"user": user_dir, "public": public_dir}
+        self.opened = []
+        self.check_hook = None
+        self.open_hook = None
+
+    def roots(self):
+        return dict(self._roots)
+
+    def icon(self, path):
+        return f"data:image/png;base64,{path.name}"
+
+    def check(self, path):
+        if self.check_hook:
+            self.check_hook(path)
+
+    def open(self, path):
+        if self.open_hook:
+            self.open_hook(path)
+        self.opened.append(path)
+
+
+class M2BackendTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="ubox-m2-")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.user_dir = self.base / "user"
+        self.public_dir = self.base / "public"
+        self.external_dir = self.base / "external"
+        self.data_dir = self.base / "appdata"
+        for d in (self.user_dir, self.public_dir, self.external_dir, self.data_dir):
+            d.mkdir(parents=True)
+        self.a_file = self.user_dir / "Alpha.txt"
+        self.b_file = self.user_dir / "Beta.txt"
+        self.a_file.write_text("alpha", encoding="utf-8")
+        self.b_file.write_text("beta", encoding="utf-8")
+        self.a_id = digest("user", self.a_file)
+        self.b_id = digest("user", self.b_file)
+
+        self.shell = _FakeShell(self.user_dir, self.public_dir)
+        self.picker_mock = Mock(return_value=None)
+        self.desktop = Desktop(self.shell, self.data_dir, picker=self.picker_mock)
+        self.trusted = True
+        self.changes = 0
+        self.sync = Event()
+        self.api = Api(self.desktop, lambda: self.trusted, self._changed, self.sync)
+
+    def _changed(self):
+        self.changes += 1
+
+    def _assert_err(self, res, code):
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"]["code"], code)
+        msg = res["error"]["message"]
+        self.assertIsInstance(msg, str)
+        self.assertTrue(len(msg) > 0)
+        for forbidden in ("\\", ":/", "Traceback", str(self.base)):
+            self.assertNotIn(forbidden, msg)
+
+    # ------------------------------------------------------------------
+    # 1. workspace.json atomic persistence & assignments.json migration
+    # ------------------------------------------------------------------
+
+    def test_legacy_assignments_migration_preserves_backup(self):
+        legacy_path = self.data_dir / "assignments.json"
+        legacy_payload = json.dumps({self.a_id: "work", self.b_id: "media"}).encode("utf-8")
+        legacy_path.write_bytes(legacy_payload)
+
+        res = self.api.get_workspace()
+        self.assertTrue(res["ok"])
+        ws = res["data"]
+        self.assertEqual(ws["schemaVersion"], 2)
+        by_id = {i["id"]: i for i in ws["items"]}
+        self.assertEqual(by_id[self.a_id]["targetId"], "work")
+        self.assertEqual(by_id[self.b_id]["targetId"], "media")
+
+        # workspace.json created, legacy assignments.json preserved byte-for-byte
+        ws_file = self.data_dir / "workspace.json"
+        self.assertTrue(ws_file.is_file())
+        self.assertEqual(legacy_path.read_bytes(), legacy_payload)
+
+        # Further writes update workspace.json only, never touching legacy backup
+        res2 = self.api.assign_item(self.a_id, "tools")
+        self.assertTrue(res2["ok"])
+        self.assertEqual(legacy_path.read_bytes(), legacy_payload)
+
+        fresh = Desktop(self.shell, self.data_dir)
+        fresh_items = {i["id"]: i for i in fresh.scan()["items"]}
+        self.assertEqual(fresh_items[self.a_id]["targetId"], "tools")
+        self.assertEqual(fresh_items[self.b_id]["targetId"], "media")
+
+    def test_corrupt_legacy_and_corrupt_workspace_preserved(self):
+        legacy_path = self.data_dir / "assignments.json"
+        bad_bytes = b"{not-valid-json"
+        legacy_path.write_bytes(bad_bytes)
+        self._assert_err(self.api.get_workspace(), "IO_ERROR")
+        self.assertEqual(legacy_path.read_bytes(), bad_bytes)
+        self.assertFalse((self.data_dir / "workspace.json").exists())
+        legacy_path.unlink()
+
+        # Corrupt workspace.json with cycle / invalid parentId / bad schema
+        ws_file = self.data_dir / "workspace.json"
+        for bad_obj in (
+            {"schemaVersion": 99, "targets": []},
+            {
+                "schemaVersion": 2,
+                "targets": [
+                    {"id": "main", "name": "主星球", "role": "main", "parentId": "main", "order": 0, "pinned": False}
+                ],
+            },
+            {
+                "schemaVersion": 2,
+                "targets": [
+                    {"id": "main", "name": "主星球", "role": "main", "parentId": None, "order": 0, "pinned": False},
+                    {"id": "s1", "name": "S1", "role": "satellite", "parentId": "s2", "order": 0, "pinned": False},
+                    {"id": "s2", "name": "S2", "role": "satellite", "parentId": "s1", "order": 1, "pinned": False},
+                ],
+            },
+        ):
+            raw = json.dumps(bad_obj).encode("utf-8")
+            ws_file.write_bytes(raw)
+            self._assert_err(self.api.get_workspace(), "IO_ERROR")
+            self.assertEqual(ws_file.read_bytes(), raw)
+
+    def test_atomic_save_cleans_temp_file_on_permanent_failure(self):
+        self.assertTrue(self.api.get_workspace()["ok"])
+        with patch("os.replace", side_effect=PermissionError("locked")):
+            self._assert_err(self.api.assign_item(self.a_id, "work"), "ACCESS_DENIED")
+        leftovers = [p.name for p in self.data_dir.iterdir() if p.suffix == ".tmp"]
+        self.assertEqual(leftovers, [])
+
+    # ------------------------------------------------------------------
+    # 2. Target tree CRUD, cycle/parent guards, reorder, and persistence
+    # ------------------------------------------------------------------
+
+    def test_target_tree_crud_and_orbit_customization(self):
+        # Pre-scan writes blocked with NOT_READY
+        self._assert_err(self.api.create_target("新主星", "main"), "NOT_READY")
+        self.assertTrue(self.api.get_workspace()["ok"])
+
+        # Create second main planet
+        r_main2 = self.api.create_target("  副主星  ", "main", None)
+        self.assertTrue(r_main2["ok"])
+        main2 = next(t for t in r_main2["data"]["targets"] if t["name"] == "副主星")
+        self.assertEqual(main2["role"], "main")
+        self.assertIsNone(main2["parentId"])
+
+        # Create satellite under main2
+        r_sat = self.api.create_target("项目星", "satellite", main2["id"])
+        self.assertTrue(r_sat["ok"])
+        sat = next(t for t in r_sat["data"]["targets"] if t["name"] == "项目星")
+        self.assertEqual(sat["role"], "satellite")
+        self.assertEqual(sat["parentId"], main2["id"])
+
+        # Update orbitIndex, orbitRadius, orbitSpeed, planetTheme & re-parent to main
+        r_upd = self.api.update_target(
+            sat["id"],
+            {
+                "name": "研发星",
+                "parentId": "main",
+                "orbitIndex": 2,
+                "orbitRadius": 1.35,
+                "orbitSpeed": 1.75,
+                "planetTheme": "ringed",
+            },
+        )
+        self.assertTrue(r_upd["ok"])
+        updated = next(t for t in r_upd["data"]["targets"] if t["id"] == sat["id"])
+        self.assertEqual(updated["name"], "研发星")
+        self.assertEqual(updated["parentId"], "main")
+        self.assertEqual(updated["orbitIndex"], 2)
+        self.assertEqual(updated["orbitRadius"], 1.35)
+        self.assertEqual(updated["orbitSpeed"], 1.75)
+        self.assertEqual(updated["planetTheme"], "ringed")
+
+        # Persists across reload
+        fresh = Desktop(self.shell, self.data_dir)
+        reloaded = next(t for t in fresh.scan()["targets"] if t["id"] == sat["id"])
+        self.assertEqual(reloaded["orbitIndex"], 2)
+        self.assertEqual(reloaded["orbitRadius"], 1.35)
+        self.assertEqual(reloaded["orbitSpeed"], 1.75)
+        self.assertEqual(reloaded["planetTheme"], "ringed")
+
+        # Clearing optional fields with None removes them
+        r_clr = self.api.update_target(
+            sat["id"], {"orbitIndex": None, "orbitRadius": None, "orbitSpeed": None, "planetTheme": None}
+        )
+        self.assertTrue(r_clr["ok"])
+        cleared = next(t for t in r_clr["data"]["targets"] if t["id"] == sat["id"])
+        for opt in ("orbitIndex", "orbitRadius", "orbitSpeed", "planetTheme"):
+            self.assertNotIn(opt, cleared)
+
+    def test_update_target_forbids_self_ref_cycle_and_non_main_parent(self):
+        self.assertTrue(self.api.get_workspace()["ok"])
+        # Self-reference
+        self._assert_err(self.api.update_target("work", {"parentId": "work"}), "INVALID_ARGUMENT")
+        # Pointing satellite to another satellite (non-main)
+        self._assert_err(self.api.update_target("work", {"parentId": "tools"}), "INVALID_ARGUMENT")
+        # Satellite setting parentId to None
+        self._assert_err(self.api.update_target("work", {"parentId": None}), "INVALID_ARGUMENT")
+        # Main setting non-null parentId
+        self._assert_err(self.api.update_target("main", {"parentId": "work"}), "INVALID_ARGUMENT")
+        # Nonexistent parent
+        self._assert_err(self.api.update_target("work", {"parentId": "ghost"}), "TARGET_NOT_FOUND")
+        # Unknown patch key, empty patch, invalid ranges, NaN/Inf/bool
+        for bad_patch in (
+            {},
+            {"unknown": 1},
+            {"name": "   "},
+            {"name": "a" * 25},
+            {"name": "bad\nname"},
+            {"order": -1},
+            {"order": True},
+            {"orbitIndex": -1},
+            {"orbitIndex": 16},
+            {"orbitIndex": True},
+            {"orbitRadius": 0.49},
+            {"orbitRadius": 2.01},
+            {"orbitRadius": math.nan},
+            {"orbitRadius": math.inf},
+            {"orbitRadius": True},
+            {"orbitSpeed": 0.24},
+            {"orbitSpeed": 4.01},
+            {"planetTheme": "bad theme!"},
+            {"planetTheme": ""},
+        ):
+            self._assert_err(self.api.update_target("work", bad_patch), "INVALID_ARGUMENT")
+
+        # Direct cycle guard check on multi-hop synthetic graph
+        graph = {
+            "a": {"id": "a", "parentId": "b"},
+            "b": {"id": "b", "parentId": "c"},
+            "c": {"id": "c", "parentId": None},
+        }
+        with self.assertRaisesRegex(Failure, "INVALID_ARGUMENT"):
+            _check_no_cycle(graph, "c", "a")
+
+    def test_delete_target_protects_last_main_and_reparents_children(self):
+        self.assertTrue(self.api.get_workspace()["ok"])
+        # Cannot delete last main
+        self._assert_err(self.api.delete_target("main", None), "TARGET_PROTECTED")
+
+        # Create main2 and a satellite under main2, assign item to main2
+        main2 = next(
+            t for t in self.api.create_target("主星二号", "main")["data"]["targets"] if t["name"] == "主星二号"
+        )
+        sat2 = next(
+            t
+            for t in self.api.create_target("二号卫星", "satellite", main2["id"])["data"]["targets"]
+            if t["name"] == "二号卫星"
+        )
+        self.assertTrue(self.api.assign_item(self.a_id, main2["id"])["ok"])
+        self.assertTrue(self.api.assign_item(self.b_id, sat2["id"])["ok"])
+
+        # Cannot reassign to self or nonexistent
+        self._assert_err(self.api.delete_target(main2["id"], main2["id"]), "INVALID_ARGUMENT")
+        self._assert_err(self.api.delete_target(main2["id"], "nope"), "TARGET_NOT_FOUND")
+
+        # Deleting main2 reassigns its items to 'work' and re-parents sat2 to remaining main
+        res = self.api.delete_target(main2["id"], "work")
+        self.assertTrue(res["ok"])
+        targets_by_id = {t["id"]: t for t in res["data"]["targets"]}
+        self.assertNotIn(main2["id"], targets_by_id)
+        self.assertEqual(targets_by_id[sat2["id"]]["parentId"], "main")
+        items_by_id = {i["id"]: i for i in res["data"]["items"]}
+        self.assertEqual(items_by_id[self.a_id]["targetId"], "work")
+        self.assertEqual(items_by_id[self.b_id]["targetId"], sat2["id"])
+
+        # Deleting sat2 with reassignTo=None unassigns b_id
+        res2 = self.api.delete_target(sat2["id"], None)
+        self.assertTrue(res2["ok"])
+        items_by_id2 = {i["id"]: i for i in res2["data"]["items"]}
+        self.assertIsNone(items_by_id2[self.b_id]["targetId"])
+
+    def test_reorder_targets_same_parent_only(self):
+        self.assertTrue(self.api.get_workspace()["ok"])
+        main2 = next(
+            t for t in self.api.create_target("主星B", "main")["data"]["targets"] if t["name"] == "主星B"
+        )
+        sat_b = next(
+            t
+            for t in self.api.create_target("B卫星", "satellite", main2["id"])["data"]["targets"]
+            if t["name"] == "B卫星"
+        )
+
+        # Cross-parent reorder rejected
+        self._assert_err(self.api.reorder_targets(["work", sat_b["id"]]), "INVALID_ARGUMENT")
+        # Mixing main and satellite rejected
+        self._assert_err(self.api.reorder_targets(["main", "work"]), "INVALID_ARGUMENT")
+        # Empty / duplicates / unknown rejected
+        self._assert_err(self.api.reorder_targets([]), "INVALID_ARGUMENT")
+        self._assert_err(self.api.reorder_targets(["work", "work"]), "INVALID_ARGUMENT")
+        self._assert_err(self.api.reorder_targets(["work", "missing"]), "TARGET_NOT_FOUND")
+
+        # Same-parent reorder (partial list puts listed first, remaining preserve relative order)
+        res = self.api.reorder_targets(["files", "media"])
+        self.assertTrue(res["ok"])
+        main_sats = [t["id"] for t in res["data"]["targets"] if t["parentId"] == "main"]
+        self.assertEqual(main_sats, ["files", "media", "work", "tools"])
+
+        # Reorder mains (parentId == None)
+        res_m = self.api.reorder_targets([main2["id"], "main"])
+        self.assertTrue(res_m["ok"])
+        mains = [t["id"] for t in res_m["data"]["targets"] if t["role"] == "main"]
+        self.assertEqual(mains, [main2["id"], "main"])
+
+    def test_target_limit_exceeded(self):
+        self.assertTrue(self.api.get_workspace()["ok"])
+        # Default has 5 targets; create until MAX_TARGETS
+        for idx in range(MAX_TARGETS - 5):
+            r = self.api.create_target(f"星{idx}", "satellite", "main")
+            self.assertTrue(r["ok"])
+        self._assert_err(self.api.create_target("超限星", "satellite", "main"), "TARGET_LIMIT_EXCEEDED")
+
+    # ------------------------------------------------------------------
+    # 3. Pinning and stable sorting
+    # ------------------------------------------------------------------
+
+    def test_pinning_items_and_targets_stable_sort(self):
+        self.assertTrue(self.api.get_workspace()["ok"])
+        # Pin Beta first, then Alpha -> Beta (pinOrder 0) precedes Alpha (pinOrder 1)
+        r1 = self.api.set_pinned("item", self.b_id, True)
+        self.assertTrue(r1["ok"])
+        r2 = self.api.set_pinned("item", self.a_id, True)
+        self.assertTrue(r2["ok"])
+        names = [i["name"] for i in r2["data"]["items"]]
+        self.assertEqual(names, ["Beta.txt", "Alpha.txt"])
+        self.assertEqual([i["pinOrder"] for i in r2["data"]["items"]], [0, 1])
+
+        # Idempotent re-pin does not shift pinOrder
+        r3 = self.api.set_pinned("item", self.b_id, True)
+        self.assertEqual([i["pinOrder"] for i in r3["data"]["items"]], [0, 1])
+
+        # Unpin Beta -> Alpha stays pinned first, Beta unpinned second
+        r4 = self.api.set_pinned("item", self.b_id, False)
+        self.assertEqual([i["name"] for i in r4["data"]["items"]], ["Alpha.txt", "Beta.txt"])
+        self.assertTrue(r4["data"]["items"][0]["pinned"])
+        self.assertFalse(r4["data"]["items"][1]["pinned"])
+        self.assertNotIn("pinOrder", r4["data"]["items"][1])
+
+        # Pin satellite target 'files' -> moves ahead of 'work' within 'main'
+        rt = self.api.set_pinned("target", "files", True)
+        self.assertTrue(rt["ok"])
+        sats = [t["id"] for t in rt["data"]["targets"] if t["parentId"] == "main"]
+        self.assertEqual(sats[0], "files")
+
+    # ------------------------------------------------------------------
+    # 4. External items picker, security boundaries, and missing:true
+    # ------------------------------------------------------------------
+
+    def test_external_items_pick_launch_missing_and_remove_without_touching_source(self):
+        self.assertTrue(self.api.get_workspace()["ok"])
+        ext_file = self.external_dir / "Spec.pdf"
+        ext_file.write_bytes(b"pdf-content")
+        ext_folder = self.external_dir / "Docs"
+        ext_folder.mkdir()
+
+        # Cancel dialog -> idempotent no-op
+        self.picker_mock.return_value = None
+        r_cancel = self.api.pick_external_items("work", "file")
+        self.assertTrue(r_cancel["ok"])
+        self.assertFalse(any(i["source"] == "external" for i in r_cancel["data"]["items"]))
+
+        # Pick file & assign to 'work'
+        self.picker_mock.return_value = [str(ext_file)]
+        r_pick = self.api.pick_external_items("work", "file")
+        self.assertTrue(r_pick["ok"])
+        ext_id = digest("external", ext_file)
+        ext_item = next(i for i in r_pick["data"]["items"] if i["id"] == ext_id)
+        self.assertEqual(ext_item["source"], "external")
+        self.assertEqual(ext_item["kind"], "file")
+        self.assertEqual(ext_item["targetId"], "work")
+        self.assertIs(ext_item["missing"], False)
+
+        # Duplicate pick -> DUPLICATE_ITEM
+        self._assert_err(self.api.pick_external_items("work", "file"), "DUPLICATE_ITEM")
+
+        # Pick folder via mode="folder"
+        self.picker_mock.return_value = [str(ext_folder)]
+        r_folder = self.api.pick_external_items(None, "folder")
+        self.assertTrue(r_folder["ok"])
+        folder_id = digest("external", ext_folder)
+        folder_item = next(i for i in r_folder["data"]["items"] if i["id"] == folder_id)
+        self.assertEqual(folder_item["kind"], "folder")
+        self.assertIsNone(folder_item["targetId"])
+
+        # Launch live external file works
+        self.assertTrue(self.api.launch_item(ext_id)["ok"])
+        self.assertEqual(self.shell.opened[-1], ext_file)
+
+        # Missing external file: retained with missing=True, iconUrl=None; launch blocked; assign/pin/remove allowed
+        ext_file.unlink()
+        ws_missing = self.api.get_workspace()
+        self.assertTrue(ws_missing["ok"])
+        m_item = next(i for i in ws_missing["data"]["items"] if i["id"] == ext_id)
+        self.assertIs(m_item["missing"], True)
+        self.assertIsNone(m_item["iconUrl"])
+        self.assertEqual(m_item["targetId"], "work")
+        self._assert_err(self.api.launch_item(ext_id), "ITEM_NOT_FOUND")
+        self.assertTrue(self.api.assign_item(ext_id, "tools")["ok"])
+        self.assertTrue(self.api.set_pinned("item", ext_id, True)["ok"])
+
+        # Remove external folder -> source folder on disk completely untouched
+        before = ext_folder.lstat()
+        r_rem = self.api.remove_external_item(folder_id)
+        self.assertTrue(r_rem["ok"])
+        self.assertFalse(any(i["id"] == folder_id for i in r_rem["data"]["items"]))
+        self.assertTrue(ext_folder.is_dir())
+        self.assertEqual(ext_folder.lstat().st_ino, before.st_ino)
+
+        # Removing desktop item via remove_external_item fails
+        self._assert_err(self.api.remove_external_item(self.a_id), "ITEM_NOT_FOUND")
+
+    def test_external_items_reject_unc_relative_and_junction(self):
+        self.assertTrue(self.api.get_workspace()["ok"])
+        junc = self.external_dir / "escape_junc"
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(junc), str(self.base)], check=True, capture_output=True)
+        self.addCleanup(os.rmdir, junc)
+
+        for bad in (
+            [r"\\server\share\evil.exe"],
+            [r"\\?\UNC\server\share\evil.exe"],
+            ["relative\\file.txt"],
+            [str(self.external_dir / "nonexistent.txt")],
+            [str(junc)],
+        ):
+            self.picker_mock.return_value = bad
+            self._assert_err(self.api.pick_external_items(None, "file"), "UNSUPPORTED_FILE")
+
+    def test_make_picker_maps_file_and_folder_dialogs(self):
+        win = Mock()
+        win.create_file_dialog.return_value = ("C:\\demo.txt",)
+        webview_mod = SimpleNamespace(FileDialog=SimpleNamespace(OPEN="OPEN", FOLDER="FOLDER"))
+        picker = make_picker(lambda: win, webview_mod)
+
+        self.assertEqual(picker("file"), ("C:\\demo.txt",))
+        win.create_file_dialog.assert_called_with("OPEN", allow_multiple=True)
+
+        picker("folder")
+        win.create_file_dialog.assert_called_with("FOLDER", allow_multiple=False)
+
+    # ------------------------------------------------------------------
+    # 5. UWP AUMID validation & WinForms Tray lifecycle
+    # ------------------------------------------------------------------
+
+    def test_uwp_aumid_validator_and_lnk_fallback(self):
+        for good in (
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+            "AppleInc.iTunes_nzyj5cx40ttqa!iTunes",
+        ):
+            check_aumid(good)
+
+        for bad in (
+            None,
+            "",
+            "NoBangAtAll",
+            "Pkg!App!Extra",
+            "Pkg..Evil!App",
+            "C:\\Windows\\cmd.exe!App",
+            "file:///C:/a!App",
+            "Pkg!App; calc.exe",
+            "Pkg!App with space",
+            "A" * 201 + "!B",
+        ):
+            with self.assertRaises(ValueError):
+                check_aumid(bad)
+
+        # Mock COM IShellLink with empty TargetPath: valid AUMID passes, missing AUMID fails
+        lnk = self.user_dir / "Calc.lnk"
+        lnk.write_bytes(LNK_MAGIC + b"\x00" * 56)
+
+        fake_link = Mock()
+        fake_link.GetPath.return_value = ("", None)
+        fake_link.QueryInterface.return_value = Mock()
+
+        class FakeComError(Exception):
+            hresult = -1
+
+        with patch("backend.windows.com") as _, \
+                patch("backend.windows.extract_lnk_aumid", return_value="Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), \
+                patch.dict("sys.modules", {
+                    "pythoncom": Mock(CoCreateInstance=Mock(return_value=fake_link), com_error=FakeComError),
+                    "win32com": Mock(),
+                    "win32com.shell": Mock(shell=Mock()),
+                }):
+            WindowsShell().check(lnk)
+
+        with patch("backend.windows.com") as _, \
+                patch("backend.windows.extract_lnk_aumid", return_value=None), \
+                patch.dict("sys.modules", {
+                    "pythoncom": Mock(CoCreateInstance=Mock(return_value=fake_link), com_error=FakeComError),
+                    "win32com": Mock(),
+                    "win32com.shell": Mock(shell=Mock()),
+                }):
+            with self.assertRaises(ValueError):
+                WindowsShell().check(lnk)
+
+    def test_tray_controller_hide_show_and_exit_lifecycle(self):
+        class EventSlot:
+            def __init__(self):
+                self.handlers = []
+
+            def __iadd__(self, fn):
+                self.handlers.append(fn)
+                return self
+
+        class FakeMenuItem:
+            def __init__(self, text):
+                self.text = text
+                self.Click = EventSlot()
+
+        class FakeNotifyIcon:
+            def __init__(self):
+                self.DoubleClick = EventSlot()
+                self.Visible = False
+                self.disposed = False
+
+            def Dispose(self):
+                self.disposed = True
+
+        created_icons = []
+
+        def make_notify():
+            n = FakeNotifyIcon()
+            created_icons.append(n)
+            return n
+
+        form = SimpleNamespace(
+            FormClosing=EventSlot(),
+            Invoke=lambda fn: fn(),
+            ShowInTaskbar=True,
+            WindowState="Minimized",
+            Hide=Mock(),
+            Show=Mock(),
+            Activate=Mock(),
+            Close=Mock(),
+        )
+        on_exit = Mock()
+        forms_mod = SimpleNamespace(
+            ContextMenuStrip=lambda: SimpleNamespace(Items=SimpleNamespace(Add=Mock())),
+            NotifyIcon=make_notify,
+            ToolStripMenuItem=FakeMenuItem,
+            FormWindowState=SimpleNamespace(Minimized="Minimized", Normal="Normal"),
+        )
+        icon = Path(__file__).resolve().parents[1] / "assets/icons/universe-box.ico"
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "System": SimpleNamespace(Action=lambda fn: fn),
+                "System.Drawing": SimpleNamespace(Icon=Mock(return_value="ICON")),
+                "System.Windows.Forms": forms_mod,
+            },
+        ):
+            tray = TrayController(form, icon, on_exit=on_exit)
+            tray.install()
+            self.assertEqual(len(created_icons), 1)
+            self.assertTrue(created_icons[0].Visible)
+
+            # Clicking X cancels close and hides to tray
+            closing = SimpleNamespace(Cancel=False)
+            form.FormClosing.handlers[0](None, closing)
+            self.assertTrue(closing.Cancel)
+            self.assertFalse(form.ShowInTaskbar)
+            form.Hide.assert_called_once()
+
+            # Double-clicking tray restores window and normalizes minimized state
+            created_icons[0].DoubleClick.handlers[0](None, None)
+            self.assertTrue(form.ShowInTaskbar)
+            self.assertEqual(form.WindowState, "Normal")
+            form.Show.assert_called_once()
+            form.Activate.assert_called_once()
+
+            # Exiting disposes tray, invokes on_exit, closes form, and allows FormClosing
+            tray.exit_app()
+            self.assertFalse(created_icons[0].Visible)
+            self.assertTrue(created_icons[0].disposed)
+            on_exit.assert_called_once()
+            form.Close.assert_called_once()
+
+            closing2 = SimpleNamespace(Cancel=False)
+            form.FormClosing.handlers[0](None, closing2)
+            self.assertFalse(closing2.Cancel)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

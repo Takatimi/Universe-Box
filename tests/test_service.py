@@ -109,7 +109,7 @@ class Cases(unittest.TestCase):
             res = self.app.assign(self.key, "tools")
         self.assertEqual(len(calls), 3)
         self.assertEqual(next(i["targetId"] for i in res["items"] if i["id"] == self.key), "tools")
-        self.assertEqual([p.name for p in self.base.iterdir() if p.is_file()], ["assignments.json"])
+        self.assertEqual([p.name for p in self.base.iterdir() if p.is_file()], ["workspace.json"])
 
         self.app.file.unlink()
         self.app.file.mkdir()
