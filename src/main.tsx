@@ -2,12 +2,28 @@
 import { create } from 'zustand'
 import { ArrowUpRight, ChevronDown, File, Folder, Inbox, Orbit as Logo, RefreshCw, Search } from 'lucide-react'
 import { Orbit } from './Orbit'
-import * as api from './mock'
+import * as mock from './mock'
+import { isTauri } from '@tauri-apps/api/core'
 import { createSession } from './session'
 import './style.css'
 
-const demo = true
-type Workspace = Awaited<ReturnType<typeof api.getWorkspace>>
+type Sample = Awaited<ReturnType<typeof mock.getWorkspace>>
+type Workspace = {
+  targets: Sample['targets']
+  items: (Omit<Sample['items'][number], 'iconUrl'> & { iconUrl: string | null })[]
+}
+type Adapter = {
+  getWorkspace(): Promise<Workspace>
+  assignItem(id: string, target: string | null): Promise<Workspace>
+  launchItem(id: string): Promise<unknown>
+  onDesktopChanged(callback: () => void): Promise<() => void>
+  onWindowVisibilityChanged(callback: (visible: boolean) => void): Promise<() => void>
+}
+
+const demo = !isTauri() && !('__TAURI_INTERNALS__' in window)
+const adapters = import.meta.glob<Adapter>('./native/index.ts', { eager: true })
+const native = adapters['./native/index.ts']
+const api: Adapter = demo ? mock : native
 type State = {
   data?: Workspace
   selected: string | null
@@ -30,6 +46,10 @@ function fail(reason: unknown) {
   set({ error: message, notice: undefined })
 }
 
+if (!api) {
+  document.getElementById('root')!.textContent = '桌面适配层未就绪，请检查应用构建。'
+  throw Error('Missing desktop adapter')
+}
 const session = createSession<Workspace>(api, api.getWorkspace, data => {
   const current = useStore.getState().selected
   set({ data, error: undefined, selected: data.targets.some(t => t.id === current) ? current : null })
@@ -119,5 +139,3 @@ import.meta.hot?.dispose(() => {
   window.removeEventListener('pagehide', session.stop)
   window.removeEventListener('pageshow', restore)
 })
-
-
