@@ -41,27 +41,29 @@ ID 取 source + NUL + 绝对路径，路径去除 Windows 扩展前缀，ntpath.
 
 ---
 
-# M2 契约草案（待前后端评审）· 2026-12-18
+# M2 Python 桥接契约（定稿）· 2026-12-18
 
-> **兼容原则**：完全向后兼容 M1 的 `pywebview.api` 位置参数调用、统一信封 `{ ok: true, data } | { ok: false, error: { code, message } }`、`pywebviewready` 握手门控、`CustomEvent` 派发与安全红线。所有 M2 新增字段均为可选或带 M1 默认语义。
+> **向后兼容原则**：完全向后兼容 M1 的 `pywebview.api` 位置参数调用、统一信封 `{ ok: true, data } | { ok: false, error: { code, message } }`、`pywebviewready` 握手门控、`CustomEvent` 派发与安全红线。所有 M2 新增字段均为可选或具备 M1 兼容默认值；M1 消费者仅读取原有字段仍可正常工作。
 
-## 1. 兼容 M1 的数据模型扩展（DTO）
+## 1. 数据模型（DTO）
 
 ```ts
 type TargetRole = "main" | "satellite"
 
+type PlanetTheme = "terran" | "ice" | "gas" | "dusk" | "desert" | "ringed"
+
 type Target = {
   id: string
   name: string
-  // M2 可选扩展（缺省时按 M1 语义：id === "main" 为 main，其余为 satellite）
+  // M2 扩展字段（缺省时按 M1 语义：id === "main" 为 main 且 parentId = null，其余为 satellite 且 parentId = "main"）
   role?: TargetRole
-  parentId?: string | null       // 卫星归属的主星球 id；主星球为 null
-  order?: number                 // 同层级排序权重（非负整数）
+  parentId?: string | null       // 树形模型：main 星球恒为 null；satellite 恒指向存在的 main 星球 id
+  order?: number                 // 同 parentId 层级内的排序权重（非负整数，0 起连续）
   pinned?: boolean               // 星球置顶标志，默认 false
-  orbitIndex?: number            // 用户自定义轨道序号（缺省由前端按 id 确定性派生）
-  orbitRadius?: number           // 用户自定义轨道半径（可选）
-  orbitSpeed?: number            // 用户自定义公转周期/速度（可选）
-  planetTheme?: string           // 前端白名单视觉主题标识
+  orbitIndex?: number            // 用户自定义离散轨道序号（整数 0..15；缺省由前端按 id 确定性派生，前端按可用轨道数钳制）
+  orbitRadius?: number           // 相对基础轨道半径的倍率（有限正数 0.5..2.0，默认 1.0；前端按视口与星体安全边界钳制）
+  orbitSpeed?: number            // 相对基础公转速度的倍率（有限正数 0.25..4.0，默认 1.0，值越大越快；前端按 basePeriod / orbitSpeed 钳制）
+  planetTheme?: PlanetTheme | string // 前端视觉主题标识（1..32 字符，[a-zA-Z0-9_-]；前端白名单渲染，未知值回退默认主题）
 }
 
 type DesktopItem = {
@@ -71,17 +73,17 @@ type DesktopItem = {
   kind: "file" | "folder" | "shortcut"
   iconUrl: string | null
   targetId: string | null
-  // M2 可选扩展
+  // M2 扩展字段
   pinned?: boolean               // 项目置顶标志，默认 false
-  pinOrder?: number              // 置顶顺序
-  missing?: boolean              // 外部引用原件失联标记（仅 external）
-  pinyinKeys?: string[]          // 可选：全拼/首字母检索键（若由后端提供）
+  pinOrder?: number              // 置顶顺序（非负整数，越小越靠前）
+  missing?: boolean              // 仅 external 项：磁盘原件失联时为 true，保留条目不自动删除，供前端灰显与手动移除
+  pinyinKeys?: string[]          // 可选：后端兼容透传的拼音检索键（离线拼音检索以前端为主）
 }
 
 type Workspace = {
   items: DesktopItem[]
   targets: Target[]
-  schemaVersion?: 1 | 2
+  schemaVersion?: 1 | 2          // M2 后端固定返回 2
 }
 
 type M2ErrorCode =
@@ -90,60 +92,135 @@ type M2ErrorCode =
   | "TARGET_PROTECTED"
   | "DUPLICATE_ITEM"
   | "UNSUPPORTED_FILE"
+
+type TargetPatch = {
+  name?: string
+  parentId?: string | null
+  order?: number
+  orbitIndex?: number | null
+  orbitRadius?: number | null
+  orbitSpeed?: number | null
+  planetTheme?: string | null
+}
 ```
 
-## 2. 兼容 M1 的 `pywebview.api` 扩展
+### 1.1 多主星球树形模型与默认目标
 
-保留 M1 `get_workspace()`、`assign_item(itemId, targetId)`、`launch_item(itemId)` 签名与行为不变；新增方法同样采用**位置参数**、`trusted()` 门控、`*extra` 严格校验与固定脱敏错误文案：
+* 采用**多主星球树形模型**：
+  * `role: "main"` 的主星球恒满足 `parentId === null`。
+  * `role: "satellite"` 的卫星星球恒满足 `parentId` 指向一个存在的 `role: "main"` 目标，不允许两级以上嵌套。
+* 默认初始目标（与 M1 顺序一致）：
+  * `main`（主星球，`role: "main"`, `parentId: null`, `order: 0`）
+  * `work`（办公，`role: "satellite"`, `parentId: "main"`, `order: 0`）
+  * `tools`（工具，`role: "satellite"`, `parentId: "main"`, `order: 1`）
+  * `media`（影音，`role: "satellite"`, `parentId: "main"`, `order: 2`）
+  * `files`（文件，`role: "satellite"`, `parentId: "main"`, `order: 3`）
+* 目标总数上限：`MAX_TARGETS = 64`，超出返回 `TARGET_LIMIT_EXCEEDED`。
+* `orbitIndex`、`orbitRadius`、`orbitSpeed`、`planetTheme` 由后端持久化在 `Target` 中；在 `update_target` patch 中传 `null` 表示清除自定义值，回退前端默认派生行为。
+
+### 1.2 `orbitRadius` 与 `orbitSpeed` 语义约定
+
+* `orbitRadius`：**相对倍率**（无量纲有限正数，范围 `[0.5, 2.0]`，缺省/清除等效 `1.0`）。前端将该倍率乘以轨道基础半径 `radiusCqw`，并按当前视口与恒星/容器安全边距钳制到合法区间，确保任何视口下不与恒星重叠、不溢出舞台。
+* `orbitSpeed`：**公转速度倍率**（无量纲有限正数，范围 `[0.25, 4.0]`，缺省/清除等效 `1.0`）。数值越大公转越快，前端按 `effectivePeriodSec = basePeriodSec / orbitSpeed` 计算并做安全范围钳制。
+
+## 2. `pywebview.api` 扩展接口
+
+保留 M1 `get_workspace()`、`assign_item(itemId, targetId)`、`launch_item(itemId)` 签名与行为不变；所有新增接口均采用**位置参数**、`trusted()` 门控、严格参数数量与类型校验、以及固定脱敏错误文案（绝不暴露本机路径或堆栈）：
 
 ```ts
+type PickMode = "file" | "folder"
+
 type ApiM2 = Api & {
   // 多星球与卫星自定义
   create_target(name: string, role: TargetRole, parentId?: string | null): Promise<Result<Workspace>>
-  update_target(
-    targetId: string,
-    patch: { name?: string; parentId?: string | null; order?: number; orbitIndex?: number; orbitRadius?: number; orbitSpeed?: number; planetTheme?: string }
-  ): Promise<Result<Workspace>>
+  update_target(targetId: string, patch: TargetPatch): Promise<Result<Workspace>>
   delete_target(targetId: string, reassignToTargetId: string | null): Promise<Result<Workspace>>
   reorder_targets(orderedIds: string[]): Promise<Result<Workspace>>
 
   // 置顶（星球或项目）
   set_pinned(kind: "item" | "target", id: string, pinned: boolean): Promise<Result<Workspace>>
 
-  // 外部引用（严禁前端传入本地路径字符串，仅通过宿主原生选择器选取）
-  pick_external_items(targetId: string | null): Promise<Result<Workspace>>
+  // 外部引用（文件/文件夹原生选择器基线，严禁前端传入本地路径字符串）
+  pick_external_items(targetId: string | null, mode?: PickMode): Promise<Result<Workspace>>
   remove_external_item(itemId: string): Promise<Result<Workspace>>
 }
 ```
 
-## 3. 事件与搜索语义
+### 2.1 目标树校验规则
 
-1. **事件兼容**：沿用 `window` `CustomEvent`：
-   - `desktop-changed`：载荷保持 `null`（或可选扩展，M1 消费者忽略 `detail` 仍可触发刷新）。
-   - `window-visibility-changed`：`{ visible: boolean }` 不变。
-2. **置顶排序**：同一目标内按 `pinned desc`、`pinOrder asc`、`name.casefold()`、`source` 稳定排序；星球按 `pinned desc`、`order asc`、`id` 排序。
-3. **拼音搜索**：M2 优先在前端对当前 `Workspace.items` 与 `targets` 做纯离线即时过滤（支持原名、拼音全拼、拼音首字母），避免输入过程频繁跨桥 IPC；仅当需要系统级多音字词库时由后端在 `DesktopItem.pinyinKeys` 补充。
+* `create_target(name, role, parentId?)`：
+  * `name` 去首尾空白后长度 `1..24`，禁止控制字符（`ord < 32` 或 `127`）。
+  * `role === "main"` 时，`parentId` 必须省略或为 `null`，否则返回 `INVALID_ARGUMENT`。
+  * `role === "satellite"` 时，`parentId` 若省略或为 `null` 默认挂到当前第一个 `main` 目标；若指定非空字符串则必须指向已存在的 `role === "main"` 目标（不存在返回 `TARGET_NOT_FOUND`，指向非 `main` 返回 `INVALID_ARGUMENT`）。
+  * 目标数量达到上限返回 `TARGET_LIMIT_EXCEEDED`。
+* `update_target(targetId, patch)`：
+  * `patch` 必须为非空 dict 且仅含白名单键 `name | parentId | order | orbitIndex | orbitRadius | orbitSpeed | planetTheme`，出现未知键或类型越界返回 `INVALID_ARGUMENT`。
+  * **严禁自引用**：`parentId === targetId` 返回 `INVALID_ARGUMENT`。
+  * **严禁成环**：沿 `parentId` 链向上检测，任何环路引用返回 `INVALID_ARGUMENT`。
+  * **严禁指向非 `main` 目标**：
+    * `role === "main"` 的目标不允许设置非 `null` 的 `parentId`（返回 `INVALID_ARGUMENT`）。
+    * `role === "satellite"` 的目标若修改 `parentId`，新 `parentId` 必须为非空字符串且指向已存在的 `role === "main"` 目标（目标不存在返回 `TARGET_NOT_FOUND`，目标不是 `main` 返回 `INVALID_ARGUMENT`）。
+  * `order` 为非负整数；`orbitIndex` 为 `0..15` 整数或 `null`；`orbitRadius` 为 `[0.5, 2.0]` 有限数（拒绝 `bool`/`NaN`/`Inf`）或 `null`；`orbitSpeed` 为 `[0.25, 4.0]` 有限数或 `null`；`planetTheme` 为 `1..32` 字符 `[a-zA-Z0-9_-]` 或 `null`。
+* `delete_target(targetId, reassignToTargetId)`：
+  * 目标不存在返回 `TARGET_NOT_FOUND`；若为最后一个 `role === "main"` 目标，禁止删除并返回 `TARGET_PROTECTED`。
+  * `reassignToTargetId` 非 `null` 时必须为已存在且不等于 `targetId` 的目标（等于 `targetId` 返回 `INVALID_ARGUMENT`，不存在返回 `TARGET_NOT_FOUND`）。
+  * 原归属到 `targetId` 的条目全部重分配至 `reassignToTargetId`（为 `null` 则回到未归类）。
+  * 若被删目标为 `main` 且其下存在卫星，则其下卫星自动重挂至 `reassignToTargetId`（当其为 `main` 时）或剩余的第一个 `main` 目标，保证树结构无孤立卫星。
+* `reorder_targets(orderedIds)`：
+  * **同 `parentId` 层级内排序**：`orderedIds` 必须为非空字符串数组，不允许重复 ID。
+  * 所有 ID 均须存在（否则返回 `TARGET_NOT_FOUND`），且必须拥有**相同的 `parentId`**（跨主星球混排或主星与卫星混排返回 `INVALID_ARGUMENT`）。
+  * 同层级内按 `orderedIds` 顺序重排 `order`（`0, 1, 2, ...`），若该层级存在未列出的同级节点则保持其原有相对顺序顺延其后；其他层级 `order` 不受影响。
 
-## 4. 持久化与原子恢复语义
+### 2.2 置顶与稳定排序
 
-- 数据目录仍为 `%LOCALAPPDATA%\Universe Box\`，所有持久化文件禁止符号链接/重解析点，写入沿用“同目录临时文件 + `fsync` + `os.replace`（含杀软短暂锁定重试）”。
-- **M1 -> M2 迁移**：首次以 M2 模式加载时，若存在 `assignments.json` 且尚未生成 M2 状态文件（如 `workspace.json`），后端自动迁移既有归属并保留 `assignments.json` 备份；损坏的 JSON 文件一律返回 `IO_ERROR` 且保留原文件供排障。
+* `set_pinned(kind, id, pinned)`：
+  * `kind` 仅允许 `"item"` 或 `"target"`，`pinned` 必须为 `bool`。
+  * `kind === "item"`：须先完成首次 `get_workspace`（否则 `NOT_READY`），`id` 须为合法且当前存在于索引或外部引用中的条目（否则 `INVALID_ARGUMENT` / `ITEM_NOT_FOUND`）；置顶时分配递增 `pinOrder`，取消置顶清除 `pinned`/`pinOrder`（幂等）。
+  * `kind === "target"`：`id` 须为存在的目标（否则 `TARGET_NOT_FOUND`），更新 `pinned` 标志（幂等）。
+* **稳定排序规则**：
+  * 条目列表按 `pinned desc`、`pinOrder asc`、`name.casefold()`、`source`、`id` 稳定排序。
+  * 目标列表按层级组织：主星球按 `pinned desc`、`order asc`、`id` 排序，各主星球下的卫星按 `pinned desc`、`order asc`、`id` 排序。
 
-## 5. 验证与安全语义（延续 M1 红线）
+### 2.3 外部引用基线（`pick_external_items` 与失联保留）
 
-- **目标自定义校验**：`name` 去首尾空白后长度 1..24、禁止控制字符；`parentId` 须指向存在的 `role: "main"` 目标；禁止删除最后一个 `main` 星球（返回 `TARGET_PROTECTED`）；`planetTheme` 等字段校验类型与长度上限。
-- **外部引用安全边界**：
-  - 严禁前端通过桥接参数传入任意本地路径或 URL；必须由宿主通过 `webview.FileDialog` 原生对话框选取。
-  - 后端对选取路径执行与桌面项同等的安全校验：仅限本地盘符绝对路径、拒绝 UNC (`\\server\share`)、拒绝重解析点（Symlink / NTFS Junction / Mount Point）、计算 `sha256_utf16le("external\0" + norm_path)` 去重。
-  - `remove_external_item` 仅移除应用内引用记录与归属，**绝不移动、复制或删除磁盘原件**。
-- **启动校验**：`launch_item` 对 `external` 项同样只接受 `itemId`，启动前复核路径存在性、文件身份、非重解析点及 `.lnk`/`.url` 合法性。
+* **选择入口**：在禁止 WebView2 外部文件拖放导航的安全前提下，统一以 `pick_external_items(targetId, mode?)` 作为文件/文件夹选择基线（`mode` 可选 `"file"` 或 `"folder"`，缺省 `"file"`）。严禁前端通过任何桥接参数传入本地路径或 URL；所有路径仅由宿主调用原生 `webview.FileDialog`（文件多选或文件夹单选）获取。
+* **安全校验**：对选取的每一项执行与桌面项同等的安全校验：
+  * 仅限本地盘符绝对路径（`C:\...`），拒绝 UNC（`\\server\share`）、相对路径、控制字符路径。
+  * 拒绝重解析点（Symlink / NTFS Junction / Mount Point），拒绝不存在的路径。
+  * 标识计算沿用 `sha256_utf16le("external\0" + normcase(normpath(strip_extended_prefix(path))))`，支持与桌面项完全隔离且去重；单次选择全部为已存在项时返回 `DUPLICATE_ITEM`，部分重复则保留新增项并跳过重复项；全部不符合安全策略时返回 `UNSUPPORTED_FILE`；用户取消对话框时视为幂等空操作返回最新 `Workspace`。
+* **失联保留策略**：
+  * 外部引用原件被外部移动、重命名、删除或替换为重解析点时，`get_workspace` **保留该条目不自动删除**，标记 `missing: true`、`iconUrl: null`，保留其 `name`、`kind`、`targetId`、`pinned` 信息，由前端灰显展示并提示用户手动移除。
+  * 对 `missing: true` 的外部引用调用 `launch_item` 返回 `ITEM_NOT_FOUND`，但允许对其调用 `assign_item`、`set_pinned` 与 `remove_external_item`。
+  * `remove_external_item(itemId)` 仅从 `workspace.json` 移除外部引用记录及其归属/置顶，**绝不移动、复制或删除磁盘原件**；对非 `external` 条目调用返回 `INVALID_ARGUMENT` 或 `ITEM_NOT_FOUND`。
 
-## 6. 待前后端评审问题
+### 2.4 离线拼音检索
 
-1. **多星球层级模型**：M2 是否采用“多主星球各自挂载卫星（`parentId`）”的树形模型，还是仅支持多主星球切换视图？
-2. **外部引用交互入口**：在 WebView2 禁止外部文件拖放导航的前提下，是否统一采用 `pick_external_items` 原生文件选择器，还是需要宿主层面额外支持安全的原生拖放路径捕获？
-3. **失联外部引用处理**：磁盘原件被外部移动或删除后，`get_workspace` 应保留条目并标记 `missing: true`（供前端灰显和手动移除），还是静默移除/仅在启动时报错？
-4. **拼音搜索索引归属**：拼音全拼与首字母词表由前端纯离线 TS 模块维护，还是由后端在扫描时生成 `pinyinKeys`？
-5. **持久化文件组织**：采用单一 `workspace.json`（跨目标/归属/置顶/外部引用原子一致）还是分文件（保留 `assignments.json` 独立存在）？
-6. **外观/轨道自定义存储**：`orbitIndex` / `orbitRadius` / `orbitSpeed` / `planetTheme` 由后端 `Target` 持久化，还是由前端独立保存？
-7. **系统托盘与 UWP 快捷方式边界**：M1 保持关闭窗口即退出与拒绝无 `TargetPath` 的 `.lnk`；M2 是否引入系统托盘最小化/唤醒，以及是否需要针对 UWP/Store 应用快捷方式补充 AUMID 白名单校验？
+* 离线拼音检索以前端对当前 `Workspace.items` 与 `Workspace.targets` 的纯离线即时过滤为主（零跨桥 IPC 抖动，支持原名、拼音全拼、拼音首字母）。
+* 后端在 DTO 中兼容保留可选 `pinyinKeys?: string[]` 字段（未启用后端词库时省略或按需透传），不要求前端强依赖该字段。
+
+## 3. 事件语义
+
+沿用 M1 `window` `CustomEvent`：
+* `desktop-changed`：载荷保持 `null`，在桌面目录防抖变动或任意写操作（`assign_item`、`create_target`、`update_target`、`delete_target`、`reorder_targets`、`set_pinned`、`pick_external_items`、`remove_external_item`）成功后派发。
+* `window-visibility-changed`：载荷 `{ visible: boolean }` 不变；窗口隐藏、最小化、失焦或收纳至系统托盘时均为 `false`，恢复前台可见时为 `true`。
+
+## 4. 单一 `workspace.json` 原子持久化与 M1 自动迁移
+
+* **持久化文件**：统一使用 `%LOCALAPPDATA%\Universe Box\workspace.json`（`schemaVersion: 2`），单一文件原子保存 `targets`、`assignments`、`pinnedItems`、`externalItems`，确保跨实体状态严格一致。
+* **原子写入**：每次写入前校验目标文件与父目录非重解析点；采用“同目录临时文件 → `flush` + `os.fsync` → `os.replace`（含 Windows 杀软短暂锁定 `PermissionError` 有限重试）”。
+* **M1 `assignments.json` 兼容迁移与备份保护**：
+  * 当 `workspace.json` 不存在且旧版 `assignments.json` 存在时，后端自动读取并校验 `assignments.json`（同样校验非重解析点与合法 JSON），将全部有效归属迁移写入 `workspace.json`，并**原样保留 `assignments.json` 作为备份**（绝不删除或覆盖旧版 `assignments.json`）。
+  * 若 `workspace.json` 或待迁移的 `assignments.json` 损坏、非常规文件或为重解析点，一律返回 `IO_ERROR` 并**完整保留磁盘原文件**供排障。
+
+## 5. 系统托盘与 UWP 快捷方式约定范围
+
+* **系统托盘（Tray）**：
+  * 在宿主窗口层（WinForms UI 线程）提供可选系统托盘能力（使用项目内置 `assets/icons/universe-box.ico`，无额外联网依赖）：支持关闭/最小化隐藏至托盘、左键双击或托盘菜单“显示主窗口”唤醒前台、托盘菜单“退出”彻底退出并清理托盘图标与监听线程。
+  * 隐藏至托盘期间，窗口不可见，`window-visibility-changed` 同步派发 `{ visible: false }`，确保前端轨道动画暂停且 CPU 趋近 0%。
+  * 托盘功能不暴露任何额外 `pywebview.api` 方法，保持桥接攻击面最小化。
+* **UWP / Microsoft Store 快捷方式**：
+  * UWP 应用仍作为标准 `DesktopItem`（`source: "user" | "public"`，`kind: "shortcut"`）纳入扫描、归类、置顶与启动，不引入额外 DTO 类型或专用启动接口。
+  * 启动校验延续安全红线：
+    * 常规 `.lnk` 仍强制校验 76 字节头 + `LNK_MAGIC` + 本地盘符绝对路径 `TargetPath` 且目标存在。
+    * 当合法 `.lnk` 无传统 `TargetPath` 时，仅当能从 Shell 属性提取到合法的 `AppUserModelID`（严格白名单格式 `PackageFamilyName!AppId` 或合规 AUMID 字符集，禁止路径穿越、引号、空白、控制字符、协议前缀及命令元字符）时方视为有效 UWP 快捷方式并允许交由 Windows Shell 打开原 `.lnk`；任何无 `TargetPath` 且无合法 AUMID 的快捷方式一律拒绝启动并返回 `LAUNCH_FAILED`。
+
