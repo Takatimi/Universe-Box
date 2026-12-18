@@ -48,6 +48,8 @@ class Cases(unittest.TestCase):
         fresh.assign(self.key, None)
         self.assertEqual(self.file.stat().st_mtime_ns, before.st_mtime_ns)
         self.assertEqual(self.file.stat().st_ino, before.st_ino)
+        self.assertEqual(self.file.stat().st_size, before.st_size)
+        self.assertEqual(self.file.read_text(), "hello")
         self.app.file.write_text("{")
         with self.assertRaisesRegex(Failure, "IO_ERROR"):
             self.app.scan()

@@ -9,6 +9,14 @@ from urllib.parse import urlsplit
 from .service import Failure
 
 
+def check_target(target):
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError()
+    path = Path(target)
+    if not path.is_absolute() or len(path.drive) != 2 or not path.exists():
+        raise ValueError()
+
+
 def check_url(path):
     if path.stat().st_size > 65536:
         raise ValueError()
@@ -56,8 +64,7 @@ class WindowsShell:
                         pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
                     link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
                     target, _ = link.GetPath(0)
-                    if not target or not Path(target).is_absolute() or not Path(target).exists():
-                        raise ValueError()
+                    check_target(target)
                 except pythoncom.com_error as exc:
                     raise Failure("ACCESS_DENIED" if exc.hresult == -2147024891
                                   else "LAUNCH_FAILED") from None
