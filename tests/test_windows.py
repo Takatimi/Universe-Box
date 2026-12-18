@@ -27,6 +27,22 @@ class Links(unittest.TestCase):
                     WindowsShell().check(path)
             path.write_text("[InternetShortcut]\nURL=HTTPS://example.invalid")
             WindowsShell().check(path)
+            path.write_bytes(
+                "[InternetShortcut]\r\nURL=https://example.invalid\r\nIconFile=C:\\桌面\\app.ico\r\n".encode("gbk")
+            )
+            WindowsShell().check(path)
+            path.write_bytes(
+                "[InternetShortcut]\r\nURL=https://example.invalid/cn\r\n".encode("utf-16")
+            )
+            WindowsShell().check(path)
+            path.write_bytes(
+                "[InternetShortcut]\r\nURL=file:///C:/桌面/a.txt\r\n".encode("gbk")
+            )
+            with self.assertRaises(ValueError):
+                WindowsShell().check(path)
+            path.write_bytes(b"[InternetShortcut]\r\nURL=https://example.invalid\x00\r\n")
+            with self.assertRaises(ValueError):
+                WindowsShell().check(path)
 
     def test_lnk_header(self):
         with tempfile.TemporaryDirectory() as tmp:

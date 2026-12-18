@@ -28,16 +28,31 @@ def check_target(target):
         raise ValueError()
 
 
+def _decode_url(raw):
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            raise ValueError() from None
+    if b"\x00" in raw:
+        raise ValueError()
+    for encoding in ("utf-8-sig", "gb18030", "mbcs"):
+        try:
+            return raw.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    raise ValueError()
+
+
 def check_url(path):
     if path.stat().st_size > 65536:
         raise ValueError()
     raw = path.read_bytes()
     parser = configparser.ConfigParser(interpolation=None)
     try:
-        parser.read_string(raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff"))
-                                      else "utf-8-sig"))
+        parser.read_string(_decode_url(raw))
         raw_url = parser["InternetShortcut"]["URL"].strip()
-        if not raw_url or any(ch.isspace() or ord(ch) < 32 for ch in raw_url):
+        if not raw_url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
             raise ValueError()
         url = urlsplit(raw_url)
         if url.scheme not in ("https", "http") or not url.hostname:
