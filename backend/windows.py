@@ -2,6 +2,7 @@
 import base64
 import configparser
 import io
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -10,6 +11,8 @@ from .service import Failure
 
 
 LNK_MAGIC = b"\x4c\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
+AUMID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}![A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PKEY_APPUSERMODEL_ID = ("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}", 5)
 
 
 def check_lnk_header(path):
@@ -26,6 +29,24 @@ def check_target(target):
     path = Path(target)
     if not path.is_absolute() or len(path.drive) != 2 or not path.exists():
         raise ValueError()
+
+
+def check_aumid(aumid):
+    if not isinstance(aumid, str) or len(aumid) > 200 or ".." in aumid:
+        raise ValueError()
+    if not AUMID_RE.fullmatch(aumid):
+        raise ValueError()
+
+
+def extract_lnk_aumid(link):
+    from win32com.propsys import propsys
+    import pythoncom
+
+    store = link.QueryInterface(propsys.IID_IPropertyStore)
+    key = (pythoncom.MakeIID(PKEY_APPUSERMODEL_ID[0]), PKEY_APPUSERMODEL_ID[1])
+    prop = store.GetValue(key)
+    value = prop.GetValue() if prop is not None else None
+    return value if isinstance(value, str) else None
 
 
 def _decode_url(raw):
@@ -94,7 +115,10 @@ class WindowsShell:
                         pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
                     link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
                     target, _ = link.GetPath(0)
-                    check_target(target)
+                    if isinstance(target, str) and target.strip():
+                        check_target(target)
+                    else:
+                        check_aumid(extract_lnk_aumid(link))
                 except pythoncom.com_error as exc:
                     raise Failure("ACCESS_DENIED" if exc.hresult == -2147024891
                                   else "LAUNCH_FAILED") from None

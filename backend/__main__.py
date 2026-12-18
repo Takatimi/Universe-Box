@@ -7,8 +7,24 @@ from time import monotonic
 from .bridge import Api, Debounce, dispatch, watch
 from .navigation import secure_window
 from .service import Desktop
+from .tray import TrayController
 from .ui import serve
 from .windows import WindowsShell
+
+
+def make_picker(window_getter, webview_mod):
+    def pick(mode):
+        window = window_getter()
+        if window is None:
+            return None
+        dialog_type = (
+            webview_mod.FileDialog.FOLDER
+            if mode == "folder"
+            else webview_mod.FileDialog.OPEN
+        )
+        return window.create_file_dialog(dialog_type, allow_multiple=(mode != "folder"))
+
+    return pick
 
 
 def _is_active(window, win32gui):
@@ -44,7 +60,13 @@ def main():
     import webview
     import win32gui
 
-    desktop = Desktop(WindowsShell(), Path(os.environ["LOCALAPPDATA"]) / "Universe Box")
+    window_holder = [None]
+    tray_holder = [None]
+    desktop = Desktop(
+        WindowsShell(),
+        Path(os.environ["LOCALAPPDATA"]) / "Universe Box",
+        picker=make_picker(lambda: window_holder[0], webview),
+    )
     sync, stop, loaded = Event(), Event(), Event()
     pending = Debounce()
 
@@ -64,7 +86,14 @@ def main():
     def on_load():
         if not guarded.is_set() and window.get_current_url() == bootstrap:
             try:
-                secure_window(window.native, url, root / "assets/icons/universe-box.ico")
+                icon_path = root / "assets/icons/universe-box.ico"
+                secure_window(window.native, url, icon_path)
+                try:
+                    tray = TrayController(window.native, icon_path, on_exit=stop.set)
+                    tray.install()
+                    tray_holder[0] = tray
+                except Exception:
+                    tray_holder[0] = None
                 guarded.set()
                 window.load_url(url)
             except Exception:
@@ -110,6 +139,7 @@ def main():
         bootstrap = url.removesuffix("index.html") + "bootstrap.html"
         window = webview.create_window("Universe Box", url=bootstrap, js_api=api,
                                        width=1100, height=740)
+        window_holder[0] = window
         window.events.loaded += on_load
         window.events.closed += stop.set
         observer = watch(desktop.shell.roots(), changed)
@@ -117,6 +147,8 @@ def main():
             webview.start(pump, gui="edgechromium", debug=False)
         finally:
             stop.set()
+            if tray_holder[0] is not None:
+                tray_holder[0].dispose()
             observer.stop()
             observer.join()
 
