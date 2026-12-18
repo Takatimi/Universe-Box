@@ -7,10 +7,10 @@ export type Target = {
   parentId?: string | null;
   order?: number;
   pinned?: boolean;
-  orbitIndex?: number;
-  orbitRadius?: number;
-  orbitSpeed?: number;
-  planetTheme?: string;
+  orbitIndex?: number | null;
+  orbitRadius?: number | null;
+  orbitSpeed?: number | null;
+  planetTheme?: string | null;
 };
 
 export type TargetPatch = {

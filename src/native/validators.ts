@@ -343,29 +343,35 @@ export function validateTarget(value: unknown, operation: string, index: number)
   }
 
   if (value.orbitIndex !== undefined) {
-    if (!isFiniteNumber(value.orbitIndex) || !Number.isInteger(value.orbitIndex) || value.orbitIndex < 0) {
-      invalidResponse(operation, `targets[${index}].orbitIndex must be a non-negative integer`);
+    if (
+      value.orbitIndex !== null &&
+      (!isFiniteNumber(value.orbitIndex) || !Number.isInteger(value.orbitIndex) || value.orbitIndex < 0)
+    ) {
+      invalidResponse(operation, `targets[${index}].orbitIndex must be a non-negative integer or null`);
     }
     target.orbitIndex = value.orbitIndex;
   }
 
   if (value.orbitRadius !== undefined) {
-    if (!isFiniteNumber(value.orbitRadius) || value.orbitRadius <= 0) {
-      invalidResponse(operation, `targets[${index}].orbitRadius must be a positive number`);
+    if (value.orbitRadius !== null && (!isFiniteNumber(value.orbitRadius) || value.orbitRadius <= 0)) {
+      invalidResponse(operation, `targets[${index}].orbitRadius must be a positive number or null`);
     }
     target.orbitRadius = value.orbitRadius;
   }
 
   if (value.orbitSpeed !== undefined) {
-    if (!isFiniteNumber(value.orbitSpeed) || value.orbitSpeed <= 0) {
-      invalidResponse(operation, `targets[${index}].orbitSpeed must be a positive number`);
+    if (value.orbitSpeed !== null && (!isFiniteNumber(value.orbitSpeed) || value.orbitSpeed <= 0)) {
+      invalidResponse(operation, `targets[${index}].orbitSpeed must be a positive number or null`);
     }
     target.orbitSpeed = value.orbitSpeed;
   }
 
   if (value.planetTheme !== undefined) {
-    if (typeof value.planetTheme !== 'string' || value.planetTheme.length === 0) {
-      invalidResponse(operation, `targets[${index}].planetTheme must be a non-empty string`);
+    if (
+      value.planetTheme !== null &&
+      (typeof value.planetTheme !== 'string' || value.planetTheme.length === 0)
+    ) {
+      invalidResponse(operation, `targets[${index}].planetTheme must be a non-empty string or null`);
     }
     target.planetTheme = value.planetTheme;
   }

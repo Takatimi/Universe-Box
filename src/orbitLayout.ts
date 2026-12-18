@@ -29,10 +29,10 @@ export type TargetLayoutInput = {
   id: string
   role?: 'main' | 'satellite'
   pinned?: boolean
-  orbitIndex?: number
-  orbitRadius?: number
-  orbitSpeed?: number
-  planetTheme?: string
+  orbitIndex?: number | null
+  orbitRadius?: number | null
+  orbitSpeed?: number | null
+  planetTheme?: string | null
 }
 
 export type PlanetPalette = {
@@ -313,12 +313,12 @@ const STAR_THEME_MAP: ReadonlyMap<string, StarThemeOption> = new Map(
   STAR_THEME_OPTIONS.map(opt => [opt.id, opt]),
 )
 
-export function resolvePlanetThemeOption(theme: string | undefined): PlanetThemeOption | null {
+export function resolvePlanetThemeOption(theme: string | null | undefined): PlanetThemeOption | null {
   if (!theme) return null
   return PLANET_THEME_MAP.get(theme) ?? null
 }
 
-export function resolveStarThemeOption(theme: string | undefined): StarThemeOption {
+export function resolveStarThemeOption(theme: string | null | undefined): StarThemeOption {
   if (theme && STAR_THEME_MAP.has(theme)) {
     return STAR_THEME_MAP.get(theme)!
   }
@@ -330,17 +330,17 @@ export function clampOrbitIndex(orbitIndex: number): number {
   return Math.max(0, Math.min(ORBIT_LANES.length - 1, Math.round(orbitIndex)))
 }
 
-export function clampOrbitRadiusMultiplier(multiplier: number | undefined): number {
+export function clampOrbitRadiusMultiplier(multiplier: number | null | undefined): number {
   if (typeof multiplier !== 'number' || !Number.isFinite(multiplier)) return 1
   return Math.max(MIN_ORBIT_RADIUS_MULTIPLIER, Math.min(MAX_ORBIT_RADIUS_MULTIPLIER, multiplier))
 }
 
-export function clampOrbitSpeedMultiplier(multiplier: number | undefined): number {
+export function clampOrbitSpeedMultiplier(multiplier: number | null | undefined): number {
   if (typeof multiplier !== 'number' || !Number.isFinite(multiplier)) return 1
   return Math.max(MIN_ORBIT_SPEED_MULTIPLIER, Math.min(MAX_ORBIT_SPEED_MULTIPLIER, multiplier))
 }
 
-export function computeSafeLaneRadius(laneRadiusCqw: number, radiusMultiplier?: number): number {
+export function computeSafeLaneRadius(laneRadiusCqw: number, radiusMultiplier?: number | null): number {
   const clampedMult = clampOrbitRadiusMultiplier(radiusMultiplier)
   if (clampedMult === 1) return laneRadiusCqw
   const scaled = laneRadiusCqw * clampedMult
@@ -349,7 +349,7 @@ export function computeSafeLaneRadius(laneRadiusCqw: number, radiusMultiplier?: 
   return round(Math.max(bandMin, Math.min(bandMax, scaled)), 2)
 }
 
-export function computeSafeLanePeriod(lanePeriodSec: number, speedMultiplier?: number): number {
+export function computeSafeLanePeriod(lanePeriodSec: number, speedMultiplier?: number | null): number {
   const clampedSpeed = clampOrbitSpeedMultiplier(speedMultiplier)
   if (clampedSpeed === 1) return lanePeriodSec
   return round(lanePeriodSec / clampedSpeed, 2)
