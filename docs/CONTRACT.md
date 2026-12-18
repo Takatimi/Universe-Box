@@ -37,7 +37,7 @@ window CustomEvent.detail 传递 desktop-changed（null，目录变动防抖或�
 首次默认 targets 顺序为 main 主星球、work 办公、tools 工具、media 影音、files 文件。后四个为卫星。未归类为 null，不覆盖已有归类。
 
 ID 取 source + NUL + 绝对路径，路径去除 Windows 扩展前缀，ntpath.normpath 和 normcase，不解析链接。整体 UTF-16LE SHA-256 小写 hex。name 保留扩展名，仅 .lnk 与 .url 是快捷方式。排除重解析点，启动前复核父目录、属性、ID 和文件身份。失效的普通本地链接返回 LAUNCH_FAILED，无法核验的快捷方式拒绝启动。Shell 返回的通用图标可用，缓存按 ID 和文件元数据隔离。
-归类存于 %LOCALAPPDATA%\Universe Box\assignments.json，损坏时返回 IO_ERROR 并保留原件。M1 固定目标，外部拖入及目标 CRUD 属 M2，禁止默认文件拖入导航。
+归类存于 %LOCALAPPDATA%\Universe Box\assignments.json，损坏时返回 IO_ERROR 并保留原件。M1 固定目标、窗口关闭直接退出（最小化/失焦/隐藏即停动），系统托盘（Tray）隐藏唤醒、UWP/AUMID 无路径快捷方式支持、外部拖入及目标 CRUD 属 M2，禁止默认文件拖入导航。
 
 ---
 
@@ -146,3 +146,4 @@ type ApiM2 = Api & {
 4. **拼音搜索索引归属**：拼音全拼与首字母词表由前端纯离线 TS 模块维护，还是由后端在扫描时生成 `pinyinKeys`？
 5. **持久化文件组织**：采用单一 `workspace.json`（跨目标/归属/置顶/外部引用原子一致）还是分文件（保留 `assignments.json` 独立存在）？
 6. **外观/轨道自定义存储**：`orbitIndex` / `orbitRadius` / `orbitSpeed` / `planetTheme` 由后端 `Target` 持久化，还是由前端独立保存？
+7. **系统托盘与 UWP 快捷方式边界**：M1 保持关闭窗口即退出与拒绝无 `TargetPath` 的 `.lnk`；M2 是否引入系统托盘最小化/唤醒，以及是否需要针对 UWP/Store 应用快捷方式补充 AUMID 白名单校验？
