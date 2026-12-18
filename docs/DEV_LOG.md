@@ -11,3 +11,5 @@ ee36715 交付和回退。追加外部拖入和锚点导航拦截，减少空闲
 master 5db069c 起按序合并 UI 87046a3 → 1401663、适配层 c01fc25 → 47c4738、QA 1b560c3 → 6573938，20 文件仅新增，未碰未跟踪 Rust 草稿。Node 启动门禁测试 5/5。
 72d4e59 参数防护。新增无脚本启动页，在放行 API 前绑定 NavigationStarting、FrameNavigationStarting、NewWindowRequested，禁止外部拖入。模拟测试覆盖 URL、弹窗、子框架。
 e99c2d7 原生导航防护。QA-M1-18~20 启动 5 项 Node 通过，React 重载未实测。21~23 白名单与参数错误通过，24~26 导航为模拟及回环测试，27~28 静态核对双源暂停，CPU 未测。29~32 真实临时 Junction、同名 ID、归类源文件字节和元数据、空或不存在及 UNC 快捷目标校验通过，真实 COM 与 Shell 启动未测。Python 14/14。ub05bb 两目录已确认不在原位置。
+
+37b653e 后离线收尾。assets/icons 下 1254×1254 RGBA PNG 为源图，scripts/build-icon.ps1 生成 16、20、24、32、40、48、64、96、128、256 像素 ICO。含 Pillow 的本地 Python 运行 test_icons 两项通过，逐帧 alpha 范围 0–255、四角全透明，隔离重建字节一致。
