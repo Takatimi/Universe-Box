@@ -46,3 +46,13 @@
   - 命令：`node --test "<scratch>\test-commands.mjs"`（通过 Node `module.registerHooks` mock `@tauri-apps/api/core`）。
   - 结果：`8/8` 通过（涵盖 `getWorkspace`、`assignItem` 含 `null` 清除、`launchItem`、参数拦截、后端 `AppError` 透传、非法响应 `INVALID_RESPONSE`、非 Tauri 运行时 `TAURI_UNAVAILABLE`）。
 
+### 2.3 Tauri Events 监听与幂等清理（`events.ts`）
+
+- **实现内容**：
+  - `onDesktopChanged(callback)`：订阅 `desktop-changed`，校验 `null` 载荷并触发 `callback()`，返回 `Promise<UnlistenFn>`。
+  - `onWindowVisibilityChanged(callback)`：订阅 `window-visibility-changed`，校验 `{ visible: boolean }` 载荷并将 `boolean` 传给 `callback(visible)`，返回 `Promise<UnlistenFn>`。
+  - `createSafeUnlisten` 保证 `UnlistenFn` 幂等清理（多次调用仅触发一次底层取消监听）、取消后立即屏蔽迟到回调，并安全吸收窗口销毁期的 teardown 异常。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-events.mjs"`（通过 Node `module.registerHooks` mock `@tauri-apps/api/event`）。
+  - 结果：`4/4` 通过（涵盖事件投递、非法载荷过滤、幂等取消监听、取消后屏蔽迟到回调、非法 callback 参数拦截、非 Tauri 运行时 `TAURI_UNAVAILABLE` 及 teardown 异常容错）。
+
