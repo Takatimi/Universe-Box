@@ -1,0 +1,73 @@
+﻿import importlib.util
+import os
+from pathlib import Path
+from threading import Event
+from time import monotonic
+
+from .bridge import Api, Debounce, dispatch, watch
+from .service import Desktop
+from .ui import serve
+from .windows import WindowsShell
+
+
+def main():
+    packages = dict(webview="pywebview", pythonnet="pythonnet", win32api="pywin32",
+                    PIL="Pillow", watchdog="watchdog")
+    missing = [p for m, p in packages.items() if not importlib.util.find_spec(m)]
+    if missing:
+        raise SystemExit("缺少运行依赖，请使用离线兼容 wheel: " + ", ".join(missing))
+    import webview
+    import win32gui
+
+    desktop = Desktop(WindowsShell(), Path(os.environ["LOCALAPPDATA"]) / "Universe Box")
+    sync, stop, loaded = Event(), Event(), Event()
+    pending = Debounce()
+
+    def changed():
+        pending.change(monotonic())
+
+    def trusted():
+        return not stop.is_set() and window.get_current_url() == url
+
+    def on_load():
+        if not trusted():
+            window.destroy()
+            return
+        loaded.set()
+        sync.set()
+
+    def pump():
+        previous = None
+        while not stop.wait(0.1):
+            if not loaded.is_set() or not trusted():
+                continue
+            hwnd = window.native.Handle.ToInt64()
+            active = bool(win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd)
+                          and win32gui.GetForegroundWindow() == hwnd)
+            if sync.is_set() or previous != active:
+                sync.clear()
+                dispatch(window, "window-visibility-changed", {"visible": active})
+                previous = active
+            if pending.due(monotonic()):
+                dispatch(window, "desktop-changed", None)
+
+    with serve(Path(__file__).resolve().parents[1] / "dist") as url:
+        api = Api(desktop, trusted, changed, sync)
+        webview.settings["ALLOW_FILE_URLS"] = False
+        webview.settings["ALLOW_DOWNLOADS"] = False
+        window = webview.create_window("Universe Box", url=url, js_api=api,
+                                       width=1100, height=740)
+        window.events.loaded += on_load
+        window.events.closed += stop.set
+        observer = watch(desktop.shell.roots(), changed)
+        try:
+            webview.start(pump, gui="edgechromium", debug=False)
+        finally:
+            stop.set()
+            observer.stop()
+            observer.join()
+
+
+if __name__ == "__main__":
+    main()
+

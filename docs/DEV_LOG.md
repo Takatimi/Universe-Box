@@ -5,3 +5,4 @@ e5297d6 后转 Python。复核工作树与 28b95cb QA，保留 Rust 草稿，更
 bacc96d 契约，64f340a 依赖与配置，六项导入探测均缺。临时双桌面 4 项测试通过，覆盖真实 Junction 替换、同名 ID 和缓存、归类回滚、模拟启动，未接触真实桌面。
 080924f 双桌面服务。按清理指令核验初始空树、创建时间和工具清单，已移除 D:\software\Universe Box\node_modules（仅本轮 .pnpm 88 项）及本轮 npm exec 专属 _npx/c1402972038a87b3 临时 pnpm 10.28.0，复查均不存在。共享内容缓存、日志、Rust、VS、源码未动。
 366a558 清理记录。新增 Shell 适配与 URL 校验，5 个离线测试通过。pywin32/Pillow 不可用，.lnk、ShellExecute、64px PNG 和高 DPI 画质未真测，源图分辨率取决于 Shell。
+7d3bb69 Shell 适配。8 个标准库测试通过，含回环请求、错误脱敏、初始同步标志及 50 次事件合并。py -3.12 -m backend 按预期缺五包退出。
