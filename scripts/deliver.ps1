@@ -15,7 +15,7 @@ try {
     }
     & npm.cmd --offline run build
     if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-    & $Python -c "from backend.ui import bundle; from pathlib import Path; assert bundle(Path.cwd()/'dist')['index.html'][1]"
+    & $Python -c "from backend.ui import verify_build; from pathlib import Path; verify_build(Path.cwd())"
     if ($LASTEXITCODE -ne 0) { throw 'Build output invalid' }
     $Desktop = [Environment]::GetFolderPath('DesktopDirectory')
     if (!$Desktop) { throw 'No desktop directory' }
