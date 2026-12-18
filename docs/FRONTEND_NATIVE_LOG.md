@@ -1,0 +1,122 @@
+# Frontend Native Adapter 开发日志
+
+- **分支**：`Takatimi/native-adapter`
+- **基线提交**：`49142e3` (`docs: freeze M1 desktop IPC and persistence contract`)
+- **契约来源**：`docs/CONTRACT.md` (M1 IPC 契约 v1 · 2026-12-18)
+- **文件独占边界**：仅 `src/native/*` 与 `docs/FRONTEND_NATIVE_LOG.md`
+
+---
+
+## 1. 基线核对与环境预检
+
+- **时间**：2026-12-18
+- **Git 基线验证**：
+  - 当前分支为 `Takatimi/native-adapter`，`HEAD` 指向 `49142e33c5b681ee384e8bb647214f153ab24a15`，工作区干净。
+  - 已完整阅读 `docs/CONTRACT.md`，确认全部 Command（`get_workspace`、`assign_item`、`launch_item`）、Event（`desktop-changed`、`window-visibility-changed`）及数据结构（`Target`、`DesktopItem`、`Workspace`、`AppError`、`DesktopChanged`、`WindowVisibilityChanged`）。
+- **环境与依赖缺口记录**：
+  - 本地运行时：Node `v24.18.1`、npm `11.16.0`、npx `11.16.0` 可用。
+  - 全局 `tsc` 未安装（`where.exe tsc` 无结果）。
+  - 当前基线分支 `49142e3` 尚未包含前端脚手架文件（无 `package.json`、`tsconfig.json`、`node_modules` 及 `@tauri-apps/api` 依赖）。
+  - 因文件独占边界严禁修改/新增仓库根目录配置文件，将在仓库外部临时目录搭建独立的 TypeScript (`tsc --noEmit --strict`) + `@tauri-apps/api` 类型校验与 Node 24 单元测试环境，确保在不污染仓库的前提下逐项实测 `src/native/`。
+
+---
+
+## 2. 迭代记录
+
+### 2.1 契约类型、错误归一化与校验器（`types.ts` / `errors.ts` / `validators.ts`）
+
+- **实现内容**：
+  - `src/native/types.ts`：严格对齐 `docs/CONTRACT.md` 定义 `Target`、`DesktopItemSource`、`DesktopItemKind`、`DesktopItem`、`Workspace`、`AppErrorCode`、`AppError`、`DesktopChanged`、`WindowVisibilityChanged`、`UnlistenFn`，以及命令/事件常量 `TAURI_COMMANDS`、`TAURI_EVENTS`。
+  - `src/native/errors.ts`：实现 `NativeAdapterError`、`isAppError`、`isNativeAdapterError`、`isTauriRuntime`、`normalizeNativeError`、`sanitizeErrorMessage`；区分后端 `AppError` 与桥接/非 Tauri 运行时错误（`TAURI_UNAVAILABLE` / `BRIDGE_ERROR`），并对 Windows/UNC/POSIX 绝对路径脱敏。
+  - `src/native/validators.ts`：实现参数校验（`assertValidItemId`、`assertValidTargetId`、`assertCallback`）与返回值契约校验（`validateWorkspace`、`validateDesktopItem`、`validateTarget`、`validateLaunchResult`、`isWindowVisibilityChangedPayload`）。
+- **失败尝试 / 环境缺口记录**：
+  - 尝试运行外部 scratch 目录中的 `tsc.cmd -p tsconfig.verify.json` 时失败，报错：`Unable to resolve @typescript/typescript-win32-x64`。按协调者指令后续严格离线工作，不再执行任何依赖下载或补装。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-core.mjs"`（使用 Node `v24.18.1` 内置 TypeScript 剥离直接加载 `src/native/*.ts`）。
+  - 结果：`4/4` 通过（路径脱敏、AppError 对象/JSON 识别、非 Tauri 与桥接错误区分、Workspace 契约校验与非法参数/响应拦截）。
+
+### 2.2 Tauri Commands 适配（`commands.ts`）
+
+- **实现内容**：
+  - `getWorkspace()`：调用 `invoke('get_workspace')`，经 `validateWorkspace` 严格校验后返回 `Workspace`。
+  - `assignItem(itemId, targetId)`：前置校验 `itemId` 与 `targetId`（支持 `null` 清除归属），以 camelCase `{ itemId, targetId }` 调用 `invoke('assign_item', ...)` 并校验返回的 `Workspace`。
+  - `launchItem(itemId)`：前置校验 `itemId`，调用 `invoke('launch_item', { itemId })` 并校验 `null` 响应。
+  - 所有调用统一经 `normalizeNativeError` 归一后端 `AppError`、非 Tauri 运行时与桥接异常。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-commands.mjs"`（通过 Node `module.registerHooks` mock `@tauri-apps/api/core`）。
+  - 结果：`8/8` 通过（涵盖 `getWorkspace`、`assignItem` 含 `null` 清除、`launchItem`、参数拦截、后端 `AppError` 透传、非法响应 `INVALID_RESPONSE`、非 Tauri 运行时 `TAURI_UNAVAILABLE`）。
+
+### 2.3 Tauri Events 监听与幂等清理（`events.ts`）
+
+- **实现内容**：
+  - `onDesktopChanged(callback)`：订阅 `desktop-changed`，校验 `null` 载荷并触发 `callback()`，返回 `Promise<UnlistenFn>`。
+  - `onWindowVisibilityChanged(callback)`：订阅 `window-visibility-changed`，校验 `{ visible: boolean }` 载荷并将 `boolean` 传给 `callback(visible)`，返回 `Promise<UnlistenFn>`。
+  - `createSafeUnlisten` 保证 `UnlistenFn` 幂等清理（多次调用仅触发一次底层取消监听）、取消后立即屏蔽迟到回调，并安全吸收窗口销毁期的 teardown 异常。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-events.mjs"`（通过 Node `module.registerHooks` mock `@tauri-apps/api/event`）。
+  - 结果：`4/4` 通过（涵盖事件投递、非法载荷过滤、幂等取消监听、取消后屏蔽迟到回调、非法 callback 参数拦截、非 Tauri 运行时 `TAURI_UNAVAILABLE` 及 teardown 异常容错）。
+
+---
+
+## 3. 切换至 Python 3.12 + pywebview 宿主（严格离线）
+
+- **背景**：按协调者新指令，M1 宿主由 Tauri 切换为 Python 3.12 + pywebview，严格保持离线，禁止任何下载或联网安装。保留已有 DTO、错误模型与校验逻辑，保持 `src/native/index.ts` 对 UI 的导出接口完全不变。
+
+### 3.1 适配类型、错误归一化与信封解包校验（`types.ts` / `errors.ts` / `validators.ts`）
+
+- **实现内容**：
+  - `src/native/types.ts`：新增 `PyWebviewApi`、`PyWebviewNamespace`、`PyWebviewEnvelope<T>`、`NATIVE_COMMANDS`、`NATIVE_EVENTS`、`PYWEBVIEW_READY_EVENT`，错误码将 `TAURI_UNAVAILABLE` 替换为 `PYWEBVIEW_UNAVAILABLE`；所有契约 DTO（`Target`、`DesktopItem`、`Workspace`、`AppError`、`DesktopChanged`、`WindowVisibilityChanged`、`UnlistenFn`）保持不变。
+  - `src/native/errors.ts`：新增 `getBrowserWindow()`、`isPyWebviewRuntime()`、`normalizeBackendEnvelopeError()`，保留绝对路径脱敏与后端 `AppError` / 桥接错误分类。
+  - `src/native/validators.ts`：新增 `unwrapEnvelope(value, operation)`，统一解包 `{ ok: true, data }` 与 `{ ok: false, error: { code, message } }`，并在错误分支映射为带路径脱敏的 `NativeAdapterError`。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-core.mjs"`
+  - 结果：`4/4` 通过（涵盖路径脱敏、成功/失败/未知码/畸形信封解包、缺失 pywebview 与桥接错误分类、Workspace DTO 校验）。
+
+### 3.2 pywebview 宿主就绪竞态桥接（`bridge.ts`）
+
+- **实现内容**：
+  - `waitForPyWebviewApi(operation, timeoutMs)`：处理 `window.pywebview?.api` 已就绪与 `pywebviewready` 事件竞态；识别仅注入空 `api: {}` 的中间态；多并发调用复用同一个共享 Promise（仅注册 1 次监听）；支持 5000ms 默认超时保护、超时/就绪后自动解绑并清空共享 Promise（允许宿主晚挂载时重试），以及非浏览器/缺宿主即时报错 `PYWEBVIEW_UNAVAILABLE`。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-bridge.mjs"`
+  - 结果：`4/4` 通过（涵盖已就绪直出、空 `api: {}` + 并发共享 Promise + `pywebviewready` 触发、超时清理与后续重试成功、缺 `window` 即时失败）。
+
+### 3.3 命令适配切换至 pywebview 位置参数与信封解包（`commands.ts`）
+
+- **实现内容**：
+  - 移除 `@tauri-apps/api/core` 依赖，改为通过 `waitForPyWebviewApi` 获取 `window.pywebview.api`。
+  - 严格按位置参数调用 `api.get_workspace()`、`api.assign_item(itemId, targetId)`、`api.launch_item(itemId)`。
+  - 返回值统一经 `unwrapEnvelope` 解包 `{ ok: true, data }` / `{ ok: false, error: { code, message } }`，成功后沿用 `validateWorkspace` / `validateLaunchResult` 校验 DTO，异常经 `normalizeNativeError` 归一化并保留路径脱敏。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-commands.mjs"`
+  - 结果：`5/5` 通过（涵盖位置参数核对、`null` 清除归属、`{ ok: false, error }` 路径脱敏映射、畸形 DTO 拦截、前置参数校验以及等待 `pywebviewready` 就绪后调用）。
+
+### 3.4 事件监听切换至 `window` `CustomEvent`（`events.ts`）
+
+- **实现内容**：
+  - 移除 `@tauri-apps/api/event` 依赖，改为在 `window` 上通过 `addEventListener` / `removeEventListener` 监听 `CustomEvent` 并读取 `event.detail`。
+  - `onDesktopChanged(callback)` 监听 `desktop-changed`（校验 `detail` 为 `null`/`undefined`）；`onWindowVisibilityChanged(callback)` 监听 `window-visibility-changed`（校验 `detail` 为 `{ visible: boolean }` 并向 `callback` 传入 `boolean`）。
+  - 返回 `Promise<UnlistenFn>`，解绑函数严格幂等、防重复解绑、防解绑后触发回调，并安全吸收 teardown 异常；缺少 `window` 时返回 `PYWEBVIEW_UNAVAILABLE`。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-events.mjs"`
+  - 结果：`3/3` 通过（涵盖 `desktop-changed` 与 `window-visibility-changed` 投递、畸形载荷过滤、幂等解绑无泄漏、非法 callback 与缺 `window` 错误处理）。
+
+### 3.5 本轮临时下载依赖清理记录
+
+- **清理绝对路径**（均归属本会话外部临时目录 `C:\Users\Takatimi\AppData\Roaming\orca\agy-sessions\b22b72ee8c2796d6ebda7b165a41533b\brain\1cf89eab-5513-4e0d-9b4c-b6587e8f3f5a\scratch`）：
+  - `...\scratch\node_modules`（含此前临时下载的 `typescript`、`@tauri-apps/api`）— 已删除
+  - `...\scratch\package.json` — 已删除
+  - `...\scratch\package-lock.json` — 已删除
+  - `...\scratch\tsconfig.verify.json` — 已删除
+- **未触及项**：仓库源码、`docs/` 日志及系统/全局 npm 缓存均未受影响。
+- **剩余项**：该外部临时目录中仅保留 6 个零外部依赖的本地 Node 24 测试脚本（`mock-loader.mjs`、`test-*.mjs`），无任何已下载第三方依赖残留。
+
+### 3.6 公共入口导出与全量离线验收（`index.ts`）
+
+- **实现内容**：
+  - `src/native/index.ts` 保持对 UI 的公共导出完全不变：`getWorkspace`、`assignItem`、`launchItem`、`onDesktopChanged`、`onWindowVisibilityChanged`、`Workspace`、`DesktopItem`、`Target`、`AppError`、`AppErrorCode`、`DesktopChanged`、`WindowVisibilityChanged`、`UnlistenFn`，并导出错误工具（`NativeAdapterError`、`isAppError`、`isNativeAdapterError`、`isPyWebviewRuntime`）与协议常量（`NATIVE_COMMANDS`、`NATIVE_EVENTS`、`PYWEBVIEW_READY_EVENT`）。
+- **离线自测与验证**：
+  - 全量单测命令：`node --test "<scratch>\test-core.mjs" "<scratch>\test-bridge.mjs" "<scratch>\test-commands.mjs" "<scratch>\test-events.mjs" "<scratch>\test-index.mjs"`
+  - 结果：`18/18` 全部通过（涵盖 `pywebviewready` 竞态与超时、位置参数调用、信封解包与路径脱敏、DTO 契约校验、`window` `CustomEvent` 投递与幂等解绑、以及 `index.ts` 端到端全链路）。
+  - 残留依赖核查：`Select-String -Path "src\native\*.ts" -Pattern "@tauri-apps"` 结果为 `0` 处命中。
+  - 类型检查说明：因本机未全局安装 `tsc`、当前基线分支无 `package.json`/`node_modules`，且遵循严格离线指令已清理临时下载的 `typescript`，未运行 `tsc --noEmit`；已通过 Node `v24.18.1` 内置 TypeScript 语法剥离执行全部 6 个 `.ts` 模块并人工逐文件核对 `strict` / `verbatimModuleSyntax` 兼容性，合入前端脚手架后可直接由项目内 `tsc --noEmit` 复核。
+
