@@ -18,12 +18,12 @@ class Api:
         self._changed = changed
         self._sync = sync
 
-    def _call(self, function, *args):
+    def _call(self, function, *args, mutates=False):
         try:
             if not self._trusted():
                 raise Failure("NOT_READY")
             result = function(*args)
-            if function == self._desktop.assign:
+            if mutates:
                 self._changed()
             return dict(ok=True, data=result)
         except Failure as exc:
@@ -48,12 +48,51 @@ class Api:
         if (extra or not isinstance(itemId, str) or
                 (targetId is not None and not isinstance(targetId, str))):
             return _error("INVALID_ARGUMENT")
-        return self._call(self._desktop.assign, itemId, targetId)
+        return self._call(self._desktop.assign, itemId, targetId, mutates=True)
 
     def launch_item(self, itemId=None, *extra):
         if extra or not isinstance(itemId, str):
             return _error("INVALID_ARGUMENT")
         return self._call(self._desktop.launch, itemId)
+
+    def create_target(self, name=None, role=None, parentId=None, *extra):
+        if (extra or not isinstance(name, str) or not isinstance(role, str) or
+                (parentId is not None and not isinstance(parentId, str))):
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._desktop.create_target, name, role, parentId, mutates=True)
+
+    def update_target(self, targetId=None, patch=None, *extra):
+        if extra or not isinstance(targetId, str) or not isinstance(patch, dict):
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._desktop.update_target, targetId, patch, mutates=True)
+
+    def delete_target(self, targetId=None, reassignToTargetId=..., *extra):
+        if (extra or not isinstance(targetId, str) or
+                (reassignToTargetId is not None and not isinstance(reassignToTargetId, str))):
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._desktop.delete_target, targetId, reassignToTargetId, mutates=True)
+
+    def reorder_targets(self, orderedIds=None, *extra):
+        if extra or not isinstance(orderedIds, list):
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._desktop.reorder_targets, orderedIds, mutates=True)
+
+    def set_pinned(self, kind=None, id=None, pinned=None, *extra):
+        if (extra or not isinstance(kind, str) or not isinstance(id, str) or
+                not isinstance(pinned, bool)):
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._desktop.set_pinned, kind, id, pinned, mutates=True)
+
+    def pick_external_items(self, targetId=..., mode="file", *extra):
+        if (extra or (targetId is not None and not isinstance(targetId, str)) or
+                not isinstance(mode, str)):
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._desktop.pick_external_items, targetId, mode, mutates=True)
+
+    def remove_external_item(self, itemId=None, *extra):
+        if extra or not isinstance(itemId, str):
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._desktop.remove_external_item, itemId, mutates=True)
 
 
 def dispatch(window, name, detail):
@@ -97,4 +136,3 @@ def watch(roots, changed):
             observer.schedule(Handler(), str(root), recursive=False)
     observer.start()
     return observer
-
