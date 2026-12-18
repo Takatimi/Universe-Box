@@ -41,3 +41,11 @@ test('disposed entry does not run', () => {
   s.ready()
   assert.deepEqual(s.modes, [])
 })
+
+test('already complete API supports late module load without duplicate sessions', () => {
+  const api = { get_workspace() {}, assign_item() {}, launch_item() {} }
+  const s = scenario('?mock=1', {pywebview:{api}})
+  assert.deepEqual(s.modes, [false])
+  s.ready()
+  assert.deepEqual(s.modes, [false])
+})

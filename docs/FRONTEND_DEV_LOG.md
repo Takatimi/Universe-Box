@@ -12,3 +12,5 @@ a9ef70f 轨道交互。
 离线 tsc、Vite、Edge 回归通过。按约定路径探测 src/native/index.ts，模拟宿主缺模块时提示 Missing desktop adapter，示例行数0。真实适配层未提交，待联调。临时 lucide 1.94 与根 ^0.468.0 不同，未验证根依赖。
 208cc08 宿主隔离与构建时接入点。
 Python 宿主切换，离线 node --test src/host.test.mjs 4/4，通过默认等待、显式 mock、宿主屏蔽和清理。
+71d7d19 宿主检测。
+bacc96d 补充已注入完整 API 的晚加载路径与初始隐藏。离线 Node 5/5、tsc、Vite、Edge 默认0条、?mock=1 交互、pywebview空对象阻止示例及缺适配层提示均通过。
