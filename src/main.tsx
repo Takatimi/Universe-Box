@@ -3,6 +3,7 @@ import { create } from 'zustand'
 import { ArrowUpRight, ChevronDown, File, Folder, Inbox, Orbit as Logo, RefreshCw, Search } from 'lucide-react'
 import { Orbit } from './Orbit'
 import * as api from './mock'
+import { createSession } from './session'
 import './style.css'
 
 const demo = true
@@ -29,18 +30,13 @@ function fail(reason: unknown) {
   set({ error: message, notice: undefined })
 }
 
-let pending = Promise.resolve()
-function update(load: () => Promise<Workspace>) {
-  pending = pending.then(async () => {
-    const data = await load()
-    const current = useStore.getState().selected
-    set({ data, error: undefined, selected: data.targets.some(t => t.id === current) ? current : null })
-  }).catch(fail)
-}
-const refresh = () => update(api.getWorkspace)
+const session = createSession<Workspace>(api, api.getWorkspace, data => {
+  const current = useStore.getState().selected
+  set({ data, error: undefined, selected: data.targets.some(t => t.id === current) ? current : null })
+}, visible => set({ visible }), fail)
 function assign(id: string, target: string | null) {
   set({ dragging: undefined, notice: undefined })
-  update(() => api.assignItem(id, target))
+  session.update(() => api.assignItem(id, target))
 }
 
 function App() {
@@ -66,7 +62,7 @@ function App() {
         <button title="返回待整理" aria-label="返回待整理" onClick={() => select(null)}><Inbox size={21}/></button>
         <h1 className="truncate">{targets.find(t => t.id === selected)?.name ?? '待整理'}</h1>
         <small>{counts.get(selected) ?? 0}</small>
-        <button title="刷新" aria-label="刷新" className="ml-auto" onClick={refresh}><RefreshCw size={17}/></button>
+        <button title="刷新" aria-label="刷新" className="ml-auto" onClick={() => data ? session.update(api.getWorkspace) : session.start()}><RefreshCw size={17}/></button>
       </div>
       <label className="search flex items-center gap-3">
         <Search size={16}/><input placeholder="搜索当前列表" aria-label="搜索当前列表" value={query}
@@ -112,4 +108,16 @@ function App() {
 }
 
 createRoot(document.getElementById('root')!).render(<App/>)
-refresh()
+void session.start()
+window.addEventListener('pagehide', session.stop)
+function restore(event: PageTransitionEvent) {
+  if (event.persisted) void session.start()
+}
+window.addEventListener('pageshow', restore)
+import.meta.hot?.dispose(() => {
+  session.stop()
+  window.removeEventListener('pagehide', session.stop)
+  window.removeEventListener('pageshow', restore)
+})
+
+
