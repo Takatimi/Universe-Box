@@ -23,4 +23,15 @@
 
 ## 2. 迭代记录
 
-（后续按功能模块逐项追加实现、自测命令与结果。）
+### 2.1 契约类型、错误归一化与校验器（`types.ts` / `errors.ts` / `validators.ts`）
+
+- **实现内容**：
+  - `src/native/types.ts`：严格对齐 `docs/CONTRACT.md` 定义 `Target`、`DesktopItemSource`、`DesktopItemKind`、`DesktopItem`、`Workspace`、`AppErrorCode`、`AppError`、`DesktopChanged`、`WindowVisibilityChanged`、`UnlistenFn`，以及命令/事件常量 `TAURI_COMMANDS`、`TAURI_EVENTS`。
+  - `src/native/errors.ts`：实现 `NativeAdapterError`、`isAppError`、`isNativeAdapterError`、`isTauriRuntime`、`normalizeNativeError`、`sanitizeErrorMessage`；区分后端 `AppError` 与桥接/非 Tauri 运行时错误（`TAURI_UNAVAILABLE` / `BRIDGE_ERROR`），并对 Windows/UNC/POSIX 绝对路径脱敏。
+  - `src/native/validators.ts`：实现参数校验（`assertValidItemId`、`assertValidTargetId`、`assertCallback`）与返回值契约校验（`validateWorkspace`、`validateDesktopItem`、`validateTarget`、`validateLaunchResult`、`isWindowVisibilityChangedPayload`）。
+- **失败尝试 / 环境缺口记录**：
+  - 尝试运行外部 scratch 目录中的 `tsc.cmd -p tsconfig.verify.json` 时失败，报错：`Unable to resolve @typescript/typescript-win32-x64`。按协调者指令后续严格离线工作，不再执行任何依赖下载或补装。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-core.mjs"`（使用 Node `v24.18.1` 内置 TypeScript 剥离直接加载 `src/native/*.ts`）。
+  - 结果：`4/4` 通过（路径脱敏、AppError 对象/JSON 识别、非 Tauri 与桥接错误区分、Workspace 契约校验与非法参数/响应拦截）。
+
