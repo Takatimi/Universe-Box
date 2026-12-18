@@ -1,6 +1,7 @@
 ﻿import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { deriveCelestialBody, type CelestialBody } from './orbitLayout'
+import { deriveCelestialBody, type CelestialBody, type SatelliteOrbit } from './orbitLayout'
 import { syncOrbitAnimations, type OrbitAnimationLike } from './orbitMotion'
+import { derivePlanetTexture, deriveStarTexture } from './planetTexture'
 import './orbit.css'
 
 type Props = {
@@ -36,6 +37,100 @@ function collectOrbitAnimations(root: HTMLElement): OrbitAnimationLike[] {
         play: () => anim.play(),
       }
     })
+}
+
+function PlanetSurface({ body }: { body: SatelliteOrbit }) {
+  const texture = useMemo(
+    () => derivePlanetTexture(body.seed, body.archetype),
+    [body.seed, body.archetype],
+  )
+  const toneColor = (tone: 'a' | 'b' | 'accent') =>
+    tone === 'a' ? body.palette.bandA : tone === 'b' ? body.palette.bandB : body.palette.accent
+
+  return (
+    <svg className="surface" viewBox="0 0 100 100" aria-hidden="true">
+      <g transform={`rotate(${body.surfaceTiltDeg} 50 50)`}>
+        {texture.bands.map((band, idx) => (
+          <path
+            key={`b-${idx}`}
+            d={band.d}
+            fill="none"
+            stroke={toneColor(band.tone)}
+            strokeWidth={band.strokeWidth}
+            strokeLinecap="round"
+            opacity={band.opacity}
+          />
+        ))}
+        {texture.blobs.map((blob, idx) => (
+          <ellipse
+            key={`f-${idx}`}
+            cx={blob.cx}
+            cy={blob.cy}
+            rx={blob.rx}
+            ry={blob.ry}
+            fill={toneColor(blob.tone)}
+            opacity={blob.opacity}
+            transform={`rotate(${blob.rotate} ${blob.cx} ${blob.cy})`}
+          />
+        ))}
+        {texture.craters.map((crater, idx) => (
+          <g key={`c-${idx}`} opacity={crater.opacity}>
+            <circle cx={crater.cx} cy={crater.cy} r={crater.r} fill="rgba(2, 6, 18, 0.52)" />
+            <circle
+              cx={crater.cx - crater.r * 0.18}
+              cy={crater.cy - crater.r * 0.18}
+              r={crater.r * 0.85}
+              fill="none"
+              stroke={body.palette.lit}
+              strokeWidth="0.6"
+              opacity="0.48"
+            />
+          </g>
+        ))}
+        {texture.grains.map((grain, idx) => (
+          <circle
+            key={`g-${idx}`}
+            cx={grain.cx}
+            cy={grain.cy}
+            r={grain.r}
+            fill={idx % 2 === 0 ? body.palette.lit : '#020612'}
+            opacity={grain.opacity}
+          />
+        ))}
+      </g>
+    </svg>
+  )
+}
+
+function StarSurface({ seed }: { seed: number }) {
+  const texture = useMemo(() => deriveStarTexture(seed), [seed])
+  return (
+    <svg className="surface" viewBox="0 0 100 100" aria-hidden="true">
+      {texture.granules.map((g, idx) => (
+        <ellipse
+          key={`sg-${idx}`}
+          cx={g.cx}
+          cy={g.cy}
+          rx={g.rx}
+          ry={g.ry}
+          fill={g.tone === 'a' ? 'rgba(220, 253, 255, 0.45)' : 'rgba(24, 152, 232, 0.36)'}
+          opacity={g.opacity}
+          transform={`rotate(${g.rotate} ${g.cx} ${g.cy})`}
+        />
+      ))}
+      {texture.filaments.map((f, idx) => (
+        <path
+          key={`sf-${idx}`}
+          d={f.d}
+          fill="none"
+          stroke={f.tone === 'a' ? 'rgba(230, 254, 255, 0.5)' : 'rgba(94, 224, 255, 0.38)'}
+          strokeWidth={f.strokeWidth}
+          strokeLinecap="round"
+          opacity={f.opacity}
+        />
+      ))}
+    </svg>
+  )
 }
 
 export function Orbit({ targets, counts, visible, selected, dragging, select, drop }: Props) {
@@ -135,6 +230,7 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
             key={id}
             type="button"
             data-planet-id={id}
+            data-archetype={body.isStar ? 'star' : body.archetype}
             data-active={isActive}
             data-over={dragging && over === id}
             className={body.isStar ? 'world sun' : 'world moon'}
@@ -166,7 +262,18 @@ export function Orbit({ targets, counts, visible, selected, dragging, select, dr
               if (dragging) drop(id)
             }}
           >
-            <span className="sphere" />
+            <span className="planet-rig" aria-hidden="true">
+              <span className="halo" />
+              {body.isStar && <span className="star-ring" />}
+              {!body.isStar && body.hasRing && <span className="ring ring-back" />}
+              <span className="sphere">
+                {body.isStar ? <StarSurface seed={body.seed} /> : <PlanetSurface body={body} />}
+                {!body.isStar && <span className="terminator" />}
+                <span className="atmosphere" />
+                {!body.isStar && <span className="glint" />}
+              </span>
+              {!body.isStar && body.hasRing && <span className="ring ring-front" />}
+            </span>
             <span className="caption">
               {name} <small>{counts.get(id) ?? 0}</small>
             </span>
