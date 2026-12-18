@@ -72,3 +72,11 @@
   - 命令：`node --test "<scratch>\test-core.mjs"`
   - 结果：`4/4` 通过（涵盖路径脱敏、成功/失败/未知码/畸形信封解包、缺失 pywebview 与桥接错误分类、Workspace DTO 校验）。
 
+### 3.2 pywebview 宿主就绪竞态桥接（`bridge.ts`）
+
+- **实现内容**：
+  - `waitForPyWebviewApi(operation, timeoutMs)`：处理 `window.pywebview?.api` 已就绪与 `pywebviewready` 事件竞态；识别仅注入空 `api: {}` 的中间态；多并发调用复用同一个共享 Promise（仅注册 1 次监听）；支持 5000ms 默认超时保护、超时/就绪后自动解绑并清空共享 Promise（允许宿主晚挂载时重试），以及非浏览器/缺宿主即时报错 `PYWEBVIEW_UNAVAILABLE`。
+- **离线自测与验证**：
+  - 命令：`node --test "<scratch>\test-bridge.mjs"`
+  - 结果：`4/4` 通过（涵盖已就绪直出、空 `api: {}` + 并发共享 Promise + `pywebviewready` 触发、超时清理与后续重试成功、缺 `window` 即时失败）。
+

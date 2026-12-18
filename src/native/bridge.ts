@@ -1,0 +1,146 @@
+import { getBrowserWindow, NativeAdapterError } from './errors';
+import {
+  PYWEBVIEW_READY_EVENT,
+  type PyWebviewApi,
+  type PyWebviewNamespace,
+} from './types';
+
+export const DEFAULT_PYWEBVIEW_READY_TIMEOUT_MS = 5000;
+
+let pendingReadyPromise: Promise<Partial<PyWebviewApi>> | null = null;
+
+function getReadyApi(
+  win: Window & { pywebview?: PyWebviewNamespace },
+): Partial<PyWebviewApi> | null {
+  const api = win.pywebview?.api;
+  if (typeof api !== 'object' || api === null) {
+    return null;
+  }
+
+  if (
+    typeof api.get_workspace === 'function' ||
+    typeof api.assign_item === 'function' ||
+    typeof api.launch_item === 'function'
+  ) {
+    return api;
+  }
+
+  return null;
+}
+
+export function waitForPyWebviewApi(
+  operation: string,
+  timeoutMs: number = DEFAULT_PYWEBVIEW_READY_TIMEOUT_MS,
+): Promise<Partial<PyWebviewApi>> {
+  const win = getBrowserWindow();
+  if (!win) {
+    return Promise.reject(
+      new NativeAdapterError({
+        code: 'PYWEBVIEW_UNAVAILABLE',
+        message: `Browser window is not available for "${operation}"`,
+        source: 'adapter',
+        operation,
+      }),
+    );
+  }
+
+  const immediateApi = getReadyApi(win);
+  if (immediateApi !== null) {
+    return Promise.resolve(immediateApi);
+  }
+
+  if (
+    typeof win.addEventListener !== 'function' ||
+    typeof win.removeEventListener !== 'function'
+  ) {
+    return Promise.reject(
+      new NativeAdapterError({
+        code: 'PYWEBVIEW_UNAVAILABLE',
+        message: `pywebview bridge is not available for "${operation}"`,
+        source: 'adapter',
+        operation,
+      }),
+    );
+  }
+
+  if (pendingReadyPromise !== null) {
+    return pendingReadyPromise;
+  }
+
+  pendingReadyPromise = new Promise<Partial<PyWebviewApi>>((resolve, reject) => {
+    let settled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      try {
+        win.removeEventListener(PYWEBVIEW_READY_EVENT, onReady);
+      } catch {
+        // Ignore teardown errors when removing ready listener.
+      }
+      pendingReadyPromise = null;
+    };
+
+    const onReady = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+
+      const readyApi = getReadyApi(win);
+      if (readyApi !== null) {
+        resolve(readyApi);
+        return;
+      }
+
+      reject(
+        new NativeAdapterError({
+          code: 'PYWEBVIEW_UNAVAILABLE',
+          message: `pywebviewready fired but window.pywebview.api is missing for "${operation}"`,
+          source: 'adapter',
+          operation,
+        }),
+      );
+    };
+
+    win.addEventListener(PYWEBVIEW_READY_EVENT, onReady);
+
+    // Re-check immediately after registering the listener to avoid missing a synchronous attach.
+    const postSubscribeApi = getReadyApi(win);
+    if (postSubscribeApi !== null) {
+      settled = true;
+      cleanup();
+      resolve(postSubscribeApi);
+      return;
+    }
+
+    timerId = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+
+      const lateApi = getReadyApi(win);
+      if (lateApi !== null) {
+        resolve(lateApi);
+        return;
+      }
+
+      reject(
+        new NativeAdapterError({
+          code: 'PYWEBVIEW_UNAVAILABLE',
+          message: `Timed out waiting for pywebviewready (${timeoutMs}ms) during "${operation}"`,
+          source: 'adapter',
+          operation,
+        }),
+      );
+    }, timeoutMs);
+  });
+
+  return pendingReadyPromise;
+}
