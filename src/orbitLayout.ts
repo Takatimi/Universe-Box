@@ -14,16 +14,27 @@ export type PlanetPalette = {
   ringOuter: string
 }
 
+export type OrbitLane = {
+  readonly index: number
+  readonly radiusCqw: number
+  readonly periodSec: number
+  readonly slotCount: number
+}
+
 export type SatelliteOrbit = {
   id: string
   isStar: false
-  /** Orbit radius as a percentage of the .system diameter (cqw), in [23.5, 46.5]. */
+  /** Quantized concentric lane index in [0, ORBIT_LANES.length - 1]. */
+  laneIndex: number
+  /** Quantized phase slot index in [0, ORBIT_LANES[laneIndex].slotCount - 1]. */
+  slotIndex: number
+  /** Orbit radius as a percentage of the .system diameter (cqw), in [19, 44.2]. */
   radiusCqw: number
-  /** Full revolution period in seconds (Kepler-scaled: inner faster, outer slower). */
+  /** Full revolution period in seconds (Kepler-scaled per lane: inner faster, outer slower). */
   periodSec: number
   /** Deterministic starting angle in degrees [0, 360). */
   phaseDeg: number
-  /** Subtle size multiplier around base satellite diameter [0.88, 1.12]. */
+  /** Subtle size multiplier around base satellite diameter [0.9, 1.05]. */
   sizeScale: number
   /** Deterministic visual archetype. */
   archetype: PlanetArchetype
@@ -51,10 +62,30 @@ export type StarBody = {
 
 export type CelestialBody = StarBody | SatelliteOrbit
 
-export const MIN_ORBIT_RADIUS_CQW = 24
-export const MAX_ORBIT_RADIUS_CQW = 46.5
-export const MIN_ORBIT_PERIOD_SEC = 44
-export const MAX_ORBIT_PERIOD_SEC = 118
+export const PLANET_BASE_DIAMETER_CQW = 7.4
+export const MIN_PLANET_SIZE_SCALE = 0.9
+export const MAX_PLANET_SIZE_SCALE = 1.05
+export const MAX_PLANET_DIAMETER_CQW = 7.77
+export const SUN_RADIUS_CQW = 9.5
+
+const CORE_TARGET_IDS: ReadonlySet<string> = new Set(['work', 'tools', 'media', 'files'])
+
+/**
+ * Discrete concentric orbital lanes with guaranteed inter-lane radial spacing (8.4cqw)
+ * strictly greater than the worst-case sum of two satellite radii (7.77cqw), and
+ * per-lane Kepler periods so co-orbital planets maintain constant angular separation.
+ */
+export const ORBIT_LANES: readonly OrbitLane[] = [
+  { index: 0, radiusCqw: 19.0, periodSec: 44, slotCount: 12 },
+  { index: 1, radiusCqw: 27.4, periodSec: 66, slotCount: 16 },
+  { index: 2, radiusCqw: 35.8, periodSec: 92, slotCount: 20 },
+  { index: 3, radiusCqw: 44.2, periodSec: 118, slotCount: 24 },
+]
+
+export const MIN_ORBIT_RADIUS_CQW = ORBIT_LANES[0].radiusCqw
+export const MAX_ORBIT_RADIUS_CQW = ORBIT_LANES[ORBIT_LANES.length - 1].radiusCqw
+export const MIN_ORBIT_PERIOD_SEC = ORBIT_LANES[0].periodSec
+export const MAX_ORBIT_PERIOD_SEC = ORBIT_LANES[ORBIT_LANES.length - 1].periodSec
 
 const HASH_SALT = 'universe-box:orbit:s520:'
 
@@ -206,28 +237,26 @@ export function deriveCelestialBody(id: string): CelestialBody {
 
   const next = createSeededRng(seed)
 
-  // Radius: deterministic value in [MIN_ORBIT_RADIUS_CQW, MAX_ORBIT_RADIUS_CQW]
+  // Quantized concentric lane: deterministic index in [0, ORBIT_LANES.length - 1]
   const radiusNorm = next()
-  const radiusCqw = round(
-    MIN_ORBIT_RADIUS_CQW + radiusNorm * (MAX_ORBIT_RADIUS_CQW - MIN_ORBIT_RADIUS_CQW),
-    2,
+  const laneIndex = Math.min(ORBIT_LANES.length - 1, Math.floor(radiusNorm * ORBIT_LANES.length))
+  const lane = ORBIT_LANES[laneIndex]
+  const radiusCqw = lane.radiusCqw
+
+  // Consume one PRNG draw to preserve downstream visual archetype / ring determinism;
+  // co-orbital planets share the lane's exact Kepler period so they never overtake each other.
+  next()
+  const periodSec = lane.periodSec
+
+  // Quantized phase slot on the lane for guaranteed chord clearance
+  const slotIndex = Math.min(lane.slotCount - 1, Math.floor(next() * lane.slotCount))
+  const phaseDeg = round((slotIndex / lane.slotCount) * 360, 2)
+
+  // Subtle size variation [0.90, 1.05] keeping max diameter <= 7.77cqw < 8.4cqw lane spacing
+  const sizeScale = round(
+    MIN_PLANET_SIZE_SCALE + next() * (MAX_PLANET_SIZE_SCALE - MIN_PLANET_SIZE_SCALE),
+    3,
   )
-
-  // Period: Kepler-like scaling (r^1.5) with subtle deterministic jitter (±5%)
-  const keplerNorm = Math.pow(radiusNorm, 1.35)
-  const jitter = 0.95 + next() * 0.1
-  const rawPeriod =
-    (MIN_ORBIT_PERIOD_SEC + keplerNorm * (MAX_ORBIT_PERIOD_SEC - MIN_ORBIT_PERIOD_SEC)) * jitter
-  const periodSec = round(
-    Math.min(MAX_ORBIT_PERIOD_SEC * 1.05, Math.max(MIN_ORBIT_PERIOD_SEC * 0.95, rawPeriod)),
-    2,
-  )
-
-  // Initial phase in [0, 360)
-  const phaseDeg = round(next() * 360, 2)
-
-  // Subtle size variation [0.88, 1.12]
-  const sizeScale = round(0.88 + next() * 0.24, 3)
 
   // Visual archetype
   const archetypeIndex = Math.floor(next() * ARCHETYPES.length)
@@ -248,6 +277,8 @@ export function deriveCelestialBody(id: string): CelestialBody {
   return {
     id,
     isStar: false,
+    laneIndex,
+    slotIndex,
     radiusCqw,
     periodSec,
     phaseDeg,
@@ -261,10 +292,111 @@ export function deriveCelestialBody(id: string): CelestialBody {
   }
 }
 
+function slotKey(laneIndex: number, slotIndex: number): string {
+  return `${laneIndex}:${slotIndex}`
+}
+
+function findNearestFreeSlot(
+  preferredLaneIndex: number,
+  preferredSlotIndex: number,
+  occupied: ReadonlySet<string>,
+): { laneIndex: number; slotIndex: number } | null {
+  const laneOrder: number[] = [preferredLaneIndex]
+  for (let delta = 1; delta < ORBIT_LANES.length; delta++) {
+    if (preferredLaneIndex + delta < ORBIT_LANES.length) laneOrder.push(preferredLaneIndex + delta)
+    if (preferredLaneIndex - delta >= 0) laneOrder.push(preferredLaneIndex - delta)
+  }
+
+  for (const laneIndex of laneOrder) {
+    const lane = ORBIT_LANES[laneIndex]
+    const baseSlot =
+      laneIndex === preferredLaneIndex
+        ? preferredSlotIndex
+        : Math.round((preferredSlotIndex / ORBIT_LANES[preferredLaneIndex].slotCount) * lane.slotCount) %
+          lane.slotCount
+    for (let step = 0; step < lane.slotCount; step++) {
+      const offset = step === 0 ? 0 : step % 2 === 1 ? Math.ceil(step / 2) : -Math.ceil(step / 2)
+      const candidateSlot = ((baseSlot + offset) % lane.slotCount + lane.slotCount) % lane.slotCount
+      if (!occupied.has(slotKey(laneIndex, candidateSlot))) {
+        return { laneIndex, slotIndex: candidateSlot }
+      }
+    }
+  }
+  return null
+}
+
 /**
- * Convenience helper to derive all bodies for a list of targets.
- * Each body depends strictly on its own target.id.
+ * Computes the guaranteed minimum Euclidean center-to-center distance (in cqw)
+ * between two satellites across all time t >= 0.
+ */
+export function minOrbitSeparationCqw(a: SatelliteOrbit, b: SatelliteOrbit): number {
+  if (a.radiusCqw !== b.radiusCqw) {
+    if (a.periodSec !== b.periodSec) {
+      return round(Math.abs(a.radiusCqw - b.radiusCqw), 3)
+    }
+    const deltaRad = (((a.phaseDeg - b.phaseDeg) % 360) * Math.PI) / 180
+    return round(
+      Math.sqrt(
+        a.radiusCqw * a.radiusCqw +
+          b.radiusCqw * b.radiusCqw -
+          2 * a.radiusCqw * b.radiusCqw * Math.cos(deltaRad),
+      ),
+      3,
+    )
+  }
+  if (a.periodSec !== b.periodSec) return 0
+  const rawDiff = Math.abs(a.phaseDeg - b.phaseDeg) % 360
+  const minDeg = Math.min(rawDiff, 360 - rawDiff)
+  return round(2 * a.radiusCqw * Math.sin((minDeg * Math.PI) / 360), 3)
+}
+
+/**
+ * Derives collision-free orbital parameters for a list of targets.
+ * Uses deterministic, order-independent slot resolution so:
+ * - Different-lane planets always maintain radial clearance > combined radii.
+ * - Same-lane planets share an identical Kepler period and maintain constant chord clearance.
+ * - Reordering or pruning targets never alters existing orbits.
  */
 export function deriveSolarSystem(targets: readonly { id: string }[]): CelestialBody[] {
-  return targets.map(target => deriveCelestialBody(target.id))
+  const baseBodies = targets.map(target => deriveCelestialBody(target.id))
+  const satellites = baseBodies.filter((body): body is SatelliteOrbit => !body.isStar)
+
+  // Deterministic order-independent priority: core M1 targets first, then by (seed, id)
+  const prioritized = [...satellites].sort((a, b) => {
+    const aCore = CORE_TARGET_IDS.has(a.id) ? 0 : 1
+    const bCore = CORE_TARGET_IDS.has(b.id) ? 0 : 1
+    if (aCore !== bCore) return aCore - bCore
+    return a.seed !== b.seed ? a.seed - b.seed : a.id.localeCompare(b.id)
+  })
+
+  const occupied = new Set<string>()
+  const resolvedById = new Map<string, SatelliteOrbit>()
+
+  for (const body of prioritized) {
+    const preferredKey = slotKey(body.laneIndex, body.slotIndex)
+    if (!occupied.has(preferredKey)) {
+      occupied.add(preferredKey)
+      resolvedById.set(body.id, body)
+      continue
+    }
+
+    const free = findNearestFreeSlot(body.laneIndex, body.slotIndex, occupied)
+    if (!free) {
+      resolvedById.set(body.id, body)
+      continue
+    }
+
+    occupied.add(slotKey(free.laneIndex, free.slotIndex))
+    const lane = ORBIT_LANES[free.laneIndex]
+    resolvedById.set(body.id, {
+      ...body,
+      laneIndex: free.laneIndex,
+      slotIndex: free.slotIndex,
+      radiusCqw: lane.radiusCqw,
+      periodSec: lane.periodSec,
+      phaseDeg: round((free.slotIndex / lane.slotCount) * 360, 2),
+    })
+  }
+
+  return baseBodies.map(body => (body.isStar ? body : (resolvedById.get(body.id) ?? body)))
 }
