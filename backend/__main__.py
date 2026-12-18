@@ -1,4 +1,4 @@
-﻿import importlib.util
+import importlib.util
 import os
 from pathlib import Path
 from threading import Event
@@ -33,22 +33,35 @@ def main():
         if not trusted():
             window.destroy()
             return
+        window.run_js("""
+            for (const type of ['dragover', 'drop']) {
+                window.addEventListener(type, e => {
+                    if (e.dataTransfer?.types.includes('Files')) {
+                        e.preventDefault()
+                        e.stopImmediatePropagation()
+                    }
+                }, true)
+            }
+            window.addEventListener('click', e => {
+                if (e.target.closest?.('a[href]')) e.preventDefault()
+            }, true)
+        """)
         loaded.set()
         sync.set()
 
     def pump():
         previous = None
         while not stop.wait(0.1):
-            if not loaded.is_set() or not trusted():
+            if not loaded.is_set():
                 continue
             hwnd = window.native.Handle.ToInt64()
             active = bool(win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd)
                           and win32gui.GetForegroundWindow() == hwnd)
-            if sync.is_set() or previous != active:
+            if (sync.is_set() or previous != active) and trusted():
                 sync.clear()
                 dispatch(window, "window-visibility-changed", {"visible": active})
                 previous = active
-            if pending.due(monotonic()):
+            if pending.due(monotonic()) and trusted():
                 dispatch(window, "desktop-changed", None)
 
     with serve(Path(__file__).resolve().parents[1] / "dist") as url:

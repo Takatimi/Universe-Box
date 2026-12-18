@@ -1,4 +1,4 @@
-﻿import os
+import os
 import subprocess
 import tempfile
 import unittest
@@ -65,6 +65,16 @@ class Cases(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "ITEM_NOT_FOUND"):
             self.app.launch(self.key)
         self.shell.open.assert_called_once()
+
+    def test_missing_and_invalid(self):
+        self.shell.icon.side_effect = PermissionError("private")
+        self.assertTrue(all(i["iconUrl"] is None for i in self.app.scan()["items"]))
+        with self.assertRaisesRegex(Failure, "TARGET_NOT_FOUND"):
+            self.app.assign(self.key, "invalid")
+        self.shell.check.side_effect = ValueError()
+        with self.assertRaisesRegex(Failure, "LAUNCH_FAILED"):
+            self.app.launch(self.key)
+        self.shell.open.assert_not_called()
 
     def test_junction(self):
         nested = self.roots["user"] / "folder"
