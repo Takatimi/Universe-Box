@@ -69,17 +69,24 @@ function createInitialTargets(): Target[] {
   ]
 }
 
-const inboxExamples = [
-  ['项目资料', 'folder', 'user'],
-  ['设计草稿.png', 'file', 'user'],
-  ['浏览器', 'shortcut', 'public'],
-  ['会议记录.docx', 'file', 'user'],
-  ['照片', 'folder', 'user'],
-  ['播放列表', 'shortcut', 'user'],
-  ['预算.xlsx', 'file', 'user'],
-  ['项目资料', 'folder', 'public'],
-  ['Readme.txt', 'file', 'user'],
-] as const
+const inboxExamples: ReadonlyArray<
+  readonly [
+    name: string,
+    kind: 'file' | 'folder' | 'shortcut',
+    source: 'user' | 'public',
+    meta?: { category?: 'app' | 'file' | 'folder' | 'other'; targetExt?: string | null },
+  ]
+> = [
+  ['项目资料', 'folder', 'user', { category: 'folder', targetExt: null }],
+  ['设计草稿.png', 'file', 'user', { category: 'file', targetExt: '.png' }],
+  ['浏览器.lnk', 'shortcut', 'public', { category: 'app', targetExt: '.exe' }],
+  ['会议记录.docx', 'file', 'user', { category: 'file', targetExt: '.docx' }],
+  ['照片', 'folder', 'user', { category: 'folder', targetExt: null }],
+  ['计算器 (UWP)', 'shortcut', 'user', { category: 'other', targetExt: null }],
+  ['产品方案.pdf', 'file', 'user', { category: 'file', targetExt: '.pdf' }],
+  ['LICENSE', 'file', 'user', { category: 'file', targetExt: null }],
+  ['Readme.txt', 'file', 'user', { category: 'file', targetExt: '.txt' }],
+]
 
 const externalSamples = [
   { name: '季度路线图.pptx', kind: 'file' as const, pinyinKeys: ['jiduluxiantu', 'jdlxt'] },
@@ -89,13 +96,15 @@ const externalSamples = [
 ]
 
 function createInitialItems(): DesktopItem[] {
-  const inbox: DesktopItem[] = inboxExamples.map(([name, kind, source], i) => ({
+  const inbox: DesktopItem[] = inboxExamples.map(([name, kind, source, meta], i) => ({
     id: 'demo-' + i,
     name,
     kind,
     source,
     iconUrl: null,
     targetId: null,
+    ...(meta?.category ? { category: meta.category } : {}),
+    ...(meta && 'targetExt' in meta ? { targetExt: meta.targetExt } : {}),
   }))
 
   const m2Extras: DesktopItem[] = [
@@ -108,6 +117,8 @@ function createInitialItems(): DesktopItem[] {
       targetId: 'tools',
       pinned: true,
       pinOrder: 1,
+      category: 'other',
+      targetExt: null,
       pinyinKeys: ['weiruanshangdian', 'wrsd', 'store'],
     },
     {
@@ -465,6 +476,17 @@ export async function removeExternalItem(itemId: string): Promise<Workspace> {
   }
   items = items.filter(i => i.id !== itemId)
   return cloneWorkspace()
+}
+
+export function armExternalDrop(_nonce: string, _targetId: string): void {
+  // No-op stub in offline mock/preview mode (native WebView2 FilesDropped is unavailable).
+}
+
+export async function commitExternalDrop(_nonce: string, _targetId: string): Promise<Workspace> {
+  throw makeError(
+    'UNSUPPORTED_FILE',
+    '预览模式不支持系统文件原生拖入，请在客户端实机体验',
+  )
 }
 
 export async function onDesktopChanged() {

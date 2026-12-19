@@ -1,5 +1,7 @@
 export {
+  armExternalDrop,
   assignItem,
+  commitExternalDrop,
   createTarget,
   deleteTarget,
   getWorkspace,
@@ -17,6 +19,9 @@ export {
   isNativeAdapterError,
   isPyWebviewRuntime,
 } from './errors';
+export type {
+  DesktopItemCategory,
+} from './types';
 export {
   APP_ERROR_CODES,
   NATIVE_COMMANDS,

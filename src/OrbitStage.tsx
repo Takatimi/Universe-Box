@@ -16,6 +16,11 @@ import {
   getSatPalette,
   resolveSatelliteOrbitSpec,
 } from './bridgeTheme'
+import {
+  INTERNAL_DRAG_MIME,
+  isExternalFileTransfer,
+  isInternalItemTransfer,
+} from './dragClassify'
 import { StarEmblem } from './StarEmblem'
 import {
   createEmptyStarfield,
@@ -34,13 +39,15 @@ type Props = {
   openDrawerTarget: OpenDrawerTarget
   motionActive: boolean
   draggingItemId: string | null
+  externalDragActive: boolean
   dragOverTargetId: string | null
   shockwaveTick: number
   onSelectMain: (mainId: string) => void
   onSelectSatellite: (satId: string) => void
-  onDragEnterTarget: (targetId: string, kind: 'main' | 'satellite') => void
+  onDragEnterTarget: (targetId: string, kind: 'main' | 'satellite', isExternal?: boolean) => void
   onDragLeaveTarget: (targetId: string) => void
   onDropOnTarget: (targetId: string, kind: 'main' | 'satellite', transferredId: string | null) => void
+  onExternalDropOnTarget: (targetId: string, kind: 'main' | 'satellite', files: File[]) => void
 }
 
 type CanvasController = {
@@ -49,17 +56,18 @@ type CanvasController = {
 }
 
 function readDraggedItemId(e: DragEvent): string | null {
-  const custom = e.dataTransfer?.getData('application/x-universe-item')
+  const custom = e.dataTransfer?.getData(INTERNAL_DRAG_MIME)
   if (custom && custom.trim()) return custom.trim()
   const plain = e.dataTransfer?.getData('text/plain')
   if (plain && plain.trim()) return plain.trim()
   return null
 }
 
-function isInternalDrag(e: DragEvent, draggingItemId: string | null): boolean {
-  if (draggingItemId) return true
-  const types = Array.from(e.dataTransfer?.types ?? [])
-  return types.includes('application/x-universe-item') || types.includes('text/plain')
+function canAcceptDrag(e: DragEvent, draggingItemId: string | null, externalDragActive: boolean): 'internal' | 'external' | null {
+  if (isExternalFileTransfer(e.dataTransfer)) return 'external'
+  if (isInternalItemTransfer(e.dataTransfer, draggingItemId)) return 'internal'
+  if (externalDragActive) return 'external'
+  return null
 }
 
 export function OrbitStage({
@@ -71,6 +79,7 @@ export function OrbitStage({
   openDrawerTarget,
   motionActive,
   draggingItemId,
+  externalDragActive,
   dragOverTargetId,
   shockwaveTick,
   onSelectMain,
@@ -78,6 +87,7 @@ export function OrbitStage({
   onDragEnterTarget,
   onDragLeaveTarget,
   onDropOnTarget,
+  onExternalDropOnTarget,
 }: Props) {
   const arenaRef = useRef<HTMLDivElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
@@ -96,6 +106,8 @@ export function OrbitStage({
   dragOverRef.current = dragOverTargetId
   const draggingRef = useRef(draggingItemId)
   draggingRef.current = draggingItemId
+  const externalDragRef = useRef(externalDragActive)
+  externalDragRef.current = externalDragActive
 
   const planetType = useMemo(
     () => getPlanetVisualType(mainStar?.planetTheme, mainStar?.id),
@@ -201,7 +213,8 @@ export function OrbitStage({
       if (rect.width <= 0 || rect.height <= 0) return
       const cx = rect.width / 2
       const cy = rect.height / 2
-      const canOrbit = motionActiveRef.current && draggingRef.current === null
+      const canOrbit =
+        motionActiveRef.current && draggingRef.current === null && !externalDragRef.current
 
       for (const spec of satSpecsRef.current) {
         let angle = anglesRef.current.get(spec.sat.id) ?? spec.initialAngle
@@ -388,11 +401,12 @@ export function OrbitStage({
 
   const mainId = mainStar?.id ?? 'main'
   const mainCount = counts.get(mainId) ?? 0
-  const isMainDropActive = Boolean(draggingItemId && dragOverTargetId === mainId)
+  const anyDragActive = Boolean(draggingItemId || externalDragActive)
+  const isMainDropActive = Boolean(anyDragActive && dragOverTargetId === mainId)
   const isMainOpen = openDrawerTarget?.type === 'main' && openDrawerTarget.id === mainId
 
   function handleMainMouseMove(e: MouseEvent<HTMLDivElement>) {
-    if (!motionActive || draggingItemId) return
+    if (!motionActive || anyDragActive) return
     const rect = e.currentTarget.getBoundingClientRect()
     const nx = (e.clientX - rect.left) / rect.width - 0.5
     const ny = (e.clientY - rect.top) / rect.height - 0.5
@@ -418,7 +432,7 @@ export function OrbitStage({
         tabIndex={0}
         aria-label={`主星球 ${mainStar?.name ?? '主星球'}，当前 ${mainCount} 项，点击展开或拖入归类`}
         aria-pressed={isMainOpen}
-        style={{ transform: draggingItemId ? 'none' : tiltStyle }}
+        style={{ transform: anyDragActive ? 'none' : tiltStyle }}
         onClick={() => onSelectMain(mainId)}
         onKeyDown={e => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -429,24 +443,35 @@ export function OrbitStage({
         onMouseMove={handleMainMouseMove}
         onMouseLeave={handleMainMouseLeave}
         onDragEnter={e => {
-          if (!isInternalDrag(e, draggingItemId)) return
+          const mode = canAcceptDrag(e, draggingItemId, externalDragActive)
+          if (!mode) return
           e.preventDefault()
-          onDragEnterTarget(mainId, 'main')
+          e.stopPropagation()
+          onDragEnterTarget(mainId, 'main', mode === 'external')
         }}
         onDragOver={e => {
-          if (!isInternalDrag(e, draggingItemId)) return
+          const mode = canAcceptDrag(e, draggingItemId, externalDragActive)
+          if (!mode) return
           e.preventDefault()
-          e.dataTransfer.dropEffect = 'move'
-          onDragEnterTarget(mainId, 'main')
+          e.stopPropagation()
+          if (e.dataTransfer) {
+            e.dataTransfer.dropEffect = mode === 'external' ? 'copy' : 'move'
+          }
+          onDragEnterTarget(mainId, 'main', mode === 'external')
         }}
         onDragLeave={e => {
           if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
           onDragLeaveTarget(mainId)
         }}
         onDrop={e => {
-          if (!isInternalDrag(e, draggingItemId)) return
+          const mode = canAcceptDrag(e, draggingItemId, externalDragActive)
+          if (!mode) return
           e.preventDefault()
           e.stopPropagation()
+          if (mode === 'external') {
+            onExternalDropOnTarget(mainId, 'main', Array.from(e.dataTransfer?.files ?? []))
+            return
+          }
           onDropOnTarget(mainId, 'main', readDraggedItemId(e))
         }}
       >
@@ -477,7 +502,11 @@ export function OrbitStage({
               {mainCount}
             </span>
             <span id="corePlanetTitle" className="core-planet-subtitle">
-              {isMainDropActive ? '松手归入主星' : '项文件'}
+              {isMainDropActive
+                ? externalDragActive
+                  ? '松手创建快捷引用'
+                  : '松手归入主星'
+                : '项文件'}
             </span>
           </div>
         </div>
@@ -545,7 +574,7 @@ export function OrbitStage({
           const satId = spec.sat.id
           const satCount = counts.get(satId) ?? 0
           const isOpen = openDrawerTarget?.type === 'sat' && openDrawerTarget.id === satId
-          const isDropActive = Boolean(draggingItemId && dragOverTargetId === satId)
+          const isDropActive = Boolean(anyDragActive && dragOverTargetId === satId)
           const angle = anglesRef.current.get(satId) ?? spec.initialAngle
           const rad = (angle * Math.PI) / 180
           const { rx, ry } = computeEllipticalOrbitRadii(
@@ -586,24 +615,35 @@ export function OrbitStage({
                 onSelectSatellite(satId)
               }}
               onDragEnter={e => {
-                if (!isInternalDrag(e, draggingItemId)) return
+                const mode = canAcceptDrag(e, draggingItemId, externalDragActive)
+                if (!mode) return
                 e.preventDefault()
-                onDragEnterTarget(satId, 'satellite')
+                e.stopPropagation()
+                onDragEnterTarget(satId, 'satellite', mode === 'external')
               }}
               onDragOver={e => {
-                if (!isInternalDrag(e, draggingItemId)) return
+                const mode = canAcceptDrag(e, draggingItemId, externalDragActive)
+                if (!mode) return
                 e.preventDefault()
-                e.dataTransfer.dropEffect = 'move'
-                onDragEnterTarget(satId, 'satellite')
+                e.stopPropagation()
+                if (e.dataTransfer) {
+                  e.dataTransfer.dropEffect = mode === 'external' ? 'link' : 'move'
+                }
+                onDragEnterTarget(satId, 'satellite', mode === 'external')
               }}
               onDragLeave={e => {
                 if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
                 onDragLeaveTarget(satId)
               }}
               onDrop={e => {
-                if (!isInternalDrag(e, draggingItemId)) return
+                const mode = canAcceptDrag(e, draggingItemId, externalDragActive)
+                if (!mode) return
                 e.preventDefault()
                 e.stopPropagation()
+                if (mode === 'external') {
+                  onExternalDropOnTarget(satId, 'satellite', Array.from(e.dataTransfer?.files ?? []))
+                  return
+                }
                 onDropOnTarget(satId, 'satellite', readDraggedItemId(e))
               }}
             >

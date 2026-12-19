@@ -238,7 +238,11 @@ export function TelemetrySearchBar({
                         <span className="search-hit-loc">
                           {hit.targetName}
                           {hit.item.source === 'external' ? ' · 外部快捷方式' : ''}
-                          {hit.item.missing ? ' · 原件失联' : ''}
+                          {hit.item.missing
+                            ? hit.item.source === 'external'
+                              ? ' · 外部引用失联'
+                              : ' · 快捷方式目标已失联'
+                            : ''}
                         </span>
                       </span>
                       <span className="search-match-tag">{MATCH_LABEL[hit.matchType]}</span>
