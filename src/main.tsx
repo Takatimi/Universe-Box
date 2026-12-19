@@ -94,7 +94,6 @@ type State = {
   desktopFilter: StagingFilter
   userMotionEnabled: boolean
   windowVisible: boolean
-  isMaximized: boolean
   drag: DragClassifyState
   modalMode: BridgeModalMode
   rollbackStack: RollbackBatch[]
@@ -168,7 +167,6 @@ function mount(api: Adapter, demo: boolean) {
     desktopFilter: 'all',
     userMotionEnabled: true,
     windowVisible: demo,
-    isMaximized: !demo,
     drag: INITIAL_DRAG_STATE,
     modalMode: null,
     rollbackStack: [],
@@ -489,7 +487,6 @@ function mount(api: Adapter, demo: boolean) {
       desktopFilter,
       userMotionEnabled,
       windowVisible,
-      isMaximized,
       drag,
       modalMode,
       rollbackStack,
@@ -513,11 +510,11 @@ function mount(api: Adapter, demo: boolean) {
       return () => mq.removeEventListener('change', onChange)
     }, [])
 
-    // Sync body class for maximized mode
+    // Sync body class for native full-bleed host window
     useEffect(() => {
-      document.body.classList.toggle('is-maximized-body', isMaximized)
-      return () => document.body.classList.remove('is-maximized-body')
-    }, [isMaximized])
+      document.body.classList.toggle('is-native-host', !demo)
+      return () => document.body.classList.remove('is-native-host')
+    }, [])
 
     // Watch browser visibilitychange / blur / focus for low-CPU pausing
     useEffect(() => {
@@ -633,93 +630,46 @@ function mount(api: Adapter, demo: boolean) {
 
     return (
       <div
-        id="win11Frame"
-        className={`win11-frame${isMaximized ? ' is-maximized' : ''}${!motionActive ? ' motion-paused' : ''}${drag.draggingItemId ? ' is-dragging-item' : ''}`}
+        id="appShell"
+        className={`app-shell${!demo ? ' is-native' : ''}${!motionActive ? ' motion-paused' : ''}${drag.draggingItemId ? ' is-dragging-item' : ''}`}
       >
-        {/* Top 34px Win11 Dark Frosted Titlebar */}
-        <header className="win11-titlebar">
-          <div className="titlebar-brand">
-            <span className="titlebar-app-icon" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-                <defs>
-                  <linearGradient id="ubLogoGrad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stopColor="#38bdf8" />
-                    <stop offset="55%" stopColor="#a855f7" />
-                    <stop offset="100%" stopColor="#2dd4bf" />
-                  </linearGradient>
-                </defs>
-                <rect width="24" height="24" rx="6" fill="#0b1530" />
-                <ellipse
-                  cx="12"
-                  cy="12"
-                  rx="8.5"
-                  ry="4"
-                  transform="rotate(-24 12 12)"
-                  stroke="url(#ubLogoGrad)"
-                  strokeWidth="1.4"
-                />
-                <circle cx="12" cy="12" r="4.2" fill="url(#ubLogoGrad)" />
-                <circle cx="18.2" cy="9.1" r="1.4" fill="#f5d08a" />
-              </svg>
-            </span>
-            <span className="titlebar-title">宇宙盒 - Universe Box</span>
-            {demo && <span className="titlebar-demo-badge">离线预览</span>}
-          </div>
-
-          <div className="titlebar-controls">
-            <button
-              id="winMinBtn"
-              type="button"
-              className="win11-btn"
-              title="最小化（后台自动暂停环绕动效）"
-              aria-label="最小化"
-              onClick={() => {
-                set({ userMotionEnabled: false })
-                showToast('已切换省电静音模式（桌面端最小化时将自动暂停环绕）', 'info')
-              }}
-            >
-              <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
-                <path d="M1 5.5H10" stroke="currentColor" strokeWidth="1.1" />
-              </svg>
-            </button>
-            <button
-              id="winMaxBtn"
-              type="button"
-              className="win11-btn"
-              title={isMaximized ? '还原窗口大小' : '最大化'}
-              aria-label={isMaximized ? '还原窗口大小' : '最大化'}
-              onClick={() => set(s => ({ isMaximized: !s.isMaximized }))}
-            >
-              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
-                <rect x="1" y="1" width="8" height="8" rx="1" stroke="currentColor" strokeWidth="1.1" />
-              </svg>
-            </button>
-            <button
-              id="winCloseBtn"
-              type="button"
-              className="win11-btn close-btn"
-              title="关闭到系统托盘"
-              aria-label="关闭到托盘"
-              onClick={() =>
-                showToast('桌面客户端关闭将隐藏至系统托盘（极低内存常驻）', 'info')
-              }
-            >
-              <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
-                <path
-                  d="M1.5 1.5L9.5 9.5M9.5 1.5L1.5 9.5"
-                  stroke="currentColor"
-                  strokeWidth="1.15"
-                />
-              </svg>
-            </button>
-          </div>
-        </header>
-
-        {/* Main Workspace Body */}
+        {/* Main Workspace Body (relies on native OS window titlebar & controls; zero duplicate fake controls) */}
         <div className="workspace-body">
           {/* Left Compact Navigation Rail (~212px) */}
           <aside className="nav-rail" aria-label="我的星系导航">
             <div className="nav-rail-top">
+              {/* Compact Non-Control Brand Identity */}
+              <div className="rail-brand-header">
+                <span className="rail-brand-icon" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+                    <defs>
+                      <linearGradient id="ubLogoGrad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+                        <stop offset="0%" stopColor="#38bdf8" />
+                        <stop offset="55%" stopColor="#a855f7" />
+                        <stop offset="100%" stopColor="#2dd4bf" />
+                      </linearGradient>
+                    </defs>
+                    <rect width="24" height="24" rx="6" fill="#0b1530" />
+                    <ellipse
+                      cx="12"
+                      cy="12"
+                      rx="8.5"
+                      ry="4"
+                      transform="rotate(-24 12 12)"
+                      stroke="url(#ubLogoGrad)"
+                      strokeWidth="1.4"
+                    />
+                    <circle cx="12" cy="12" r="4.2" fill="url(#ubLogoGrad)" />
+                    <circle cx="18.2" cy="9.1" r="1.4" fill="#f5d08a" />
+                  </svg>
+                </span>
+                <div className="rail-brand-copy">
+                  <span className="rail-brand-name">宇宙盒</span>
+                  <span className="rail-brand-sub">Universe Box</span>
+                </div>
+                {demo && <span className="rail-demo-badge">离线预览</span>}
+              </div>
+
               {api.createTarget && (
                 <div className="nav-new-planet-wrap">
                   <button
@@ -836,13 +786,13 @@ function mount(api: Adapter, demo: boolean) {
             </div>
 
             <div className="nav-rail-footer">
-              <div className="resource-pill">
+              <div className={`resource-pill${userMotionEnabled ? '' : ' is-paused'}`}>
                 <span
                   className={`resource-dot${userMotionEnabled ? ' is-running' : ''}`}
                   aria-hidden="true"
                 />
                 <span id="resourceBadge" className="backend-copy resource-text">
-                  {userMotionEnabled ? '轻量 · 42 MB' : '极省电 · 0% CPU'}
+                  {userMotionEnabled ? '轻量运行' : '动效暂停'}
                 </span>
               </div>
               <div className="backend-copy version-copy">Universe Box 0.1.0</div>

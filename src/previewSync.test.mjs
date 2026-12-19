@@ -24,7 +24,7 @@ test('REG-M1-03: preview/preview.html is self-contained, strictly offline, and s
   assert.doesNotMatch(html, /https?:\/\/fonts\.googleapis\.com/i)
 
   // Panoramic deep-space bridge visual rework landmarks
-  assert.ok(html.includes('win11-titlebar'), 'preview must include 34px Win11 dark frosted titlebar')
+  assert.ok(html.includes('app-shell'), 'preview must include deep-space app shell')
   assert.ok(html.includes('nav-rail'), 'preview must include left compact navigation rail')
   assert.ok(html.includes('top-telemetry-pill'), 'preview must include top floating telemetry & search capsule')
   assert.ok(html.includes('singularity-stage'), 'preview must include central nebula planet stage')
@@ -35,6 +35,14 @@ test('REG-M1-03: preview/preview.html is self-contained, strictly offline, and s
   assert.ok(html.includes('command-dock'), 'preview must include bottom obsidian glass command dock')
   assert.ok(html.includes('staging-bay'), 'preview must include right floating glass staging bay')
   assert.ok(html.includes('orbit-drawer'), 'preview must include main/satellite content drawer')
+
+  // Must NOT include duplicate fake window controls or fabricated memory/CPU readouts
+  assert.ok(!html.includes('win11-titlebar'), 'preview must not render duplicate fake titlebar')
+  assert.ok(!html.includes('winMinBtn'), 'preview must not render fake minimize button')
+  assert.ok(!html.includes('winMaxBtn'), 'preview must not render fake maximize button')
+  assert.ok(!html.includes('winCloseBtn'), 'preview must not render fake close button')
+  assert.ok(!html.includes('42 MB'), 'preview must not show fabricated hardcoded memory figure')
+  assert.ok(!html.includes('0% CPU'), 'preview must not show fabricated hardcoded CPU figure')
 
   // Lifecycle, responsive, and WebView2 drag-and-drop compliance
   assert.ok(html.includes('visibilitychange'), 'preview must include visibility pause listener')
