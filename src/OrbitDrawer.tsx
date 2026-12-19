@@ -85,7 +85,7 @@ export function OrbitDrawer({
     : `${activeMain.name} · 卫星「${currentTarget.name}」`
   const subtitle = isMain
     ? '点击启动 · 图钉置顶到指挥坞'
-    : '分类快捷方式 · 支持右侧拖入'
+    : '分类快捷方式 · 支持拖入归类'
 
   return (
     <div id="orbitDrawer" className="orbit-drawer" role="region" aria-label={title}>
@@ -157,7 +157,7 @@ export function OrbitDrawer({
       <div id="drawerGrid" className="drawer-grid custom-scroll">
         {items.length === 0 ? (
           <div className="drawer-empty">
-            该轨道暂无项目，从右侧桌面待整理区拖拽即可放入
+            该轨道暂无项目，从桌面待整理区拖拽即可放入
           </div>
         ) : (
           items.map(item => {
