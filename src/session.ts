@@ -5,6 +5,8 @@ type Events = {
 }
 
 // Mutations and event-driven reads share one queue. Failed operations keep the last snapshot.
+// Event-driven and manual refreshes coalesce into at most one trailing read so burst
+// desktop-changed callbacks never stack redundant scans.
 export function createSession<T>(
   events: Events,
   read: () => Promise<T>,
@@ -14,6 +16,7 @@ export function createSession<T>(
 ) {
   let pending = Promise.resolve()
   let generation = 0
+  let readQueued = false
   const stops = new Set<Stop>()
   function update(load: () => Promise<T>) {
     const token = generation
@@ -27,8 +30,18 @@ export function createSession<T>(
     return pending
   }
 
+  function refresh() {
+    if (readQueued) return pending
+    readQueued = true
+    return update(() => {
+      readQueued = false
+      return read()
+    })
+  }
+
   function stop() {
     generation++
+    readQueued = false
     for (const off of stops) off()
     stops.clear()
   }
@@ -45,7 +58,7 @@ export function createSession<T>(
     }
     return Promise.all([
       subscribe(events.onDesktopChanged(() => {
-        if (current() && ready) void update(read)
+        if (current() && ready) void refresh()
       })),
       subscribe(events.onWindowVisibilityChanged(value => {
         if (current()) visibility(value)
@@ -53,7 +66,7 @@ export function createSession<T>(
     ]).then(() => {
       if (!current()) return
       ready = true
-      return update(read)
+      return refresh()
     }).catch(reason => {
       if (!current()) return
       stop()
@@ -61,5 +74,5 @@ export function createSession<T>(
     })
   }
 
-  return { start, stop, update }
+  return { start, stop, update, refresh }
 }
