@@ -147,7 +147,7 @@ type ApiM2 = Api & {
 
   // 外部引用（原生选择器与可信 OS 原生拖放；严禁前端传入本地路径或文件名）
   pick_external_items(targetId: string | null, mode?: PickMode): Promise<Result<Workspace>>
-  arm_external_drop(nonce: string, targetId: string | null): Promise<Result<null>>
+  arm_external_drop(nonce: string, targetId: string | null): Promise<Result<null>> // 已停用（保留签名避免破坏旧引用）：就绪与参数校验后固定返回 UNSUPPORTED_FILE，绝不写入 pending_arm
   commit_external_drop(nonce: string, targetId: string | null): Promise<Result<Workspace>>
   remove_external_item(itemId: string): Promise<Result<Workspace>>
 }
@@ -190,16 +190,17 @@ type ApiM2 = Api & {
 
 ### 2.3 外部引用基线（`pick_external_items`、可信原生拖放与失联保留）
 
-* **选择入口**：提供原生文件/文件夹选择器 `pick_external_items(targetId, mode?)`（`mode` 可选 `"file"` 或 `"folder"`，缺省 `"file"`）及**可信 OS 原生拖放** `arm_external_drop(nonce, targetId)` + `commit_external_drop(nonce, targetId)`。严禁前端通过任何桥接参数传入本地路径、文件名或 URL；所有路径仅由宿主从原生 `webview.FileDialog` 或 WebView2 `CoreWebView2.WebMessageReceived` 的 `AdditionalObjects`（真类型 `CoreWebView2File` / `CoreWebView2FileSystemHandle`）获取。
-* **可信原生拖放协议（Fail-Closed `nonce + targetId` 精确绑定）**：
+* **选择入口**：提供原生文件/文件夹选择器 `pick_external_items(targetId, mode?)`（`mode` 可选 `"file"` 或 `"folder"`，缺省 `"file"`）及**单事件原子可信 OS 原生拖放** `ub-external-drop` + `commit_external_drop(nonce, targetId)`。严禁前端通过任何桥接参数传入本地路径、文件名或 URL；所有路径仅由宿主从原生 `webview.FileDialog` 或 WebView2 `CoreWebView2.WebMessageReceived` 的 `AdditionalObjects`（真类型 `CoreWebView2File` / `CoreWebView2FileSystemHandle`）获取。
+* **可信原生拖放协议（单事件原子 `ub-external-drop` 精确绑定，旧双消息协议已停用拒写）**：
   * 宿主启用 `AllowExternalDrop = True`，同时保留三层防跳转/防注入红线：`restrict_navigation`（`NavigationStarting`、`FrameNavigationStarting`、`NewWindowRequested`、`AreDefaultContextMenusEnabled=False`）、`ALLOW_FILE_URLS=False`/`ALLOW_DOWNLOADS=False`/`OPEN_EXTERNAL_LINKS_IN_BROWSER=False`，以及双阶段 `DOM_GUARD_SCRIPT`（捕获阶段强拦纯 `text/uri-list` 链接拖入与 `a[href]` 点击；冒泡兜底对未被目标处理的 `Files` 拖放执行 `preventDefault()` 并在 `dragover` 设 `dropEffect='none'`）。
-  * 仅在命中合法目标（主星/卫星/待整理区）的 `onDrop` 内同步按序执行：生成一次性 `nonce`（`[A-Za-z0-9_-]{8,128}`）→ 不 `await` 调用 `arm_external_drop(nonce, targetId)` → `chrome.webview.postMessageWithAdditionalObjects('FilesDropped', Array.from(e.dataTransfer.files))` → `await commit_external_drop(nonce, targetId)`。空白处松手或 `Esc` 取消绝不调用，后端零落盘。
+  * 仅在命中合法目标（主星/卫星/待整理区）的 `onDrop` 内同步按序执行：生成一次性 `nonce`（`[A-Za-z0-9_-]{8,128}`）→ `chrome.webview.postMessageWithAdditionalObjects({ type: 'ub-external-drop', nonce, targetId }, Array.from(e.dataTransfer.files))` → `await commit_external_drop(nonce, targetId)`。空白处松手或 `Esc` 取消绝不调用，后端零落盘。
   * 宿主在 WinForms UI 线程 `WebMessageReceived` 实施**非阻塞就绪门控与来源校对**：在 `window.events.loaded` 完成（`loaded_ready.is_set()`）前一律立即拒收并返回，**严禁在 UI 线程调用会阻塞等待 `window.events.loaded` 的 `window.get_current_url()`**；就绪后优先直接校对非阻塞属性 `str(args.Source) == url` 与非阻塞 `browser.url == url`。
-  * **完整 `nonce` 防重放**：`PendingDropStore` 维护有界 `consumed_nonces`（`OrderedDict`，上限 `1024`，FIFO 淘汰，不按短 TTL 过期）。任何 `nonce` 一旦被绑定、消费、作废、过期、目标不匹配或缺件提交，后续再次 `arm(same_nonce)`、`bind_direct(same_nonce, ...)` 或 `commit(same_nonce)` 一律拒绝，绝不覆写或二次写入。
-  * **双协议绑定与异常隔离（Fail-Closed Quarantine）**：
-    * **单事件原子协议（后端已就绪）**：宿主在 `pywebview 6.2.1` 下通过解绑并包装 `WebView2.WebMessageReceived`（原 `EdgeChrome.on_script_notify`）拦截单事件对象 `{"type": "ub-external-drop", "nonce": ..., "targetId": ...}` 及其同事件 `AdditionalObjects`（经 `CoreWebView2File` / `CoreWebView2FileSystemHandle` 过滤），直接执行 `bind_direct(nonce, targetId, paths)` 且不透传至 `on_script_notify`（零异常日志、零新依赖、彻底消灭 `pending_arm` 与时间窗口猜测，A 迟到任意时长均因 `consumed_nonces` 拒收且失败后 0 秒恢复）。
-    * **兼容旧版双消息协议（`arm_external_drop` + `"FilesDropped"`）**：保留单一 `pending_arm` 配对并新增 `TTL = 3.0s` 隔离窗口（`quarantine_until = now + 3.0s`）。以下任一异常立即进入隔离窗口并作废 `pending_arm`（将其 `nonce` 记入 `consumed_nonces`）：① `commit(nonce)` 无对应已绑定批次（含前次 `arm` 漏附件）；② 连续两次 `arm` 而前次 `pending_arm` 尚未收到附件；③ `pending_arm` 超时过期未收到附件；④ `FilesDropped` 到达时无有效 `pending_arm` 或处于隔离期（同时作废当前未消费的旧双消息批次）；⑤ `commit(nonce, targetId)` 目标不匹配。隔离窗口期间（`now < quarantine_until`）所有新 `arm` 与 `FilesDropped` 一律拒绝/丢弃；正常合法连续拖放（每次完整 `arm` → `FilesDropped` → `commit` 且使用新 `nonce`）不触发隔离窗口。*已知边界*：旧版 `"FilesDropped"` 消息本身不携带 `nonce`，若超过 `3.0s` 隔离窗口后 A 的迟到 `"FilesDropped"` 恰好插在 `arm(B)` 与 `commit(B)` 之间且在 `FilesDropped(B)` 到达之前触发 `commit(B)`，纯时间窗口无法证明无 `nonce` 附件归属；彻底根治需前端切换至单事件 `ub-external-drop` 协议。
-  * `commit_external_drop(nonce, targetId)` 仅按精确 `nonce` 单次弹出消费（绝不使用纯 FIFO `popleft`），强校验未过期、未作废、`batch.target_id === targetId` 且路径非空；发现未配对或悬挂同 `nonce` 的 `pending_arm` 时立即清理、记入 `consumed_nonces`、触发隔离并返回 `UNSUPPORTED_FILE`。
+  * **完整 `nonce` 防重放**：`PendingDropStore` 维护有界 `consumed_nonces`（`OrderedDict`，上限 `1024`，FIFO 淘汰，不按短 TTL 过期）。任何 `nonce` 一旦被消费、过期、目标不匹配、缺件提交或已存在未消费批次，后续再次 `bind_direct(same_nonce, ...)` 或 `commit(same_nonce)` 一律拒绝，绝不覆写或二次写入。
+  * **唯一启用协议（单事件原子 `ub-external-drop`）**：宿主在 `pywebview 6.2.1` 下通过解绑并包装 `WebView2.WebMessageReceived`（原 `EdgeChrome.on_script_notify`）拦截单事件对象 `{"type": "ub-external-drop", "nonce": ..., "targetId": ...}` 及其同事件 `AdditionalObjects`（经 `CoreWebView2File` / `CoreWebView2FileSystemHandle` 过滤），直接执行 `bind_direct(nonce, targetId, paths)` 且不透传至 `on_script_notify`（零异常日志、零新依赖、彻底消灭 `pending_arm` 与时间窗口猜测；迟到 `ub-external-drop(A)` 无论迟到多久均因 `consumed_nonces` 拒收且绝不串入 `B`，失败后 `0s` 恢复）。
+  * **旧版双消息协议已停用拒写（杜绝新旧协议混用）**：
+    * 宿主 `WebMessageReceived` 收到旧版 `'"FilesDropped"'` 消息时直接拦截丢弃，绝不绑定任何路径，也不透传至 `pywebview`（保持零异常日志）；
+    * `arm_external_drop(nonce, targetId)` 仅保留桥接签名以避免破坏旧引用，在就绪与参数校验后固定返回 `UNSUPPORTED_FILE`，绝不写入 `pending_arm`；`PendingDropStore.arm()` 与 `PendingDropStore.bind_files()` 固定返回 `False` 且不修改内部状态；
+    * `commit_external_drop(nonce, targetId)` 仅接受由单事件 `ub-external-drop`（`bind_direct`）原子写入的批次（`direct=True`），并按精确 `nonce` 单次弹出消费（绝不使用纯 FIFO `popleft`），强校验未过期、未作废、`batch.target_id === targetId` 且路径非空；未匹配或空批次立即记入 `consumed_nonces` 并返回 `UNSUPPORTED_FILE`。
 * **安全校验与去重**：对选取或拖入的每一项执行同等安全校验：
   * 仅限本地盘符绝对路径（`C:\...`），拒绝 UNC（`\\server\share`）、相对路径、控制字符路径。
   * 拒绝重解析点（Symlink / NTFS Junction / Mount Point），拒绝不存在的路径，绝不打开/复制/移动/删除磁盘原件。

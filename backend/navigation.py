@@ -109,26 +109,11 @@ def attach_native_drop(
                             drop_store.bind_direct(payload.get("nonce"), payload.get("targetId"), paths)
                         return
 
-                # Legacy 2-message protocol (arm_external_drop + "FilesDropped"):
-                # Short-circuit immediately when not ready (never call trusted() pre-load).
+                # Legacy 2-message protocol (arm_external_drop + "FilesDropped") is retired:
+                # Ignore and drop '"FilesDropped"' without binding any path or forwarding to pywebview.
                 if msg == '"FilesDropped"':
-                    if _is_trusted_source(args):
-                        paths = _extract_allowed_paths(args, allowed_types)
-                        drop_store.bind_files(paths)
-                elif msg.startswith("[") and _is_ready_flag(loaded_ready):
-                    if str(_get_source(args)) == url:
-                        payload = json.loads(msg)
-                        if (
-                            isinstance(payload, list)
-                            and len(payload) == 3
-                            and payload[0] == "arm_external_drop"
-                            and isinstance(payload[1], str)
-                            and (trusted is None or trusted())
-                        ):
-                            params = json.loads(payload[1])
-                            if isinstance(params, list) and len(params) == 2:
-                                nonce, target_id = params[0], params[1]
-                                drop_store.arm(nonce, target_id)
+                    intercepted = True
+                    return
         except Exception:
             pass
         finally:

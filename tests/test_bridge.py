@@ -104,42 +104,55 @@ class Bridge(unittest.TestCase):
         )
         handler = core.WebMessageReceived.handler
 
-        def send_arm(nonce, target_id, source=url):
+        def send_atomic(nonce, target_id, objs, source=url):
+            msg = json.dumps({"type": UB_EXTERNAL_DROP_TYPE, "nonce": nonce, "targetId": target_id})
+            handler(None, Mock(Source=source, WebMessageAsJson=msg, AdditionalObjects=objs))
+
+        def send_legacy_arm(nonce, target_id, source=url):
             msg = json.dumps(["arm_external_drop", json.dumps([nonce, target_id]), "1"])
             handler(None, Mock(Source=source, WebMessageAsJson=msg, AdditionalObjects=None))
 
-        def send_files(objs, source=url):
+        def send_legacy_files(objs, source=url):
             handler(None, Mock(Source=source, WebMessageAsJson='"FilesDropped"', AdditionalObjects=objs))
 
         # Untrusted or wrong source ignored
         trusted_flag[0] = False
-        send_arm("nonce-untrusted-1", "work")
-        send_files([FakeWebViewFile(r"C:\a.txt")])
+        send_atomic("nonce-untrusted-1", "work", [FakeWebViewFile(r"C:\a.txt")])
         self.assertIsNone(store.consume("nonce-untrusted-1", "work"))
-        now[0] += 3.5
 
         trusted_flag[0] = True
-        send_arm("nonce-bad-src-1", "work", source="https://evil.invalid/")
-        send_files([FakeWebViewFile(r"C:\a.txt")], source="https://evil.invalid/")
+        send_atomic("nonce-bad-src-1", "work", [FakeWebViewFile(r"C:\a.txt")], source="https://evil.invalid/")
         self.assertIsNone(store.consume("nonce-bad-src-1", "work"))
-        now[0] += 3.5
 
-        # Valid file + folder handle accepted; forged string/object filtered out
-        send_arm("nonce-valid-001", "work")
-        send_files([
-            FakeWebViewFile(r"C:\Docs\report.pdf"),
-            FakeWebViewHandle(r"C:\Docs\Folder"),
-            ForgedObject(r"C:\Windows\System32\cmd.exe"),
-            r"C:\Windows\win.ini",
-        ])
+        # Legacy 2-message protocol (arm_external_drop + "FilesDropped") is retired and binds nothing
+        send_legacy_arm("nonce-legacy-001", "work")
+        send_legacy_files([FakeWebViewFile(r"C:\Docs\legacy.pdf")])
+        self.assertIsNone(store._pending_arm)
+        self.assertEqual(len(store._batches), 0)
+        self.assertIsNone(store.consume("nonce-legacy-001", "work"))
+
+        # Valid single-event file + folder handle accepted even right after legacy messages; forged objects filtered out
+        send_atomic(
+            "nonce-valid-001",
+            "work",
+            [
+                FakeWebViewFile(r"C:\Docs\report.pdf"),
+                FakeWebViewHandle(r"C:\Docs\Folder"),
+                ForgedObject(r"C:\Windows\System32\cmd.exe"),
+                r"C:\Windows\win.ini",
+            ],
+        )
         self.assertEqual(
             store.consume("nonce-valid-001", "work"),
             (r"C:\Docs\report.pdf", r"C:\Docs\Folder"),
         )
 
         # Forged-only AdditionalObjects binds empty placeholder -> consume returns None
-        send_arm("nonce-forged-002", "work")
-        send_files([ForgedObject(r"C:\Windows\System32\cmd.exe"), "plain-string"])
+        send_atomic(
+            "nonce-forged-002",
+            "work",
+            [ForgedObject(r"C:\Windows\System32\cmd.exe"), "plain-string"],
+        )
         self.assertIsNone(store.consume("nonce-forged-002", "work"))
 
         # Unrelated/malformed WebMessage does not raise
@@ -235,8 +248,9 @@ class Bridge(unittest.TestCase):
         blocking_trusted.assert_not_called()
         self.assertIsNone(store._pending_arm)
         self.assertEqual(len(store._batches), 0)
-        # ub-external-drop was NOT forwarded to orig_notify; the other 3 messages were forwarded cleanly
-        self.assertEqual(orig_notify.call_count, 3)
+        # Both legacy '"FilesDropped"' and atomic ub-external-drop were intercepted (NOT forwarded to orig_notify);
+        # only standard pywebview RPC calls (arm_external_drop, get_workspace) were forwarded cleanly.
+        self.assertEqual(orig_notify.call_count, 2)
 
         # Now page finishes loaded: switch trusted to non-blocking True and set loaded_ready
         orig_notify.reset_mock()
@@ -263,6 +277,29 @@ class Bridge(unittest.TestCase):
         self.assertEqual(orig_notify.call_count, 1)
         trusted_ok.assert_not_called()
 
+        # Post-loaded legacy '"FilesDropped"' is dropped silently (NOT forwarded, NOT bound)
+        webview_ctrl2.WebMessageReceived.fire(
+            None,
+            Mock(Source=url, WebMessageAsJson='"FilesDropped"', AdditionalObjects=[FakeWebViewFile(r"C:\legacy.pdf")]),
+        )
+        self.assertEqual(orig_notify.call_count, 1)  # NOT incremented (zero pywebview error!)
+        self.assertIsNone(store._pending_arm)
+        self.assertEqual(len(store._batches), 0)
+        trusted_ok.assert_not_called()
+
+        # Post-loaded legacy arm_external_drop RPC is forwarded to pywebview (where Api rejects it) and never arms store
+        webview_ctrl2.WebMessageReceived.fire(
+            None,
+            Mock(
+                Source=url,
+                WebMessageAsJson=json.dumps(["arm_external_drop", json.dumps(["nonce-leg-0001", "work"]), "4"]),
+                AdditionalObjects=None,
+            ),
+        )
+        self.assertEqual(orig_notify.call_count, 2)
+        self.assertIsNone(store._pending_arm)
+        self.assertEqual(len(store._batches), 0)
+
         # Single-event atomic ub-external-drop binds directly, filters forged objects, and NEVER calls orig_notify
         webview_ctrl2.WebMessageReceived.fire(
             None,
@@ -277,7 +314,7 @@ class Bridge(unittest.TestCase):
                 ],
             ),
         )
-        self.assertEqual(orig_notify.call_count, 1)  # NOT incremented!
+        self.assertEqual(orig_notify.call_count, 2)  # NOT incremented!
         self.assertEqual(
             store.consume("nonce-atom-001", "work"),
             (r"C:\Docs\a.pdf", r"C:\Docs\Dir"),
@@ -292,7 +329,7 @@ class Bridge(unittest.TestCase):
                 AdditionalObjects=[FakeWebViewFile(r"C:\Docs\evil.pdf")],
             ),
         )
-        self.assertEqual(orig_notify.call_count, 1)  # Still NOT forwarded!
+        self.assertEqual(orig_notify.call_count, 2)  # Still NOT forwarded!
         self.assertIsNone(store.consume("nonce-atom-evil", "work"))
 
     def test_make_drop_trusted_is_non_blocking_and_checks_events_and_browser_url(self):
