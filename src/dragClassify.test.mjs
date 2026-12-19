@@ -15,6 +15,7 @@ import {
   cancelOrEndDrag,
   collectFileExtensionOptions,
   COMMON_FILE_EXTENSIONS,
+  createExternalDropNonce,
   enterDragTarget,
   executeDropClassify,
   executeExternalDrop,
@@ -29,6 +30,7 @@ import {
   planAutoOrganize,
   popRollbackBatch,
   pushRollbackBatch,
+  resolveCompatibleDropEffect,
   resolveItemCategory,
   resolveItemExtension,
   startDragItem,
@@ -735,4 +737,156 @@ test('native bridge validator & mock contracts accept category=other/targetExt a
   )
   const after = await mock.getWorkspace()
   assert.equal(after.items.length, before.items.length)
+})
+
+test('QA c40aaa8 regression: resolveCompatibleDropEffect ensures main & satellite parity across copy/link/copyLink/all/uninitialized/none', async () => {
+  // Exact WebView2 DragOperationsMask compatibility matrix
+  assert.equal(resolveCompatibleDropEffect('copy', 'external'), 'copy')
+  assert.equal(resolveCompatibleDropEffect('link', 'external'), 'link')
+  assert.equal(resolveCompatibleDropEffect('copyLink', 'external'), 'copy')
+  assert.equal(resolveCompatibleDropEffect('copyMove', 'external'), 'copy')
+  assert.equal(resolveCompatibleDropEffect('linkMove', 'external'), 'link')
+  assert.equal(resolveCompatibleDropEffect('move', 'external'), 'move')
+  assert.equal(resolveCompatibleDropEffect('all', 'external'), 'copy')
+  assert.equal(resolveCompatibleDropEffect('uninitialized', 'external'), 'copy')
+  assert.equal(resolveCompatibleDropEffect('', 'external'), 'copy')
+  assert.equal(resolveCompatibleDropEffect(undefined, 'external'), 'copy')
+  assert.equal(resolveCompatibleDropEffect('none', 'external'), 'none')
+
+  assert.equal(resolveCompatibleDropEffect('move', 'internal'), 'move')
+  assert.equal(resolveCompatibleDropEffect('copy', 'internal'), 'copy')
+  assert.equal(resolveCompatibleDropEffect('link', 'internal'), 'link')
+  assert.equal(resolveCompatibleDropEffect('copyLink', 'internal'), 'copy')
+  assert.equal(resolveCompatibleDropEffect('all', 'internal'), 'move')
+  assert.equal(resolveCompatibleDropEffect('uninitialized', 'internal'), 'move')
+  assert.equal(resolveCompatibleDropEffect('none', 'internal'), 'none')
+
+  // Verify OrbitStage.tsx never hardcodes incompatible dropEffect='link' on satellites
+  // and style.css routes icon/label hit-tests cleanly to drop-target root
+  const orbitStageSrc = readFileSync(new URL('./OrbitStage.tsx', import.meta.url), 'utf8')
+  const cssSrc = readFileSync(new URL('./style.css', import.meta.url), 'utf8')
+  assert.doesNotMatch(orbitStageSrc, /dropEffect\s*=\s*mode\s*===\s*'external'\s*\?\s*'link'/)
+  assert.equal(
+    (orbitStageSrc.match(/resolveCompatibleDropEffect\(/g) ?? []).length,
+    4,
+    'OrbitStage must use resolveCompatibleDropEffect for both dragEnter and dragOver on main & satellite',
+  )
+  assert.match(cssSrc, /\.singularity-stage \*,\s*\n\s*\.satellite-orb \*,\s*\n\s*\.rail-item \*\s*\{[^}]*pointer-events:\s*none/)
+
+  // Same 6-batch QA sample matrix (ext & user: single, multi, folder) on BOTH main and satellite
+  // under copy-only (mask=1), link-only, copyLink, all (mask=7), uninitialized, and none
+  const sixBatches = [
+    [{ name: 'ext-sample.txt' }],
+    [{ name: 'ext-sample.txt' }, { name: 'ext-extra.pdf' }],
+    [{ name: 'ext-folder' }],
+    [{ name: 'user-sample.txt' }],
+    [{ name: 'user-sample.txt' }, { name: 'user-a.PDF' }],
+    [{ name: 'user-folder' }],
+  ]
+  const wsSnapshot = await mock.getWorkspace()
+
+  for (const [targetId, targetKind] of [
+    ['main', 'main'],
+    ['work', 'satellite'],
+  ]) {
+    for (const effectAllowed of ['copy', 'link', 'copyLink', 'all', 'uninitialized']) {
+      let accepted = 0
+      for (const batch of sixBatches) {
+        const dropEffect = resolveCompatibleDropEffect(effectAllowed, 'external')
+        assert.notEqual(dropEffect, 'none')
+        // Verify WebView2 compatibility: requested dropEffect must be allowed by effectAllowed
+        const allowedLower = effectAllowed.toLowerCase()
+        if (allowedLower !== 'all' && allowedLower !== 'uninitialized') {
+          assert.ok(
+            allowedLower.includes(dropEffect),
+            `dropEffect=${dropEffect} must be allowed by effectAllowed=${effectAllowed} on ${targetKind}`,
+          )
+        }
+        const res = await executeExternalDrop({
+          targetId,
+          targetKind,
+          files: batch,
+          armExternalDrop: () => {},
+          postMessageWithAdditionalObjects: () => {},
+          commitExternalDrop: async () => wsSnapshot,
+        })
+        assert.equal(res.status, 'imported')
+        accepted++
+      }
+      assert.equal(accepted, 6, `${targetKind} must pass 6/6 under effectAllowed=${effectAllowed}`)
+    }
+    assert.equal(resolveCompatibleDropEffect('none', 'external'), 'none')
+  }
+})
+
+test('QA c40aaa8 regression: every drop generates a unique nonce, never reuses succeeded/failed nonces, and recovers cleanly for drop C after failed B', async () => {
+  const nonceRe = /^[A-Za-z0-9_-]{8,128}$/
+  const issued = new Set()
+  for (let i = 0; i < 200; i++) {
+    const n = createExternalDropNonce()
+    assert.match(n, nonceRe, `nonce ${n} must match backend NONCE_RE`)
+    assert.ok(!issued.has(n), `nonce ${n} must never repeat`)
+    issued.add(n)
+  }
+
+  mock.resetMockWorkspace()
+  const wsA = await mock.getWorkspace()
+  const wsC = await mock.getWorkspace()
+  const seenNonces = []
+  let commitAttempt = 0
+
+  // Drop A: succeeds on main
+  const resA = await executeExternalDrop({
+    targetId: 'main',
+    targetKind: 'main',
+    files: [{ name: 'a.txt' }],
+    armExternalDrop: n => seenNonces.push(['armA', n]),
+    postMessageWithAdditionalObjects: () => {},
+    commitExternalDrop: async n => {
+      seenNonces.push(['commitA', n])
+      commitAttempt++
+      return wsA
+    },
+  })
+  assert.equal(resA.status, 'imported')
+
+  // Drop B: fails on work (simulating backend 3s isolation / UNSUPPORTED_FILE error)
+  const resB = await executeExternalDrop({
+    targetId: 'work',
+    targetKind: 'satellite',
+    files: [{ name: 'b-bad.lnk' }],
+    armExternalDrop: n => seenNonces.push(['armB', n]),
+    postMessageWithAdditionalObjects: () => {},
+    commitExternalDrop: async n => {
+      seenNonces.push(['commitB', n])
+      commitAttempt++
+      const err = new Error('所选项目不受支持')
+      err.code = 'UNSUPPORTED_FILE'
+      throw err
+    },
+  })
+  assert.equal(resB.status, 'failed')
+  assert.equal(resB.stage, 'commit')
+  assert.notEqual(resB.nonce, resA.nonce, 'failed drop B must use a fresh nonce distinct from A')
+
+  // Drop C: subsequent normal drop on work succeeds with a brand-new nonce (not A, not B)
+  const resC = await executeExternalDrop({
+    targetId: 'work',
+    targetKind: 'satellite',
+    files: [{ name: 'c-good.pdf' }],
+    armExternalDrop: n => seenNonces.push(['armC', n]),
+    postMessageWithAdditionalObjects: () => {},
+    commitExternalDrop: async n => {
+      seenNonces.push(['commitC', n])
+      commitAttempt++
+      return wsC
+    },
+  })
+  assert.equal(resC.status, 'imported')
+  assert.notEqual(resC.nonce, resA.nonce, 'drop C must not reuse succeeded nonce A')
+  assert.notEqual(resC.nonce, resB.nonce, 'drop C must not reuse failed nonce B')
+  assert.equal(commitAttempt, 3)
+  assert.equal(seenNonces[0][1], seenNonces[1][1])
+  assert.equal(seenNonces[2][1], seenNonces[3][1])
+  assert.equal(seenNonces[4][1], seenNonces[5][1])
 })

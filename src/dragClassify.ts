@@ -88,6 +88,40 @@ export type DataTransferLike = {
 export const INTERNAL_DRAG_MIME = 'application/x-universe-item'
 export const WEBVIEW2_FILES_DROPPED_MESSAGE = 'FilesDropped' as const
 
+export type CompatibleDropEffect = 'copy' | 'link' | 'move' | 'none'
+
+/**
+ * Selects a Chromium/WebView2-compatible `dataTransfer.dropEffect` for the given `effectAllowed`.
+ * Never returns an effect excluded by `effectAllowed` (e.g. WebView2 rejects drop with 0/6
+ * if `effectAllowed === 'copy'` while handler requests `'link'` or `'move'`).
+ *
+ * - External drops prefer `'copy'` (fallback `'link'`, then `'move'`) — always creating in-app
+ *   shortcut references without copying/moving disk originals.
+ * - Internal drops prefer `'move'` (fallback `'copy'`, then `'link'`).
+ * - `'none'` is strictly respected as `'none'`.
+ */
+export function resolveCompatibleDropEffect(
+  effectAllowed: string | null | undefined,
+  mode: 'external' | 'internal',
+): CompatibleDropEffect {
+  const raw = typeof effectAllowed === 'string' ? effectAllowed.trim().toLowerCase() : ''
+  if (raw === 'none') return 'none'
+
+  if (mode === 'external') {
+    if (!raw || raw === 'all' || raw === 'uninitialized') return 'copy'
+    if (raw === 'copy' || raw === 'copylink' || raw === 'copymove') return 'copy'
+    if (raw === 'link' || raw === 'linkmove') return 'link'
+    if (raw === 'move') return 'move'
+    return 'copy'
+  }
+
+  if (!raw || raw === 'all' || raw === 'uninitialized') return 'move'
+  if (raw === 'move' || raw === 'copymove' || raw === 'linkmove') return 'move'
+  if (raw === 'copy' || raw === 'copylink') return 'copy'
+  if (raw === 'link') return 'link'
+  return 'move'
+}
+
 export function isExternalFileTransfer(dt: DataTransferLike | null | undefined): boolean {
   if (!dt) return false
   const types = dt.types ? Array.from(dt.types, t => String(t)) : []
@@ -167,11 +201,35 @@ export async function executeDropClassify(params: {
 
 export type WebView2PostFilesFn = (message: string, additionalObjects: unknown[]) => void
 
+let externalNonceSeq = 0
+const issuedExternalNonces = new Set<string>()
+const MAX_TRACKED_NONCES = 512
+
+/**
+ * Generates a guaranteed-unique nonce matching backend `^[A-Za-z0-9_-]{8,128}$`.
+ * Never reuses a previously issued nonce across succeeded, failed, or rapid drops.
+ */
 export function createExternalDropNonce(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID()
+  for (let attempt = 0; attempt < 8; attempt++) {
+    externalNonceSeq += 1
+    const suffix = externalNonceSeq.toString(36)
+    const base =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 14)}`
+    const nonce = `${base}-${suffix}`
+    if (!issuedExternalNonces.has(nonce)) {
+      if (issuedExternalNonces.size >= MAX_TRACKED_NONCES) {
+        const oldest = issuedExternalNonces.values().next().value
+        if (oldest !== undefined) issuedExternalNonces.delete(oldest)
+      }
+      issuedExternalNonces.add(nonce)
+      return nonce
+    }
   }
-  return `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  const fallback = `drop-${Date.now().toString(36)}-${(++externalNonceSeq).toString(36)}`
+  issuedExternalNonces.add(fallback)
+  return fallback
 }
 
 export type ExternalDropOutcome =

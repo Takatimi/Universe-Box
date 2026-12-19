@@ -49,3 +49,42 @@ test('already complete API supports late module load without duplicate sessions'
   s.ready()
   assert.deepEqual(s.modes, [false])
 })
+
+test('cold-start: delayed pywebview.api injection auto-mounts without manual refresh or duplicate mount', async () => {
+  const host = Object.assign(new EventTarget(), {
+    location: { search: '' },
+    chrome: { webview: {} },
+  })
+  const modes = []
+  const dispose = connectHost(host, demo => modes.push(demo))
+  assert.deepEqual(modes, [])
+
+  // Simulate pywebviewready missed before bundle load, and API finishing injection 70ms later
+  await new Promise(r => setTimeout(r, 30))
+  host.pywebview = {
+    api: { get_workspace() {}, assign_item() {}, launch_item() {} },
+  }
+  await new Promise(r => setTimeout(r, 150))
+
+  assert.deepEqual(modes, [false])
+  // Late pywebviewready after poll-based mount must not trigger a duplicate session
+  host.dispatchEvent(new Event('pywebviewready'))
+  assert.deepEqual(modes, [false])
+  dispose()
+})
+
+test('cold-start: disposing before delayed API injection cancels polling and never mounts', async () => {
+  const host = Object.assign(new EventTarget(), {
+    location: { search: '' },
+    chrome: { webview: {} },
+  })
+  const modes = []
+  const dispose = connectHost(host, demo => modes.push(demo))
+  dispose()
+
+  host.pywebview = {
+    api: { get_workspace() {}, assign_item() {}, launch_item() {} },
+  }
+  await new Promise(r => setTimeout(r, 120))
+  assert.deepEqual(modes, [])
+})

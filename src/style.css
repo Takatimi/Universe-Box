@@ -69,6 +69,13 @@ input {
   pointer-events: none;
 }
 
+/* Ensure main star, satellite SVG/text labels, and left-rail star targets hit their drop-target root uniformly */
+.singularity-stage *,
+.satellite-orb *,
+.rail-item * {
+  pointer-events: none;
+}
+
 :focus-visible {
   outline: 2px solid #38bdf8;
   outline-offset: 1px;
@@ -952,6 +959,8 @@ input {
   display: flex;
   align-items: center;
   justify-content: center;
+  min-width: 56px;
+  min-height: 54px;
   padding: 6px 8px;
   background: transparent;
   border: none;
@@ -2677,6 +2686,12 @@ input {
 
   .sat-name-text {
     font-size: 10px;
+  }
+
+  .satellite-orb {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 4px 6px;
   }
 
   .sat-count-text {
