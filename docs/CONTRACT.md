@@ -248,3 +248,24 @@ type ApiM2 = Api & {
     * 常规 `.lnk` 仍强制校验 76 字节头 + `LNK_MAGIC` + 本地盘符绝对路径 `TargetPath` 且目标存在。
     * 当合法 `.lnk` 无传统 `TargetPath` 时，仅当能从 Shell 属性提取到合法的 `AppUserModelID`（严格白名单格式 `PackageFamilyName!AppId` 或合规 AUMID 字符集，禁止路径穿越、引号、空白、控制字符、协议前缀及命令元字符）时方视为有效 UWP 快捷方式并允许交由 Windows Shell 打开原 `.lnk`；任何无 `TargetPath` 且无合法 AUMID 的快捷方式一律拒绝启动并返回 `LAUNCH_FAILED`。
 
+
+## 6. 设置桥接
+
+`get_settings()`、`save_appearance(appearance)`、`reset_appearance()`、`set_autostart(enabled)` 均沿用受信任页面检查和项目的 `Result<Settings>` 响应封装。写操作失败后，前端重新调用 `get_settings()` 核对实际状态，不重放写操作。
+
+```ts
+type Appearance = {
+  theme: "deep_space" | "aurora" | "nebula" | "amber"
+  accent: string | null
+  stardust_density: number
+  soft_motion: boolean
+}
+type Settings = {
+  appearance: Appearance
+  autostart: { enabled: boolean; supported: boolean; conflict: boolean; error: string | null }
+}
+```
+
+外观必须提交全部四个字段。强调色为 `#RRGGBB` 或跟随主题的 `null`，星尘密度为 0 至 100 的整数，动效开关只接受布尔值。默认值依次为 `deep_space`、`null`、`50`、`true`。预览只在页面生效。保存和重置仅原子写入应用数据目录的 `appearance.json`。缺失或损坏时读取默认值，读取过程不修复文件。
+
+自启状态来自当前用户启动目录的 `Universe Box.lnk` 和 Windows 启动批准状态。只有用户明确切换布尔开关才创建、刷新或删除受管链接，不写系统批准记录。其他同名项目原样保留。自启和桌面入口使用相同的应用标识、工作目录和用户数据目录。同一登录会话内再次启动会通知已有实例显示窗口。

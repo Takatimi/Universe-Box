@@ -3,6 +3,7 @@ from pathlib import Path
 import threading
 
 from .service import Failure, MESSAGES
+from .settings import Settings
 
 
 def _error(code):
@@ -12,11 +13,32 @@ def _error(code):
 
 
 class Api:
-    def __init__(self, desktop, trusted, changed, sync):
+    def __init__(self, desktop, trusted, changed, sync, settings=None):
         self._desktop = desktop
         self._trusted = trusted
         self._changed = changed
         self._sync = sync
+        self._settings = settings if settings is not None else Settings(desktop.data_dir)
+
+    def get_settings(self, *extra):
+        if extra:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._settings.get)
+
+    def set_autostart(self, enabled=None, *extra):
+        if extra or type(enabled) is not bool:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._settings.set_autostart, enabled)
+
+    def save_appearance(self, appearance=None, *extra):
+        if extra or not isinstance(appearance, dict):
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._settings.save, appearance)
+
+    def reset_appearance(self, *extra):
+        if extra:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._settings.reset)
 
     def _call(self, function, *args, mutates=False):
         try:

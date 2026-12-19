@@ -636,6 +636,10 @@ class Bridge(unittest.TestCase):
             {k for k in dir(api) if not k.startswith("_")},
             {
                 "get_workspace",
+                "get_settings",
+                "save_appearance",
+                "reset_appearance",
+                "set_autostart",
                 "assign_item",
                 "launch_item",
                 "create_target",

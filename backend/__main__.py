@@ -4,7 +4,7 @@ from pathlib import Path
 from threading import Event
 from time import monotonic
 
-from .appearance import install_caption, set_process_identity
+from .appearance import APP_ID, install_caption, set_process_identity
 from .bridge import Api, Debounce, dispatch, watch
 from .navigation import secure_window
 from .service import Desktop, PendingDropStore
@@ -108,14 +108,32 @@ def pump_once(window, win32gui, trusted, sync, pending, previous, now):
     return previous
 
 
+def claim_session(name):
+    """A simultaneous desktop and login launch share one tray and workspace writer."""
+    import win32api
+    import win32event
+    import winerror
+
+    wake = win32event.CreateEvent(None, False, False, name)
+    if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+        win32event.SetEvent(wake)
+        wake.Close()
+        return None
+    return wake
+
+
 def main():
     packages = dict(webview="pywebview", pythonnet="pythonnet", win32api="pywin32",
                     PIL="Pillow", watchdog="watchdog")
     missing = [p for m, p in packages.items() if not importlib.util.find_spec(m)]
     if missing:
         raise SystemExit("缺少运行依赖，请使用离线兼容 wheel: " + ", ".join(missing))
+    wake = claim_session("Local\\" + APP_ID + ".Show")
+    if wake is None:
+        return
     set_process_identity()
     import webview
+    import win32event
     import win32gui
 
     window_holder = [None]
@@ -180,6 +198,13 @@ def main():
         while not stop.wait(0.1):
             if not loaded.is_set():
                 continue
+            if win32event.WaitForSingleObject(wake, 0) == win32event.WAIT_OBJECT_0:
+                tray = tray_holder[0]
+                if tray is not None:
+                    try:
+                        tray.show_from_tray()
+                    except Exception:
+                        pass  # The form may already be closing.
             previous = pump_once(window, win32gui, trusted, sync, pending, previous, monotonic())
 
     root = Path(__file__).resolve().parents[1]
