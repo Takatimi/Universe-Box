@@ -535,7 +535,7 @@ input {
   flex: 1;
   display: flex;
   align-items: center;
-  min-width: 150px;
+  min-width: 0;
 }
 
 .telemetry-search-icon {
@@ -547,6 +547,7 @@ input {
 
 .telemetry-search-input {
   width: 100%;
+  min-width: 0;
   padding: 2px 52px 2px 20px;
   font-size: 13px;
   background: transparent;
@@ -2199,48 +2200,154 @@ input {
 }
 
 @media (max-width: 860px) {
+  html,
+  body,
+  #root {
+    height: 100dvh;
+  }
+
   body {
-    overflow-y: auto;
+    align-items: flex-start;
+    justify-content: center;
     padding: 6px;
+    overflow: hidden;
+  }
+
+  body.is-native-host {
+    padding: 0;
+  }
+
+  #root {
+    align-items: flex-start;
+    justify-content: center;
   }
 
   .app-shell {
-    height: auto;
-    min-height: calc(100vh - 12px);
+    height: calc(100dvh - 12px);
+    max-height: calc(100dvh - 12px);
+    min-height: 0;
+  }
+
+  .app-shell.is-native {
+    height: 100dvh;
+    max-height: 100dvh;
   }
 
   .bridge-canvas-wrap {
     flex-direction: column;
-    overflow-y: auto;
+    overflow: hidden;
+    min-height: 0;
+  }
+
+  .galaxy-zone {
+    flex: 1 1 56%;
+    min-height: 0;
+    padding: 10px 12px 8px;
+    gap: 6px;
+  }
+
+  .orbit-arena {
+    min-height: 0;
+    flex: 1;
+  }
+
+  .singularity-stage {
+    width: 184px;
+    height: 184px;
+  }
+
+  .singularity-halo {
+    width: 152px;
+    height: 152px;
+  }
+
+  .nebula-planet-core {
+    width: 102px;
+    height: 102px;
+    padding: 8px;
+  }
+
+  .core-planet-count {
+    font-size: 20px;
   }
 
   .staging-bay {
     width: auto;
-    margin: 0 14px 14px;
-    max-height: 280px;
+    margin: 0 10px 10px;
+    flex: 0 0 40%;
+    max-height: 44%;
+    min-height: 170px;
   }
 
-  .singularity-stage {
-    width: 260px;
-    height: 260px;
+  .staging-header {
+    padding: 8px 12px;
   }
 
-  .nebula-planet-core {
-    width: 144px;
-    height: 144px;
+  .staging-filters {
+    padding: 6px 10px;
+  }
+
+  .staging-list {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .staging-item-row {
+    padding: 7px 9px;
+    border-radius: 10px;
+  }
+
+  .staging-footer {
+    padding: 7px 10px;
+  }
+
+  .staging-external-btn {
+    padding: 5px 10px;
+    font-size: 11px;
+  }
+
+  .orbit-drawer {
+    bottom: 56px;
+    width: calc(100% - 20px);
+    padding: 10px 12px;
   }
 
   .drawer-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    max-height: 148px;
   }
 
   .command-dock {
-    flex-wrap: wrap;
-    justify-content: center;
+    width: 100%;
+    max-width: 100%;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+    padding: 6px 10px;
+    gap: 6px;
+    border-radius: 14px;
+  }
+
+  .dock-pinned-zone {
+    flex: 1;
+    min-width: 0;
+    max-width: none;
+  }
+
+  .dock-pill-btn,
+  .dock-trigger-btn {
+    height: 32px;
+    padding: 0 10px;
+    font-size: 11.5px;
+    border-radius: 9px;
   }
 }
 
 @media (max-width: 680px) {
+  .nav-rail {
+    width: 60px;
+    padding: 10px 6px;
+  }
+
   .laser-bridge-line,
   .telemetry-kbd,
   .drawer-sub,
@@ -2249,11 +2356,265 @@ input {
     display: none;
   }
 
+  .top-telemetry-pill {
+    gap: 8px;
+    padding: 6px 12px;
+    max-width: 100%;
+  }
+
+  .telemetry-planet-group {
+    max-width: 120px;
+    gap: 6px;
+  }
+
+  .telemetry-planet-name {
+    font-size: 12.5px;
+  }
+
+  .telemetry-search-input {
+    padding: 2px 4px 2px 18px;
+    font-size: 12px;
+  }
+
   .galaxy-zone {
-    padding: 12px;
+    padding: 8px 10px 6px;
   }
 
   .drawer-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 520px) {
+  .workspace-body {
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .nav-rail {
+    width: 100%;
+    height: 44px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px;
+    border-right: none;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    gap: 6px;
+  }
+
+  .nav-rail-top {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .rail-brand-header {
+    padding: 0;
+    margin: 0;
+    border-bottom: none;
+  }
+
+  .nav-new-planet-wrap {
+    margin: 0;
+  }
+
+  .new-planet-btn {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border-radius: 9px;
+  }
+
+  .planet-rail-list {
+    flex-direction: row;
+    margin: 0;
+    padding: 0;
+    gap: 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .rail-aux-group {
+    flex-direction: row;
+    padding: 0 0 0 6px;
+    border-top: none;
+    border-left: 1px solid rgba(30, 41, 59, 0.8);
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .rail-item {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border-radius: 9px;
+    flex-shrink: 0;
+    justify-content: center;
+  }
+
+  .rail-item.active::before {
+    left: 22%;
+    top: auto;
+    bottom: -1px;
+    width: 56%;
+    height: 2.5px;
+    border-radius: 3px 3px 0 0;
+  }
+
+  .nav-rail-footer {
+    padding: 0;
+    border-top: none;
+    flex-direction: row;
+    gap: 0;
+  }
+
+  .resource-pill {
+    width: auto;
+    padding: 6px;
+  }
+
+  .bridge-viewport-frame {
+    inset: 6px;
+    border-radius: 12px;
+  }
+
+  .galaxy-zone {
+    flex: 1 1 52%;
+    padding: 6px 8px;
+    gap: 4px;
+  }
+
+  .top-telemetry-pill {
+    padding: 5px 10px;
+    gap: 6px;
+  }
+
+  .telemetry-planet-group {
+    max-width: 82px;
+    gap: 4px;
+  }
+
+  .telemetry-planet-name {
+    font-size: 11.5px;
+  }
+
+  .telemetry-search-input {
+    font-size: 11.5px;
+    padding: 2px 2px 2px 17px;
+  }
+
+  .singularity-stage {
+    width: 112px;
+    height: 112px;
+  }
+
+  .singularity-halo {
+    width: 94px;
+    height: 94px;
+  }
+
+  .nebula-planet-core {
+    width: 64px;
+    height: 64px;
+    padding: 4px;
+  }
+
+  .core-planet-count {
+    font-size: 15px;
+  }
+
+  .core-planet-subtitle {
+    font-size: 8.5px;
+    letter-spacing: 0.02em;
+    margin-top: 1px;
+  }
+
+  .sat-name-text {
+    font-size: 10px;
+  }
+
+  .sat-count-text {
+    font-size: 9.5px;
+  }
+
+  .command-dock {
+    padding: 5px 6px;
+    gap: 5px;
+    border-radius: 12px;
+  }
+
+  .dock-pill-btn,
+  .dock-trigger-btn {
+    height: 28px;
+    padding: 0 7px;
+    font-size: 10.5px;
+    gap: 4px;
+    border-radius: 8px;
+  }
+
+  .staging-bay {
+    margin: 0 8px 8px;
+    flex: 0 0 44%;
+    max-height: 46%;
+    min-height: 184px;
+    border-radius: 12px;
+  }
+
+  .staging-header {
+    padding: 6px 10px;
+  }
+
+  .staging-title {
+    font-size: 12px;
+  }
+
+  .staging-subtitle {
+    display: none;
+  }
+
+  .staging-filters {
+    padding: 4px 10px;
+    gap: 4px;
+  }
+
+  .desk-filter-btn {
+    padding: 2px 8px;
+    font-size: 10.5px;
+  }
+
+  .staging-list {
+    padding: 6px 8px;
+    gap: 5px;
+  }
+
+  .staging-item-row {
+    padding: 6px 8px;
+  }
+
+  .staging-item-icon {
+    width: 26px;
+    height: 26px;
+  }
+
+  .staging-item-name {
+    font-size: 11.5px;
+  }
+
+  .staging-item-sub {
+    font-size: 9.5px;
+  }
+
+  .staging-footer {
+    padding: 5px 8px;
+  }
+
+  .staging-external-btn {
+    padding: 4px 8px;
+    font-size: 10.5px;
   }
 }
