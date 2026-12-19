@@ -147,7 +147,6 @@ type ApiM2 = Api & {
 
   // 外部引用（原生选择器与可信 OS 原生拖放；严禁前端传入本地路径或文件名）
   pick_external_items(targetId: string | null, mode?: PickMode): Promise<Result<Workspace>>
-  arm_external_drop(nonce: string, targetId: string | null): Promise<Result<null>> // 已停用（保留签名避免破坏旧引用）：就绪与参数校验后固定返回 UNSUPPORTED_FILE，绝不写入 pending_arm
   commit_external_drop(nonce: string, targetId: string | null): Promise<Result<Workspace>>
   remove_external_item(itemId: string): Promise<Result<Workspace>>
 }
@@ -199,7 +198,7 @@ type ApiM2 = Api & {
   * **唯一启用协议（单事件原子 `ub-external-drop`）**：宿主在 `pywebview 6.2.1` 下通过解绑并包装 `WebView2.WebMessageReceived`（原 `EdgeChrome.on_script_notify`）拦截单事件对象 `{"type": "ub-external-drop", "nonce": ..., "targetId": ...}` 及其同事件 `AdditionalObjects`（经 `CoreWebView2File` / `CoreWebView2FileSystemHandle` 过滤），直接执行 `bind_direct(nonce, targetId, paths)` 且不透传至 `on_script_notify`（零异常日志、零新依赖、彻底消灭 `pending_arm` 与时间窗口猜测；迟到 `ub-external-drop(A)` 无论迟到多久均因 `consumed_nonces` 拒收且绝不串入 `B`，失败后 `0s` 恢复）。
   * **旧版双消息协议已停用拒写（杜绝新旧协议混用）**：
     * 宿主 `WebMessageReceived` 收到旧版 `'"FilesDropped"'` 消息时直接拦截丢弃，绝不绑定任何路径，也不透传至 `pywebview`（保持零异常日志）；
-    * `arm_external_drop(nonce, targetId)` 仅保留桥接签名以避免破坏旧引用，在就绪与参数校验后固定返回 `UNSUPPORTED_FILE`，绝不写入 `pending_arm`；`PendingDropStore.arm()` 与 `PendingDropStore.bind_files()` 固定返回 `False` 且不修改内部状态；
+    * `arm_external_drop` 已从 `pywebview.api` 对外桥接表面移除（仅暴露 `commit_external_drop` 及现有 M1/M2 方法，精确白名单共 11 个方法）；内部 `PendingDropStore.arm()` 与 `PendingDropStore.bind_files()` 固定返回 `False` 且不修改内部状态；
     * `commit_external_drop(nonce, targetId)` 仅接受由单事件 `ub-external-drop`（`bind_direct`）原子写入的批次（`direct=True`），并按精确 `nonce` 单次弹出消费（绝不使用纯 FIFO `popleft`），强校验未过期、未作废、`batch.target_id === targetId` 且路径非空；未匹配或空批次立即记入 `consumed_nonces` 并返回 `UNSUPPORTED_FILE`。
 * **安全校验与去重**：对选取或拖入的每一项执行同等安全校验：
   * 仅限本地盘符绝对路径（`C:\...`），拒绝 UNC（`\\server\share`）、相对路径、控制字符路径。

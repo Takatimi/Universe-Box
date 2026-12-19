@@ -89,12 +89,6 @@ class Api:
             return _error("INVALID_ARGUMENT")
         return self._call(self._desktop.pick_external_items, targetId, mode, mutates=True)
 
-    def arm_external_drop(self, nonce=None, targetId=..., *extra):
-        if (extra or not isinstance(nonce, str) or
-                (targetId is not None and not isinstance(targetId, str))):
-            return _error("INVALID_ARGUMENT")
-        return self._call(self._desktop.arm_external_drop, nonce, targetId)
-
     def commit_external_drop(self, nonce=None, targetId=..., *extra):
         if (extra or not isinstance(nonce, str) or
                 (targetId is not None and not isinstance(targetId, str))):

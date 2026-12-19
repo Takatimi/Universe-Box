@@ -129,6 +129,27 @@ def attach_native_drop(
     return on_web_message
 
 
+def _same_clr_object(a, b):
+    """Compare two objects safely across pythonnet CLR wrapper instances."""
+    if a is None or b is None:
+        return False
+    if a is b:
+        return True
+    for left, right in ((a, b), (b, a)):
+        equals = getattr(left, "Equals", None)
+        if callable(equals):
+            try:
+                result = equals(right)
+            except Exception:
+                continue
+            if isinstance(result, bool):
+                return result
+    try:
+        return (a == b) is True
+    except Exception:
+        return False
+
+
 def secure_window(form, url, icon_path, trusted=None, drop_store=None, loaded_ready=None):
     # WinForms controls and WebView2 event registration require the UI thread.
     from System import Action
@@ -144,25 +165,23 @@ def secure_window(form, url, icon_path, trusted=None, drop_store=None, loaded_re
                 restrict_navigation(control.CoreWebView2, url)
                 if trusted is not None and drop_store is not None:
                     browser = getattr(form, "browser", None)
+                    browser_webview = getattr(browser, "webview", None)
                     orig_handler = getattr(browser, "on_script_notify", None)
                     if (
-                        getattr(browser, "webview", None) is control
+                        _same_clr_object(browser_webview, control)
                         and callable(orig_handler)
                         and hasattr(control, "WebMessageReceived")
                     ):
-                        try:
-                            attach_native_drop(
-                                control.CoreWebView2,
-                                url,
-                                trusted,
-                                drop_store,
-                                loaded_ready=loaded_ready,
-                                webview_control=control,
-                                orig_handler=orig_handler,
-                            )
-                            return
-                        except Exception:
-                            pass
+                        attach_native_drop(
+                            control.CoreWebView2,
+                            url,
+                            trusted,
+                            drop_store,
+                            loaded_ready=loaded_ready,
+                            webview_control=control,
+                            orig_handler=orig_handler,
+                        )
+                        return
                     attach_native_drop(
                         control.CoreWebView2,
                         url,

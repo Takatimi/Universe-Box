@@ -753,8 +753,8 @@ class M2BackendTests(unittest.TestCase):
         folder_id = digest("external", folder_b)
         extra_id = digest("external", extra_pdf)
 
-        # QA Check 1: Legacy arm_external_drop + FilesDropped path is rejected with ZERO writes and does not block atomic drop
-        self._assert_err(self.api.arm_external_drop("nonce-leg-qa001", "work"), "UNSUPPORTED_FILE")
+        # QA Check 1: Legacy arm_external_drop is not exposed on Api and legacy FilesDropped path is rejected with ZERO writes
+        self.assertFalse(hasattr(self.api, "arm_external_drop"))
         self.assertFalse(self.drop_store.arm("nonce-leg-qa001", "work"))
         self.assertFalse(self.drop_store.bind_files([str(sample_txt)]))
         self._assert_err(self.api.commit_external_drop("nonce-leg-qa001", "work"), "UNSUPPORTED_FILE")
@@ -829,13 +829,10 @@ class M2BackendTests(unittest.TestCase):
         self.assertFalse(tiny_store.bind_direct("nonce-cap-0009", "work", [str(sample_txt)]))
 
     def test_commit_external_drop_files_folders_dedupe_migration_and_security(self):
-        # Pre-scan rejected with NOT_READY
-        self._assert_err(self.api.arm_external_drop("nonce-pre-00001", "work"), "NOT_READY")
+        # Pre-scan rejected with NOT_READY; retired arm_external_drop is not exposed on Api
+        self.assertFalse(hasattr(self.api, "arm_external_drop"))
         self._assert_err(self.api.commit_external_drop("nonce-pre-00001", "work"), "NOT_READY")
         self.assertTrue(self.api.get_workspace()["ok"])
-
-        # Retired arm_external_drop always rejects with UNSUPPORTED_FILE after scan
-        self._assert_err(self.api.arm_external_drop("nonce-drop-0001", "work"), "UNSUPPORTED_FILE")
 
         ext_pdf = self.external_dir / "Manual.PDF"
         ext_pdf.write_bytes(b"%PDF-1.7")

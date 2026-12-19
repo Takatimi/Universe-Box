@@ -11,7 +11,13 @@ from urllib.parse import urlsplit
 from backend.__main__ import DOM_GUARD_SCRIPT, make_drop_trusted, pump_once
 from backend.bridge import Api, Debounce, dispatch
 from backend.ui import bundle, serve
-from backend.navigation import UB_EXTERNAL_DROP_TYPE, attach_native_drop, restrict_navigation, secure_window
+from backend.navigation import (
+    UB_EXTERNAL_DROP_TYPE,
+    _same_clr_object,
+    attach_native_drop,
+    restrict_navigation,
+    secure_window,
+)
 from backend.service import PendingDropStore
 
 
@@ -69,6 +75,179 @@ class Bridge(unittest.TestCase):
             webview_control=control,
             orig_handler=orig_notify,
         )
+
+    def test_secure_window_clr_wrapper_equality_unbinds_on_script_notify(self):
+        import json
+
+        class MultiHook:
+            def __init__(self):
+                self.handlers = []
+
+            def __iadd__(self, fn):
+                self.handlers.append(fn)
+                return self
+
+            def __isub__(self, fn):
+                self.handlers.remove(fn)
+                return self
+
+            def fire(self, sender, args):
+                for fn in list(self.handlers):
+                    fn(sender, args)
+
+        class SharedNativeWebView:
+            def __init__(self, native_id):
+                self.native_id = native_id
+                self.AllowExternalDrop = False
+                self.WebMessageReceived = MultiHook()
+                self.CoreWebView2 = Mock(WebMessageReceived=MultiHook())
+
+        class ClrWrapper:
+            """Simulates pythonnet returning distinct Python wrappers for the same CLR control."""
+
+            def __init__(self, native):
+                self._native = native
+
+            @property
+            def AllowExternalDrop(self):
+                return self._native.AllowExternalDrop
+
+            @AllowExternalDrop.setter
+            def AllowExternalDrop(self, val):
+                self._native.AllowExternalDrop = val
+
+            @property
+            def CoreWebView2(self):
+                return self._native.CoreWebView2
+
+            @property
+            def WebMessageReceived(self):
+                return self._native.WebMessageReceived
+
+            @WebMessageReceived.setter
+            def WebMessageReceived(self, hook):
+                self._native.WebMessageReceived = hook
+
+            def Equals(self, other):
+                return isinstance(other, ClrWrapper) and self._native.native_id == other._native.native_id
+
+            def __eq__(self, other):
+                # Deliberately identity-only __eq__ to prove CLR .Equals() drives matching.
+                return self is other
+
+        class FakeWebViewFile:
+            def __init__(self, path):
+                self.Path = path
+
+        class ForgedObject:
+            def __init__(self, path):
+                self.Path = path
+
+        class StrictEdgeBrowser:
+            """Mimics pywebview EdgeChrome.on_script_notify without swallowing JSONDecodeError."""
+
+            def __init__(self, webview_wrapper):
+                self.webview = webview_wrapper
+                self.calls = []
+                self.errors = []
+                self.webview.WebMessageReceived += self.on_script_notify
+
+            def on_script_notify(self, sender, args):
+                try:
+                    raw = args.get_WebMessageAsJson()
+                    func_name, func_param, value_id = json.loads(raw)
+                    parsed_param = json.loads(func_param)
+                    self.calls.append((func_name, parsed_param, value_id))
+                except Exception as exc:
+                    self.errors.append(exc)
+                    raise
+
+        native_a = SharedNativeWebView("webview-1")
+        native_other = SharedNativeWebView("webview-2")
+        wrapper_browser = ClrWrapper(native_a)
+        wrapper_control = ClrWrapper(native_a)
+        wrapper_other = ClrWrapper(native_other)
+
+        self.assertIsNot(wrapper_browser, wrapper_control)
+        self.assertTrue(wrapper_browser.Equals(wrapper_control))
+        self.assertTrue(_same_clr_object(wrapper_browser, wrapper_control))
+        self.assertFalse(_same_clr_object(wrapper_browser, wrapper_other))
+        self.assertFalse(_same_clr_object(None, wrapper_control))
+        self.assertFalse(_same_clr_object(wrapper_browser, None))
+
+        browser = StrictEdgeBrowser(wrapper_browser)
+        self.assertEqual(len(native_a.WebMessageReceived.handlers), 1)
+
+        form = Mock(
+            Controls=[wrapper_control],
+            browser=browser,
+            Invoke=lambda install: install(),
+        )
+        icon = Path(__file__).resolve().parents[1] / "assets/icons/universe-box.ico"
+        url = "http://127.0.0.1:8123/token/index.html"
+        now = [500.0]
+        store = PendingDropStore(ttl=3.0, clock=lambda: now[0])
+        loaded_ready = Event()
+        loaded_ready.set()
+
+        with patch.dict("sys.modules", {"System": Mock(Action=lambda f: f), "System.Drawing": Mock()}), \
+                patch("backend.navigation.restrict_navigation") as restrict, \
+                patch("backend.navigation._webview_file_types", return_value=(FakeWebViewFile,)):
+            secure_window(
+                form,
+                url,
+                icon,
+                trusted=lambda: True,
+                drop_store=store,
+                loaded_ready=loaded_ready,
+            )
+
+        restrict.assert_called_once_with(native_a.CoreWebView2, url)
+        self.assertTrue(native_a.AllowExternalDrop)
+        # Wrapped branch must be hit: original on_script_notify removed, single wrapper bound, fallback CoreWebView2 untouched
+        self.assertEqual(len(native_a.WebMessageReceived.handlers), 1)
+        self.assertNotIn(browser.on_script_notify, native_a.WebMessageReceived.handlers)
+        self.assertEqual(len(native_a.CoreWebView2.WebMessageReceived.handlers), 0)
+
+        def make_args(msg_json, objs=None, source=url):
+            return Mock(
+                Source=source,
+                WebMessageAsJson=msg_json,
+                AdditionalObjects=objs,
+                get_Source=lambda: source,
+                get_WebMessageAsJson=lambda: msg_json,
+                get_AdditionalObjects=lambda: objs,
+            )
+
+        # 1. Single-event atomic ub-external-drop: consumed ONCE, ZERO on_script_notify calls, ZERO exceptions
+        native_a.WebMessageReceived.fire(
+            None,
+            make_args(
+                json.dumps({"type": UB_EXTERNAL_DROP_TYPE, "nonce": "nonce-clr-0001", "targetId": "work"}),
+                objs=[FakeWebViewFile(r"C:\Docs\clr.pdf"), ForgedObject(r"C:\evil.exe")],
+            ),
+        )
+        self.assertEqual(len(browser.calls), 0)
+        self.assertEqual(len(browser.errors), 0)
+        self.assertEqual(store.consume("nonce-clr-0001", "work"), (r"C:\Docs\clr.pdf",))
+        self.assertIsNone(store.consume("nonce-clr-0001", "work"))
+
+        # 2. Legacy '"FilesDropped"': silently dropped, ZERO writes, ZERO on_script_notify calls, ZERO exceptions
+        native_a.WebMessageReceived.fire(
+            None,
+            make_args('"FilesDropped"', objs=[FakeWebViewFile(r"C:\Docs\legacy.pdf")]),
+        )
+        self.assertEqual(len(browser.calls), 0)
+        self.assertEqual(len(browser.errors), 0)
+        self.assertEqual(len(store._batches), 0)
+
+        # 3. Standard pywebview.api RPC: forwarded ONCE to original on_script_notify, ZERO exceptions
+        native_a.WebMessageReceived.fire(
+            None,
+            make_args(json.dumps(["get_workspace", "[]", "42"])),
+        )
+        self.assertEqual(browser.calls, [("get_workspace", [], "42")])
+        self.assertEqual(len(browser.errors), 0)
 
     def test_attach_native_drop_filters_source_trusted_and_types(self):
         import json
@@ -216,7 +395,7 @@ class Bridge(unittest.TestCase):
         self.assertEqual(len(webview_ctrl.WebMessageReceived.handlers), 1)
         self.assertNotIn(orig_notify, webview_ctrl.WebMessageReceived.handlers)
 
-        # Pre-loaded arrival of FilesDropped, arm_external_drop, ub-external-drop, and get_workspace:
+        # Pre-loaded arrival of FilesDropped, commit_external_drop, ub-external-drop, and get_workspace:
         # Must return immediately, NEVER invoke blocking_trusted, NEVER enqueue anything, zero exceptions!
         t0 = time.monotonic()
         webview_ctrl.WebMessageReceived.fire(
@@ -227,7 +406,7 @@ class Bridge(unittest.TestCase):
             None,
             Mock(
                 Source=url,
-                WebMessageAsJson=json.dumps(["arm_external_drop", json.dumps(["nonce-pre-0001", "work"]), "1"]),
+                WebMessageAsJson=json.dumps(["commit_external_drop", json.dumps(["nonce-pre-0001", "work"]), "1"]),
                 AdditionalObjects=None,
             ),
         )
@@ -249,7 +428,7 @@ class Bridge(unittest.TestCase):
         self.assertIsNone(store._pending_arm)
         self.assertEqual(len(store._batches), 0)
         # Both legacy '"FilesDropped"' and atomic ub-external-drop were intercepted (NOT forwarded to orig_notify);
-        # only standard pywebview RPC calls (arm_external_drop, get_workspace) were forwarded cleanly.
+        # only standard pywebview RPC calls (commit_external_drop, get_workspace) were forwarded cleanly.
         self.assertEqual(orig_notify.call_count, 2)
 
         # Now page finishes loaded: switch trusted to non-blocking True and set loaded_ready
@@ -287,12 +466,12 @@ class Bridge(unittest.TestCase):
         self.assertEqual(len(store._batches), 0)
         trusted_ok.assert_not_called()
 
-        # Post-loaded legacy arm_external_drop RPC is forwarded to pywebview (where Api rejects it) and never arms store
+        # Post-loaded standard pywebview RPC (commit_external_drop) is forwarded ONCE to pywebview
         webview_ctrl2.WebMessageReceived.fire(
             None,
             Mock(
                 Source=url,
-                WebMessageAsJson=json.dumps(["arm_external_drop", json.dumps(["nonce-leg-0001", "work"]), "4"]),
+                WebMessageAsJson=json.dumps(["commit_external_drop", json.dumps(["nonce-rpc-0001", "work"]), "4"]),
                 AdditionalObjects=None,
             ),
         )
@@ -359,29 +538,68 @@ class Bridge(unittest.TestCase):
         import sys
 
         probe = (
+            "import json; "
             "from threading import Event; "
             "from unittest.mock import Mock; "
             "import webview.platforms.edgechromium as ec; "
+            "import System.Windows.Forms as WinForms; "
             "from System.Reflection import BindingFlags; "
-            "from backend.navigation import attach_native_drop; "
+            "from backend.navigation import UB_EXTERNAL_DROP_TYPE, _same_clr_object, attach_native_drop; "
             "from backend.service import PendingDropStore; "
+            "form = WinForms.Form()\n"
             "wv = ec.WebView2()\n"
+            "form.Controls.Add(wv)\n"
             "try:\n"
+            "    ctl = list(form.Controls)[0]\n"
+            "    assert wv is not ctl, 'pythonnet should return distinct wrapper from form.Controls'\n"
+            "    assert wv.Equals(ctl) is True\n"
+            "    assert _same_clr_object(wv, ctl) is True\n"
+            "    class FakeFile:\n"
+            "        def __init__(self, path): self.Path = path\n"
             "    class FakeBrowser:\n"
-            "        def on_script_notify(self, s, a): pass\n"
+            "        def __init__(self):\n"
+            "            self.calls = []\n"
+            "            self.errors = []\n"
+            "        def on_script_notify(self, s, a):\n"
+            "            try:\n"
+            "                fn, param, vid = json.loads(a.get_WebMessageAsJson())\n"
+            "                self.calls.append((fn, json.loads(param), vid))\n"
+            "            except Exception as exc:\n"
+            "                self.errors.append(exc)\n"
+            "                raise\n"
             "    b = FakeBrowser()\n"
             "    f = wv.GetType().GetField('WebMessageReceived', "
             "BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)\n"
             "    assert f is not None\n"
             "    wv.WebMessageReceived += b.on_script_notify\n"
-            "    assert len(list(f.GetValue(wv).GetInvocationList())) == 1\n"
-            "    attach_native_drop(Mock(), 'http://127.0.0.1:8123/t/index.html', "
-            "lambda: True, PendingDropStore(), file_types=(), loaded_ready=Event(), "
-            "webview_control=wv, orig_handler=b.on_script_notify)\n"
-            "    assert len(list(f.GetValue(wv).GetInvocationList())) == 1\n"
+            "    before_inv = list(f.GetValue(wv).GetInvocationList())\n"
+            "    assert len(before_inv) == 1\n"
+            "    orig_del = before_inv[0]\n"
+            "    url = 'http://127.0.0.1:8123/t/index.html'\n"
+            "    ready = Event(); ready.set()\n"
+            "    store = PendingDropStore()\n"
+            "    # Unbind via the distinct wrapper ctl (as secure_window does when iterating form.Controls)\n"
+            "    wrapped = attach_native_drop(Mock(), url, "
+            "lambda: True, store, file_types=(FakeFile,), loaded_ready=ready, "
+            "webview_control=ctl, orig_handler=b.on_script_notify)\n"
+            "    after_inv = list(f.GetValue(wv).GetInvocationList())\n"
+            "    assert len(after_inv) == 1\n"
+            "    assert not orig_del.Equals(after_inv[0]), 'original on_script_notify delegate must be unbound'\n"
+            "    # Direct invocation through wrapped handler verifies zero errors & single dispatch\n"
+            "    def mk(msg, objs=None):\n"
+            "        return Mock(Source=url, WebMessageAsJson=msg, AdditionalObjects=objs, "
+            "get_Source=lambda: url, get_WebMessageAsJson=lambda: msg, get_AdditionalObjects=lambda: objs)\n"
+            "    wrapped(None, mk(json.dumps({'type': UB_EXTERNAL_DROP_TYPE, 'nonce': 'nonce-real-clr1', 'targetId': 'work'}), [FakeFile(r'C:\\a.txt')]))\n"
+            "    assert b.calls == [] and b.errors == []\n"
+            "    assert store.consume('nonce-real-clr1', 'work') == (r'C:\\a.txt',)\n"
+            "    wrapped(None, mk('\"FilesDropped\"', [FakeFile(r'C:\\legacy.txt')]))\n"
+            "    assert b.calls == [] and b.errors == [] and len(store._batches) == 0\n"
+            "    wrapped(None, mk(json.dumps(['get_workspace', '[]', '1'])))\n"
+            "    assert b.calls == [('get_workspace', [], '1')] and b.errors == []\n"
             "    print('UNBIND-WRAP-OK')\n"
             "finally:\n"
             "    wv.Dispose()\n"
+            "    form.Dispose()\n"
         )
         proc = subprocess.run(
             [sys.executable, "-B", "-c", probe],
@@ -426,11 +644,11 @@ class Bridge(unittest.TestCase):
                 "reorder_targets",
                 "set_pinned",
                 "pick_external_items",
-                "arm_external_drop",
                 "commit_external_drop",
                 "remove_external_item",
             },
         )
+        self.assertFalse(hasattr(api, "arm_external_drop"))
         for method, args in [(api.get_workspace, ("extra",)), (api.assign_item, ()),
                              (api.assign_item, ("a",)), (api.assign_item, ("a", "b", 1)),
                              (api.assign_item, (None, 123)), (api.assign_item, ("a", {})),
@@ -451,10 +669,6 @@ class Bridge(unittest.TestCase):
                              (api.pick_external_items, ()), (api.pick_external_items, (123,)),
                              (api.pick_external_items, (None, 123)),
                              (api.pick_external_items, (None, "file", "extra")),
-                             (api.arm_external_drop, ()), (api.arm_external_drop, ("nonce-1234",)),
-                             (api.arm_external_drop, (123, "work")),
-                             (api.arm_external_drop, ("nonce-1234", 123)),
-                             (api.arm_external_drop, ("nonce-1234", "work", r"C:\evil.exe")),
                              (api.commit_external_drop, ()), (api.commit_external_drop, ("nonce-1234",)),
                              (api.commit_external_drop, (123, "work")),
                              (api.commit_external_drop, ("nonce-1234", 123)),
