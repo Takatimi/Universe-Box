@@ -291,15 +291,53 @@ export function resolveSatelliteOrbitSpec(
   }
 }
 
+const MIN_TRACK_RADIUS = BRIDGE_ORBIT_TRACKS[0].radius // 142
+const MAX_TRACK_RADIUS = BRIDGE_ORBIT_TRACKS[BRIDGE_ORBIT_TRACKS.length - 1].radius // 316
+
 export function computeEllipticalOrbitRadii(
   orbitRadius: number,
   arenaWidth: number,
   arenaHeight: number,
 ): { rx: number; ry: number } {
-  const scaleX = Math.min(1.06, Math.max(0.56, arenaWidth / 660))
-  const scaleY = Math.min(1.0, Math.max(0.52, arenaHeight / 540))
-  return {
-    rx: orbitRadius * scaleX,
-    ry: orbitRadius * 0.72 * scaleY,
-  }
+  const safeW = Math.max(120, arenaWidth)
+  const safeH = Math.max(120, arenaHeight)
+
+  // Desktop baseline scaling (matches reference proportions when container is spacious)
+  const scaleX = Math.min(1.06, safeW / 660)
+  const scaleY = Math.min(1.0, safeH / 540)
+  const baseRx = orbitRadius * scaleX
+  const baseRy = orbitRadius * 0.72 * scaleY
+
+  // Viewport-safe horizontal & vertical envelopes so satellites + labels never clip outside arena
+  const padX = safeW <= 380 ? 30 : safeW <= 540 ? 36 : 44
+  const padY = safeH <= 240 ? 24 : safeH <= 320 ? 28 : 34
+  const maxOuterRx = Math.max(46, safeW / 2 - padX)
+  const maxOuterRy = Math.max(40, safeH / 2 - padY)
+
+  // Inner clearance around the central nebula planet core (scaled down on narrow/short arenas)
+  const coreRadius =
+    safeW <= 380 || safeH <= 220 ? 32 : safeW <= 580 || safeH <= 300 ? 50 : 76
+  const minInnerRx = Math.min(maxOuterRx * 0.52, coreRadius + 18)
+  const minInnerRy = Math.min(maxOuterRy * 0.56, coreRadius + 14)
+
+  const normT = Math.max(
+    0,
+    Math.min(1, (orbitRadius - MIN_TRACK_RADIUS) / (MAX_TRACK_RADIUS - MIN_TRACK_RADIUS)),
+  )
+
+  const desktopOuterRx = MAX_TRACK_RADIUS * scaleX
+  const desktopInnerRx = MIN_TRACK_RADIUS * scaleX
+  const rx =
+    desktopOuterRx <= maxOuterRx && desktopInnerRx >= minInnerRx
+      ? baseRx
+      : minInnerRx + normT * Math.max(0, maxOuterRx - minInnerRx)
+
+  const desktopOuterRy = MAX_TRACK_RADIUS * 0.72 * scaleY
+  const desktopInnerRy = MIN_TRACK_RADIUS * 0.72 * scaleY
+  const ry =
+    desktopOuterRy <= maxOuterRy && desktopInnerRy >= minInnerRy
+      ? baseRy
+      : minInnerRy + normT * Math.max(0, maxOuterRy - minInnerRy)
+
+  return { rx, ry }
 }

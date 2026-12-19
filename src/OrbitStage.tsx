@@ -17,6 +17,11 @@ import {
   resolveSatelliteOrbitSpec,
 } from './bridgeTheme'
 import { StarEmblem } from './StarEmblem'
+import {
+  createEmptyStarfield,
+  syncStarfieldViewport,
+  type StarfieldSnapshot,
+} from './starfieldState'
 
 export type OpenDrawerTarget = { type: 'main' | 'sat'; id: string } | null
 
@@ -38,25 +43,9 @@ type Props = {
   onDropOnTarget: (targetId: string, kind: 'main' | 'satellite', transferredId: string | null) => void
 }
 
-type DeepStar = {
-  x: number
-  y: number
-  z: number
-  size: number
-  alpha: number
-  phase: number
-  color: string
-}
-
-type RingParticle = {
-  theta: number
-  radius: number
-  yOffset: number
-  speed: number
-  size: number
-  color: string
-  tiltX: number
-  tiltZ: number
+type CanvasController = {
+  drawNow: () => void
+  syncLoop: () => void
 }
 
 function readDraggedItemId(e: DragEvent): string | null {
@@ -94,6 +83,8 @@ export function OrbitStage({
   const stageRef = useRef<HTMLDivElement>(null)
   const satDomRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const anglesRef = useRef<Map<string, number>>(new Map())
+  const starfieldRef = useRef<StarfieldSnapshot>(createEmptyStarfield())
+  const controllerRef = useRef<CanvasController | null>(null)
   const hoveredSatRef = useRef<string | null>(null)
   const [hoveredSatId, setHoveredSatId] = useState<string | null>(null)
   const [tiltStyle, setTiltStyle] = useState<string>('perspective(950px) rotateY(0deg) rotateX(0deg)')
@@ -158,7 +149,9 @@ export function OrbitStage({
     return () => window.removeEventListener('resize', updateSize)
   }, [])
 
-  // 3D Projected Orbital Particle Canvas + 5 Elliptical Orbital Tracks + Satellite Position Loop
+  // Effect 1: Canvas lifecycle & resize ONLY.
+  // Strictly isolated from hoveredSatId / dragOverTargetId / draggingItemId / motionActive
+  // so hovering or switching drop targets NEVER resets canvas dimensions or particles (BUG-M2-QA-03).
   useEffect(() => {
     const canvas = canvasRef.current
     const wrap = bridgeWrapRef.current
@@ -166,56 +159,30 @@ export function OrbitStage({
     const ctx = canvas.getContext('2d')
     if (!ctx) return
 
-    let cw = 0
-    let ch = 0
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
-    let deepStars: DeepStar[] = []
-    let ringParticles: RingParticle[] = []
     let rafId = 0
+    let disposed = false
 
-    function createParticles() {
-      const bgCount = Math.min(130, Math.max(40, Math.floor((cw * ch) / 7200)))
-      deepStars = Array.from({ length: bgCount }, () => ({
-        x: Math.random() * cw,
-        y: Math.random() * ch,
-        z: Math.random() * 1.4 + 0.4,
-        size: Math.random() * 1.5 + 0.35,
-        alpha: Math.random() * 0.7 + 0.2,
-        phase: Math.random() * Math.PI * 2,
-        color: Math.random() > 0.4 ? '125, 211, 252' : '192, 132, 252',
-      }))
-
-      const palette = ['56, 189, 248', '168, 85, 247', '45, 212, 191', '245, 208, 138']
-      ringParticles = Array.from({ length: 280 }, (_, i) => {
-        const band = i % 3
-        const baseRadius = band === 0 ? 136 : band === 1 ? 172 : 208
-        return {
-          theta: Math.random() * Math.PI * 2,
-          radius: baseRadius + (Math.random() - 0.5) * 22,
-          yOffset: (Math.random() - 0.5) * 8,
-          speed: (0.0038 + Math.random() * 0.0045) * (band === 1 ? -1 : 1),
-          size: Math.random() * 1.8 + 0.65,
-          color: palette[i % palette.length],
-          tiltX: band === 0 ? 0.34 : band === 1 ? 0.28 : 0.38,
-          tiltZ: band === 0 ? -0.32 : band === 1 ? -0.24 : -0.36,
-        }
-      })
-    }
-
-    function setupCanvas() {
+    function syncViewport() {
       if (!canvas || !wrap || !ctx) return
       const rect = wrap.getBoundingClientRect()
-      cw = rect.width
-      ch = rect.height
-      if (cw <= 0 || ch <= 0) return
-      canvas.width = Math.floor(cw * dpr)
-      canvas.height = Math.floor(ch * dpr)
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-      createParticles()
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      const { snapshot, resized } = syncStarfieldViewport(
+        starfieldRef.current,
+        rect.width,
+        rect.height,
+        dpr,
+      )
+      starfieldRef.current = snapshot
+      if (resized) {
+        canvas.width = snapshot.pixelWidth
+        canvas.height = snapshot.pixelHeight
+        ctx.setTransform(snapshot.dpr, 0, 0, snapshot.dpr, 0, 0)
+      }
     }
 
     function getCoreCenter(): { cx: number; cy: number } {
-      if (!wrap) return { cx: cw * 0.42, cy: ch * 0.48 }
+      const sf = starfieldRef.current
+      if (!wrap) return { cx: sf.cw * 0.42, cy: sf.ch * 0.48 }
       const wrapRect = wrap.getBoundingClientRect()
       const sRect = stageRef.current?.getBoundingClientRect()
       if (sRect && sRect.width > 0) {
@@ -224,7 +191,7 @@ export function OrbitStage({
           cy: sRect.top - wrapRect.top + sRect.height / 2,
         }
       }
-      return { cx: cw * 0.42, cy: ch * 0.48 }
+      return { cx: sf.cw * 0.42, cy: sf.ch * 0.48 }
     }
 
     function updateSatellitesDom() {
@@ -251,10 +218,14 @@ export function OrbitStage({
       }
     }
 
-    function drawFrame(now: number) {
-      if (!ctx || cw <= 0 || ch <= 0) {
-        return
-      }
+    let frozenTimestamp = performance.now()
+
+    function drawFrame(now: number, advanceMotion: boolean) {
+      const sf = starfieldRef.current
+      if (!ctx || sf.cw <= 0 || sf.ch <= 0) return
+
+      const cw = sf.cw
+      const ch = sf.ch
       ctx.clearRect(0, 0, cw, ch)
       const { cx, cy } = getCoreCenter()
 
@@ -265,33 +236,39 @@ export function OrbitStage({
       ctx.fillStyle = glow
       ctx.fillRect(0, 0, cw, ch)
 
-      const move = motionActiveRef.current ? 1 : 0
+      const move = advanceMotion && motionActiveRef.current ? 1 : 0
+      if (move === 1) {
+        frozenTimestamp = now
+      }
+      const pulseTime = move === 1 ? now : frozenTimestamp
 
-      for (let i = 0; i < deepStars.length; i++) {
-        const st = deepStars[i]
+      for (let i = 0; i < sf.deepStars.length; i++) {
+        const st = sf.deepStars[i]
         st.x += 0.12 * st.z * move
         if (st.x > cw) st.x = 0
-        const pulse = st.alpha * (0.65 + 0.35 * Math.sin(now * 0.002 + st.phase))
+        const pulse = st.alpha * (0.65 + 0.35 * Math.sin(pulseTime * 0.002 + st.phase))
         ctx.beginPath()
         ctx.arc(st.x, st.y, st.size, 0, Math.PI * 2)
         ctx.fillStyle = `rgba(${st.color}, ${pulse.toFixed(3)})`
         ctx.fill()
       }
 
-      for (let i = 0; i < ringParticles.length; i++) {
-        const p = ringParticles[i]
+      const ringScale = Math.min(1, Math.max(0.42, Math.min(cw, ch) / 560))
+      for (let i = 0; i < sf.ringParticles.length; i++) {
+        const p = sf.ringParticles[i]
         p.theta += p.speed * move
 
-        const x3d = Math.cos(p.theta) * p.radius
-        const z3d = Math.sin(p.theta) * p.radius
-        const y3d = z3d * p.tiltX + p.yOffset
+        const scaledRadius = p.radius * ringScale
+        const x3d = Math.cos(p.theta) * scaledRadius
+        const z3d = Math.sin(p.theta) * scaledRadius
+        const y3d = z3d * p.tiltX + p.yOffset * ringScale
 
         const cosZ = Math.cos(p.tiltZ)
         const sinZ = Math.sin(p.tiltZ)
         const projX = cx + (x3d * cosZ - y3d * sinZ)
         const projY = cy + (x3d * sinZ + y3d * cosZ)
 
-        const depthNorm = (z3d / p.radius + 1) * 0.5
+        const depthNorm = (z3d / scaledRadius + 1) * 0.5
         const radiusScale = 0.65 + depthNorm * 0.65
         const alpha = 0.18 + depthNorm * 0.74
 
@@ -347,7 +324,8 @@ export function OrbitStage({
     }
 
     function loop(now: number) {
-      drawFrame(now)
+      if (disposed) return
+      drawFrame(now, true)
       if (motionActiveRef.current) {
         rafId = requestAnimationFrame(loop)
       } else {
@@ -355,31 +333,58 @@ export function OrbitStage({
       }
     }
 
-    setupCanvas()
-    drawFrame(performance.now())
-
-    if (motionActiveRef.current) {
-      rafId = requestAnimationFrame(loop)
+    function syncLoop() {
+      if (disposed) return
+      if (motionActiveRef.current) {
+        if (!rafId) {
+          rafId = requestAnimationFrame(loop)
+        }
+      } else if (rafId) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
     }
 
+    function drawNow() {
+      if (disposed) return
+      drawFrame(performance.now(), false)
+    }
+
+    controllerRef.current = { drawNow, syncLoop }
+
+    syncViewport()
+    drawNow()
+    syncLoop()
+
     const onResize = () => {
-      setupCanvas()
-      drawFrame(performance.now())
+      syncViewport()
+      drawNow()
     }
 
     let ro: ResizeObserver | null = null
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(onResize)
       ro.observe(wrap)
+      if (arenaRef.current) ro.observe(arenaRef.current)
     }
     window.addEventListener('resize', onResize)
 
     return () => {
+      disposed = true
+      controllerRef.current = null
       if (rafId) cancelAnimationFrame(rafId)
       ro?.disconnect()
       window.removeEventListener('resize', onResize)
     }
-  }, [bridgeWrapRef, canvasRef, motionActive, dragOverTargetId, hoveredSatId, draggingItemId, satSpecs])
+  }, [bridgeWrapRef, canvasRef])
+
+  // Effect 2: Redraw & start/stop rAF when hover/drag/motion/satellites change — ZERO canvas resize or particle rebuild!
+  useEffect(() => {
+    const controller = controllerRef.current
+    if (!controller) return
+    controller.syncLoop()
+    controller.drawNow()
+  }, [motionActive, dragOverTargetId, hoveredSatId, draggingItemId, satSpecs])
 
   const mainId = mainStar?.id ?? 'main'
   const mainCount = counts.get(mainId) ?? 0
@@ -398,228 +403,230 @@ export function OrbitStage({
     setTiltStyle('perspective(950px) rotateY(0deg) rotateX(0deg)')
   }
 
+  const satIconSize = arenaSize.w <= 360 || arenaSize.h <= 230 ? 24 : 34
+
   return (
     <div id="orbitArena" ref={arenaRef} className="orbit-arena">
+      <div
+        id="singularityStage"
+        ref={stageRef}
+        data-drop-target="main"
+        data-target-id={mainId}
+        data-drop-active={isMainDropActive ? 'true' : 'false'}
+        className={`singularity-stage${isMainDropActive ? ' drop-active' : ''}${isMainOpen ? ' is-selected' : ''}`}
+        role="button"
+        tabIndex={0}
+        aria-label={`主星球 ${mainStar?.name ?? '主星球'}，当前 ${mainCount} 项，点击展开或拖入归类`}
+        aria-pressed={isMainOpen}
+        style={{ transform: draggingItemId ? 'none' : tiltStyle }}
+        onClick={() => onSelectMain(mainId)}
+        onKeyDown={e => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            onSelectMain(mainId)
+          }
+        }}
+        onMouseMove={handleMainMouseMove}
+        onMouseLeave={handleMainMouseLeave}
+        onDragEnter={e => {
+          if (!isInternalDrag(e, draggingItemId)) return
+          e.preventDefault()
+          onDragEnterTarget(mainId, 'main')
+        }}
+        onDragOver={e => {
+          if (!isInternalDrag(e, draggingItemId)) return
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'move'
+          onDragEnterTarget(mainId, 'main')
+        }}
+        onDragLeave={e => {
+          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+          onDragLeaveTarget(mainId)
+        }}
+        onDrop={e => {
+          if (!isInternalDrag(e, draggingItemId)) return
+          e.preventDefault()
+          e.stopPropagation()
+          onDropOnTarget(mainId, 'main', readDraggedItemId(e))
+        }}
+      >
         <div
-          id="singularityStage"
-          ref={stageRef}
-          data-drop-target="main"
-          data-target-id={mainId}
-          data-drop-active={isMainDropActive ? 'true' : 'false'}
-          className={`singularity-stage${isMainDropActive ? ' drop-active' : ''}${isMainOpen ? ' is-selected' : ''}`}
-          role="button"
-          tabIndex={0}
-          aria-label={`主星球 ${mainStar?.name ?? '主星球'}，当前 ${mainCount} 项，点击展开或拖入归类`}
-          aria-pressed={isMainOpen}
-          style={{ transform: draggingItemId ? 'none' : tiltStyle }}
-          onClick={() => onSelectMain(mainId)}
-          onKeyDown={e => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault()
-              onSelectMain(mainId)
-            }
-          }}
-          onMouseMove={handleMainMouseMove}
-          onMouseLeave={handleMainMouseLeave}
-          onDragEnter={e => {
-            if (!isInternalDrag(e, draggingItemId)) return
-            e.preventDefault()
-            onDragEnterTarget(mainId, 'main')
-          }}
-          onDragOver={e => {
-            if (!isInternalDrag(e, draggingItemId)) return
-            e.preventDefault()
-            e.dataTransfer.dropEffect = 'move'
-            onDragEnterTarget(mainId, 'main')
-          }}
-          onDragLeave={e => {
-            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
-            onDragLeaveTarget(mainId)
-          }}
-          onDrop={e => {
-            if (!isInternalDrag(e, draggingItemId)) return
-            e.preventDefault()
-            e.stopPropagation()
-            onDropOnTarget(mainId, 'main', readDraggedItemId(e))
-          }}
+          className="singularity-halo"
+          style={{ background: isMainDropActive ? undefined : planetType.haloBg }}
+        />
+        <div
+          key={shockwaveTick}
+          id="burstShockwave"
+          className={`burst-shockwave${shockwaveTick > 0 ? ' fire' : ''}`}
+        />
+
+        {/* Volumetric Nebula Crystal Core */}
+        <div
+          className="nebula-planet-core"
+          style={
+            isMainDropActive
+              ? { background: planetType.coreBg }
+              : { background: planetType.coreBg, boxShadow: planetType.coreShadow }
+          }
         >
-          <div
-            className="singularity-halo"
-            style={{ background: isMainDropActive ? undefined : planetType.haloBg }}
-          />
-          <div
-            key={shockwaveTick}
-            id="burstShockwave"
-            className={`burst-shockwave${shockwaveTick > 0 ? ' fire' : ''}`}
-          />
-
-          {/* Volumetric Nebula Crystal Core */}
-          <div
-            className="nebula-planet-core"
-            style={
-              isMainDropActive
-                ? { background: planetType.coreBg }
-                : { background: planetType.coreBg, boxShadow: planetType.coreShadow }
-            }
-          >
-            <div className="plasma-swirl-a" />
-            <div className="plasma-swirl-b" />
-            <div className="planet-fresnel" />
-            <div className="core-planet-readout">
-              <span id="corePlanetMeta" className="core-planet-count">
-                {mainCount}
-              </span>
-              <span id="corePlanetTitle" className="core-planet-subtitle">
-                {isMainDropActive ? '松手归入主星' : '项文件'}
-              </span>
-            </div>
+          <div className="plasma-swirl-a" />
+          <div className="plasma-swirl-b" />
+          <div className="planet-fresnel" />
+          <div className="core-planet-readout">
+            <span id="corePlanetMeta" className="core-planet-count">
+              {mainCount}
+            </span>
+            <span id="corePlanetTitle" className="core-planet-subtitle">
+              {isMainDropActive ? '松手归入主星' : '项文件'}
+            </span>
           </div>
-
-          {/* Counter-rotating Astrolabe SVG Rings */}
-          <svg className="astrolabe-svg" viewBox="0 0 340 340" fill="none" aria-hidden="true">
-            <defs>
-              <linearGradient
-                id="astroRingGrad"
-                x1="20"
-                y1="50"
-                x2="320"
-                y2="290"
-                gradientUnits="userSpaceOnUse"
-              >
-                <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.85" />
-                <stop offset="50%" stopColor="#c084fc" stopOpacity="0.8" />
-                <stop offset="100%" stopColor="#f5d08a" stopOpacity="0.85" />
-              </linearGradient>
-            </defs>
-            <g className="astro-cw">
-              <circle
-                cx="170"
-                cy="170"
-                r="138"
-                stroke={isMainDropActive ? 'rgba(45, 212, 191, 0.72)' : 'rgba(125, 211, 252, 0.28)'}
-                strokeWidth={isMainDropActive ? '1.6' : '1'}
-                strokeDasharray="3 7"
-              />
-              <circle
-                cx="170"
-                cy="170"
-                r="152"
-                stroke="url(#astroRingGrad)"
-                strokeWidth={isMainDropActive ? '2.2' : '1.2'}
-                strokeDasharray="28 16 4 16"
-              />
-              <circle cx="170" cy="18" r="3" fill="#38bdf8" />
-              <circle cx="170" cy="322" r="3" fill="#c084fc" />
-              <circle cx="18" cy="170" r="2.8" fill="#2dd4bf" />
-              <circle cx="322" cy="170" r="2.8" fill="#f5d08a" />
-            </g>
-            <g className="astro-ccw">
-              <circle
-                cx="170"
-                cy="170"
-                r="112"
-                stroke={isMainDropActive ? 'rgba(56, 189, 248, 0.72)' : 'rgba(192, 132, 252, 0.35)'}
-                strokeWidth={isMainDropActive ? '1.9' : '1.3'}
-                strokeDasharray="12 8"
-              />
-              <path
-                d="M170 48V58M170 282V292M48 170H58M282 170H292"
-                stroke={isMainDropActive ? '#5eead4' : '#7dd3fc'}
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
-            </g>
-          </svg>
         </div>
 
-        {/* Orbiting Star-Emblem Satellites Layer */}
-        <div id="satellitesLayer" className="satellites-layer">
-          {satSpecs.map(spec => {
-            const satId = spec.sat.id
-            const satCount = counts.get(satId) ?? 0
-            const isOpen = openDrawerTarget?.type === 'sat' && openDrawerTarget.id === satId
-            const isDropActive = Boolean(draggingItemId && dragOverTargetId === satId)
-            const angle = anglesRef.current.get(satId) ?? spec.initialAngle
-            const rad = (angle * Math.PI) / 180
-            const { rx, ry } = computeEllipticalOrbitRadii(
-              spec.orbitRadius,
-              arenaSize.w,
-              arenaSize.h,
-            )
-            const initLeft = arenaSize.w / 2 + Math.cos(rad) * rx
-            const initTop = arenaSize.h / 2 + Math.sin(rad) * ry
-
-            return (
-              <button
-                key={satId}
-                id={`sat-node-${satId}`}
-                ref={el => {
-                  if (el) satDomRefs.current.set(satId, el)
-                  else satDomRefs.current.delete(satId)
-                }}
-                type="button"
-                data-drop-target="satellite"
-                data-target-id={satId}
-                data-drop-active={isDropActive ? 'true' : 'false'}
-                className={`satellite-orb${isOpen ? ' is-selected' : ''}${isDropActive ? ' drop-active' : ''}`}
-                title={`${spec.sat.name} · ${spec.track.name} · ${satCount} 项（点击展开 / 拖入归类）`}
-                aria-label={`卫星 ${spec.sat.name}，${satCount} 项，点击展开或拖入归类`}
-                aria-pressed={isOpen}
-                style={{
-                  left: `${initLeft}px`,
-                  top: `${initTop}px`,
-                  transform: 'translate(-50%, -50%)',
-                }}
-                onMouseEnter={() => setHoveredSatId(satId)}
-                onMouseLeave={() => setHoveredSatId(prev => (prev === satId ? null : prev))}
-                onFocus={() => setHoveredSatId(satId)}
-                onBlur={() => setHoveredSatId(prev => (prev === satId ? null : prev))}
-                onClick={e => {
-                  e.stopPropagation()
-                  onSelectSatellite(satId)
-                }}
-                onDragEnter={e => {
-                  if (!isInternalDrag(e, draggingItemId)) return
-                  e.preventDefault()
-                  onDragEnterTarget(satId, 'satellite')
-                }}
-                onDragOver={e => {
-                  if (!isInternalDrag(e, draggingItemId)) return
-                  e.preventDefault()
-                  e.dataTransfer.dropEffect = 'move'
-                  onDragEnterTarget(satId, 'satellite')
-                }}
-                onDragLeave={e => {
-                  if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
-                  onDragLeaveTarget(satId)
-                }}
-                onDrop={e => {
-                  if (!isInternalDrag(e, draggingItemId)) return
-                  e.preventDefault()
-                  e.stopPropagation()
-                  onDropOnTarget(satId, 'satellite', readDraggedItemId(e))
-                }}
-              >
-                {isDropActive && (
-                  <span
-                    className="sat-drop-ring"
-                    style={{ borderColor: spec.palette.hex, boxShadow: `0 0 18px ${spec.palette.ring}` }}
-                    aria-hidden="true"
-                  />
-                )}
-                <StarEmblem
-                  satType={spec.satType}
-                  color={spec.color}
-                  sizePx={34}
-                  highlighted={isOpen || isDropActive}
-                  name={spec.sat.name}
-                  count={satCount}
-                  pinned={Boolean(spec.sat.pinned)}
-                />
-              </button>
-            )
-          })}
-        </div>
+        {/* Counter-rotating Astrolabe SVG Rings */}
+        <svg className="astrolabe-svg" viewBox="0 0 340 340" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient
+              id="astroRingGrad"
+              x1="20"
+              y1="50"
+              x2="320"
+              y2="290"
+              gradientUnits="userSpaceOnUse"
+            >
+              <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.85" />
+              <stop offset="50%" stopColor="#c084fc" stopOpacity="0.8" />
+              <stop offset="100%" stopColor="#f5d08a" stopOpacity="0.85" />
+            </linearGradient>
+          </defs>
+          <g className="astro-cw">
+            <circle
+              cx="170"
+              cy="170"
+              r="138"
+              stroke={isMainDropActive ? 'rgba(45, 212, 191, 0.72)' : 'rgba(125, 211, 252, 0.28)'}
+              strokeWidth={isMainDropActive ? '1.6' : '1'}
+              strokeDasharray="3 7"
+            />
+            <circle
+              cx="170"
+              cy="170"
+              r="152"
+              stroke="url(#astroRingGrad)"
+              strokeWidth={isMainDropActive ? '2.2' : '1.2'}
+              strokeDasharray="28 16 4 16"
+            />
+            <circle cx="170" cy="18" r="3" fill="#38bdf8" />
+            <circle cx="170" cy="322" r="3" fill="#c084fc" />
+            <circle cx="18" cy="170" r="2.8" fill="#2dd4bf" />
+            <circle cx="322" cy="170" r="2.8" fill="#f5d08a" />
+          </g>
+          <g className="astro-ccw">
+            <circle
+              cx="170"
+              cy="170"
+              r="112"
+              stroke={isMainDropActive ? 'rgba(56, 189, 248, 0.72)' : 'rgba(192, 132, 252, 0.35)'}
+              strokeWidth={isMainDropActive ? '1.9' : '1.3'}
+              strokeDasharray="12 8"
+            />
+            <path
+              d="M170 48V58M170 282V292M48 170H58M282 170H292"
+              stroke={isMainDropActive ? '#5eead4' : '#7dd3fc'}
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+          </g>
+        </svg>
       </div>
+
+      {/* Orbiting Star-Emblem Satellites Layer */}
+      <div id="satellitesLayer" className="satellites-layer">
+        {satSpecs.map(spec => {
+          const satId = spec.sat.id
+          const satCount = counts.get(satId) ?? 0
+          const isOpen = openDrawerTarget?.type === 'sat' && openDrawerTarget.id === satId
+          const isDropActive = Boolean(draggingItemId && dragOverTargetId === satId)
+          const angle = anglesRef.current.get(satId) ?? spec.initialAngle
+          const rad = (angle * Math.PI) / 180
+          const { rx, ry } = computeEllipticalOrbitRadii(
+            spec.orbitRadius,
+            arenaSize.w,
+            arenaSize.h,
+          )
+          const initLeft = arenaSize.w / 2 + Math.cos(rad) * rx
+          const initTop = arenaSize.h / 2 + Math.sin(rad) * ry
+
+          return (
+            <button
+              key={satId}
+              id={`sat-node-${satId}`}
+              ref={el => {
+                if (el) satDomRefs.current.set(satId, el)
+                else satDomRefs.current.delete(satId)
+              }}
+              type="button"
+              data-drop-target="satellite"
+              data-target-id={satId}
+              data-drop-active={isDropActive ? 'true' : 'false'}
+              className={`satellite-orb${isOpen ? ' is-selected' : ''}${isDropActive ? ' drop-active' : ''}`}
+              title={`${spec.sat.name} · ${spec.track.name} · ${satCount} 项（点击展开 / 拖入归类）`}
+              aria-label={`卫星 ${spec.sat.name}，${satCount} 项，点击展开或拖入归类`}
+              aria-pressed={isOpen}
+              style={{
+                left: `${initLeft}px`,
+                top: `${initTop}px`,
+                transform: 'translate(-50%, -50%)',
+              }}
+              onMouseEnter={() => setHoveredSatId(satId)}
+              onMouseLeave={() => setHoveredSatId(prev => (prev === satId ? null : prev))}
+              onFocus={() => setHoveredSatId(satId)}
+              onBlur={() => setHoveredSatId(prev => (prev === satId ? null : prev))}
+              onClick={e => {
+                e.stopPropagation()
+                onSelectSatellite(satId)
+              }}
+              onDragEnter={e => {
+                if (!isInternalDrag(e, draggingItemId)) return
+                e.preventDefault()
+                onDragEnterTarget(satId, 'satellite')
+              }}
+              onDragOver={e => {
+                if (!isInternalDrag(e, draggingItemId)) return
+                e.preventDefault()
+                e.dataTransfer.dropEffect = 'move'
+                onDragEnterTarget(satId, 'satellite')
+              }}
+              onDragLeave={e => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+                onDragLeaveTarget(satId)
+              }}
+              onDrop={e => {
+                if (!isInternalDrag(e, draggingItemId)) return
+                e.preventDefault()
+                e.stopPropagation()
+                onDropOnTarget(satId, 'satellite', readDraggedItemId(e))
+              }}
+            >
+              {isDropActive && (
+                <span
+                  className="sat-drop-ring"
+                  style={{ borderColor: spec.palette.hex, boxShadow: `0 0 18px ${spec.palette.ring}` }}
+                  aria-hidden="true"
+                />
+              )}
+              <StarEmblem
+                satType={spec.satType}
+                color={spec.color}
+                sizePx={satIconSize}
+                highlighted={isOpen || isDropActive}
+                name={spec.sat.name}
+                count={satCount}
+                pinned={Boolean(spec.sat.pinned)}
+              />
+            </button>
+          )
+        })}
+      </div>
+    </div>
   )
 }
