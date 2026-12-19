@@ -9,31 +9,38 @@ const rootDir = path.resolve(__dirname, '..')
 const previewPath = path.join(rootDir, 'preview', 'preview.html')
 const distHtmlPath = path.join(rootDir, 'dist', 'index.html')
 
-test('REG-M1-03: preview/preview.html is self-contained and synced with multi-orbit deep-space implementation', () => {
+test('REG-M1-03: preview/preview.html is self-contained, strictly offline, and synced with panoramic bridge rework', () => {
   assert.ok(existsSync(previewPath), 'preview/preview.html must exist')
   const html = readFileSync(previewPath, 'utf8')
 
-  // Self-contained offline guarantees: CSP, embedded favicon, no external asset links
+  // Self-contained offline guarantees: CSP, embedded favicon, zero external CDN or asset links
   assert.match(html, /Content-Security-Policy/i)
   assert.match(html, /href="data:image\/x-icon;base64,[A-Za-z0-9+/=]+"/)
   assert.doesNotMatch(html, /(?:src|href)="\.\/assets\//)
   assert.doesNotMatch(html, /<script[^>]+src="/i)
   assert.doesNotMatch(html, /<link[^>]+rel="stylesheet"/i)
+  assert.doesNotMatch(html, /https?:\/\/cdn\.tailwindcss\.com/i)
+  assert.doesNotMatch(html, /https?:\/\/unpkg\.com/i)
+  assert.doesNotMatch(html, /https?:\/\/fonts\.googleapis\.com/i)
 
-  // Must reflect the new multi-orbit + deep-space planet + pause lifecycle + responsive CSS
-  assert.ok(html.includes('orbit-track'), 'preview must include multi-orbit tracks')
-  assert.ok(html.includes('planet-rig'), 'preview must include deep-space planet rig')
-  assert.ok(html.includes('star-ring'), 'preview must include central star ring')
-  assert.ok(html.includes('terminator'), 'preview must include 3D day/night terminator')
+  // Panoramic deep-space bridge visual rework landmarks
+  assert.ok(html.includes('win11-titlebar'), 'preview must include 34px Win11 dark frosted titlebar')
+  assert.ok(html.includes('nav-rail'), 'preview must include left compact navigation rail')
+  assert.ok(html.includes('top-telemetry-pill'), 'preview must include top floating telemetry & search capsule')
+  assert.ok(html.includes('singularity-stage'), 'preview must include central nebula planet stage')
+  assert.ok(html.includes('nebula-planet-core'), 'preview must include volumetric nebula planet core')
+  assert.ok(html.includes('plasma-swirl-a'), 'preview must include plasma swirl layers')
+  assert.ok(html.includes('astrolabe-svg'), 'preview must include counter-rotating astrolabe SVG')
+  assert.ok(html.includes('satellite-orb'), 'preview must include orbiting star-emblem satellites')
+  assert.ok(html.includes('command-dock'), 'preview must include bottom obsidian glass command dock')
+  assert.ok(html.includes('staging-bay'), 'preview must include right floating glass staging bay')
+  assert.ok(html.includes('orbit-drawer'), 'preview must include main/satellite content drawer')
+
+  // Lifecycle, responsive, and WebView2 drag-and-drop compliance
   assert.ok(html.includes('visibilitychange'), 'preview must include visibility pause listener')
   assert.ok(html.includes('pagehide'), 'preview must include pagehide pause listener')
+  assert.ok(html.includes('application/x-universe-item'), 'preview must use custom MIME for internal drag')
   assert.ok(html.includes('max-width:680px') || html.includes('max-width: 680px'), 'preview must include <=680px responsive rules')
-
-  // Must reflect M2 features (multi-star switcher, search palette, missing external badge, config panel)
-  assert.ok(html.includes('star-switcher'), 'preview must include M2 multi-star switcher')
-  assert.ok(html.includes('palette-card'), 'preview must include M2 offline pinyin search palette')
-  assert.ok(html.includes('missing-badge'), 'preview must include M2 missing external item badge')
-  assert.ok(html.includes('config-panel'), 'preview must include M2 planet config panel')
 
   // Must not contain the obsolete single-ring preview CSS
   assert.ok(!html.includes('border:1px solid #81d9ff38'), 'preview must not contain stale single-ring CSS')

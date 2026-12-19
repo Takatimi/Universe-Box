@@ -1,30 +1,45 @@
-﻿import { useEffect, useMemo, useState } from 'react'
+﻿import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { create } from 'zustand'
 import {
-  AlertTriangle,
   ArrowUpRight,
-  ChevronDown,
   File,
-  FilePlus,
   Folder,
-  FolderPlus,
-  Inbox,
-  Orbit as Logo,
+  Globe,
+  Link2,
+  Orbit as OrbitIcon,
+  Pause,
   Pin,
-  PinOff,
+  Play,
   Plus,
-  RefreshCw,
-  Search,
-  SlidersHorizontal,
-  Trash2,
+  Sparkles,
+  Undo2,
 } from 'lucide-react'
-import { Orbit } from './Orbit'
-import { PlanetConfigPanel } from './PlanetConfigPanel'
-import { SearchPalette } from './SearchPalette'
-import * as mock from './mock'
+import { BridgeModal, type BridgeModalMode } from './BridgeModal'
+import {
+  encodeSatelliteTheme,
+  getPlanetVisualType,
+  type PlanetVisualTypeId,
+  type SatColorId,
+  type SatEmblemTypeId,
+} from './bridgeTheme'
+import {
+  cancelOrEndDrag,
+  enterDragTarget,
+  executeDropClassify,
+  INITIAL_DRAG_STATE,
+  isOrbitMotionActive,
+  leaveDragTarget,
+  planAutoOrganize,
+  popRollbackBatch,
+  pushRollbackBatch,
+  startDragItem,
+  type DragClassifyState,
+  type RollbackBatch,
+  type StagingFilter,
+} from './dragClassify'
 import { connectHost } from './host'
-import { createSession } from './session'
+import * as mock from './mock'
 import type {
   DesktopItem,
   PickMode,
@@ -34,9 +49,12 @@ import type {
   TargetRole,
   Workspace,
 } from './native/types'
-import { matchesPinyinQuery } from './pinyinSearch'
+import { OrbitDrawer } from './OrbitDrawer'
+import { OrbitStage, type OpenDrawerTarget } from './OrbitStage'
+import { createSession } from './session'
+import { StagingBay } from './StagingBay'
+import { TelemetrySearchBar } from './TelemetrySearchBar'
 import {
-  getActiveSystemTargets,
   getMainStars,
   getSatellitesForMain,
   resolveActiveMainId,
@@ -63,22 +81,34 @@ type Adapter = {
 
 const adapters = import.meta.glob<Adapter>('./native/index.ts', { eager: true })
 
+type ToastMessage = {
+  id: number
+  text: string
+  tone: 'info' | 'error'
+}
+
 type State = {
   data?: Workspace
   activeMainId: string | null
-  selected: string | null
-  dragging?: string
-  visible: boolean
-  query: string
-  paletteOpen: boolean
-  configOpen: boolean
-  createRole: TargetRole | null
-  notice?: string
+  openDrawerTarget: OpenDrawerTarget
+  desktopFilter: StagingFilter
+  userMotionEnabled: boolean
+  windowVisible: boolean
+  isMaximized: boolean
+  drag: DragClassifyState
+  modalMode: BridgeModalMode
+  rollbackStack: RollbackBatch[]
+  shockwaveTick: number
+  toast: ToastMessage | null
   error?: string
 }
 
 const root = createRoot(document.getElementById('root')!)
-root.render(<p role="status">正在等待桌面连接…</p>)
+root.render(
+  <div className="boot-screen" role="status">
+    正在等待桌面连接…
+  </div>,
+)
 let disconnect: (() => void) | undefined
 
 const unsubscribe = connectHost(window, demo => {
@@ -87,12 +117,20 @@ const unsubscribe = connectHost(window, demo => {
     disconnect = mount(mock, true)
     return
   }
-  root.render(<p role="status">正在连接桌面…</p>)
+  root.render(
+    <div className="boot-screen" role="status">
+      正在连接桌面…
+    </div>,
+  )
   try {
     const api = adapters['./native/index.ts']
     disconnect = mount(api, false)
   } catch {
-    root.render(<p role="alert">桌面适配层未就绪，请检查应用构建。</p>)
+    root.render(
+      <div className="boot-screen" role="alert">
+        桌面适配层未就绪，请检查应用构建。
+      </div>,
+    )
   }
 })
 
@@ -109,6 +147,10 @@ function formatError(reason: unknown): string {
     if (code === 'UNSUPPORTED_FILE') return '不支持该文件类型或路径（仅限本地常规文件/文件夹）'
     if (code === 'TARGET_PROTECTED') return '至少需要保留一个主星球，无法删除'
     if (code === 'TARGET_LIMIT_EXCEEDED') return '星球数量已达上限（64 个）'
+    if (code === 'ITEM_NOT_FOUND') return '项目已变更或失效，请刷新后重试'
+    if (code === 'TARGET_NOT_FOUND') return '目标星球或卫星不存在，请刷新'
+    if (code === 'IO_ERROR') return '归类数据持久化失败，已保留原状态'
+    if (code === 'ACCESS_DENIED') return '权限不足，操作未能完成'
     if ('message' in reason && typeof (reason as { message?: unknown }).message === 'string') {
       return (reason as { message: string }).message
     }
@@ -116,52 +158,44 @@ function formatError(reason: unknown): string {
   return '操作失败，请重试'
 }
 
-function sourceLabel(source: DesktopItem['source']): string {
-  if (source === 'external') return '外部引用'
-  return source === 'user' ? '个人桌面' : '公共桌面'
-}
-
 function mount(api: Adapter, demo: boolean) {
+  let toastSeq = 0
+  let toastTimer: ReturnType<typeof setTimeout> | undefined
+
   const useStore = create<State>(() => ({
     activeMainId: null,
-    selected: null,
-    visible: demo,
-    query: '',
-    paletteOpen: false,
-    configOpen: false,
-    createRole: null,
+    openDrawerTarget: null,
+    desktopFilter: 'all',
+    userMotionEnabled: true,
+    windowVisible: demo,
+    isMaximized: !demo,
+    drag: INITIAL_DRAG_STATE,
+    modalMode: null,
+    rollbackStack: [],
+    shockwaveTick: 0,
+    toast: null,
   }))
   const set = useStore.setState
 
-  function select(selected: string | null) {
-    const data = useStore.getState().data
-    const nextMain =
-      selected && data
-        ? resolveMainIdForTarget(data.targets, selected) ?? useStore.getState().activeMainId
-        : useStore.getState().activeMainId
-    set({
-      selected,
-      activeMainId: nextMain,
-      query: '',
-      configOpen: false,
-      createRole: null,
-      notice: undefined,
-    })
+  function showToast(text: string, tone: 'info' | 'error' = 'info') {
+    const id = ++toastSeq
+    set({ toast: { id, text, tone } })
+    if (toastTimer) clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => {
+      if (useStore.getState().toast?.id === id) {
+        set({ toast: null })
+      }
+    }, tone === 'error' ? 3600 : 2400)
   }
 
-  function switchMain(mainId: string) {
-    set({
-      activeMainId: mainId,
-      selected: mainId,
-      query: '',
-      configOpen: false,
-      createRole: null,
-      notice: undefined,
-    })
+  function triggerShockwave() {
+    set(s => ({ shockwaveTick: s.shockwaveTick + 1 }))
   }
 
   function fail(reason: unknown) {
-    set({ error: formatError(reason), notice: undefined })
+    const msg = formatError(reason)
+    set({ error: msg })
+    showToast(msg, 'error')
   }
 
   const session = createSession<Workspace>(
@@ -170,175 +204,364 @@ function mount(api: Adapter, demo: boolean) {
     data => {
       const state = useStore.getState()
       const nextMainId = resolveActiveMainId(data.targets, state.activeMainId)
-      const nextSelected = data.targets.some(t => t.id === state.selected) ? state.selected : null
+      const drawerStillValid =
+        state.openDrawerTarget !== null &&
+        data.targets.some(t => t.id === state.openDrawerTarget?.id)
       set({
         data,
         error: undefined,
         activeMainId: nextMainId,
-        selected: nextSelected,
-        configOpen: nextSelected ? state.configOpen : false,
+        openDrawerTarget: drawerStillValid ? state.openDrawerTarget : null,
       })
     },
-    visible => set({ visible }),
+    visible => set({ windowVisible: visible }),
     fail,
   )
 
-  function runMutation(op: () => Promise<Workspace>, successNotice?: string) {
-    set({ error: undefined, notice: undefined })
-    void session.update(async () => {
+  function runMutation(op: () => Promise<Workspace>, successToast?: string, fireShockwave = false) {
+    set({ error: undefined })
+    return session.update(async () => {
       const next = await op()
-      if (successNotice) set({ notice: successNotice })
+      if (fireShockwave) triggerShockwave()
+      if (successToast) showToast(successToast, 'info')
       return next
     })
   }
 
-  function assign(id: string, target: string | null) {
-    set({ dragging: undefined, notice: undefined })
-    runMutation(() => api.assignItem(id, target))
+  function assign(itemId: string, targetId: string | null, customToast?: string, fireShockwave = false) {
+    const state = useStore.getState()
+    const item = state.data?.items.find(i => i.id === itemId)
+    const target = targetId ? state.data?.targets.find(t => t.id === targetId) : null
+    const defaultMsg =
+      customToast ??
+      (targetId === null
+        ? `已将「${item?.name ?? '项目'}」移回桌面待整理区`
+        : target && resolveTargetRole(target) === 'main'
+          ? `已将「${item?.name ?? '项目'}」归入主星球`
+          : `已将「${item?.name ?? '项目'}」归入卫星「${target?.name ?? ''}」`)
+    void runMutation(
+      () => api.assignItem(itemId, targetId),
+      defaultMsg,
+      fireShockwave || Boolean(target && resolveTargetRole(target) === 'main'),
+    )
+  }
+
+  function handleDropOnTarget(
+    targetId: string,
+    kind: 'main' | 'satellite',
+    transferredId: string | null,
+  ) {
+    const state = useStore.getState()
+    const itemId = transferredId || state.drag.draggingItemId
+    // Always clear drag & highlight immediately so motion resumes & no stale highlight remains
+    set({ drag: cancelOrEndDrag() })
+    if (!itemId) return
+
+    const item = state.data?.items.find(i => i.id === itemId)
+    const target = state.data?.targets.find(t => t.id === targetId)
+    const targetName = target?.name ?? (kind === 'main' ? '主星球' : '卫星')
+
+    void session.update(async () => {
+      const outcome = await executeDropClassify({
+        itemId,
+        targetId,
+        assignItem: api.assignItem,
+      })
+      if (outcome.status === 'ignored') {
+        const current = useStore.getState().data
+        if (current) return current
+        return api.getWorkspace()
+      }
+      if (outcome.status === 'failed') {
+        throw outcome.error
+      }
+      if (kind === 'main') triggerShockwave()
+      showToast(
+        kind === 'main'
+          ? `已将「${item?.name ?? '项目'}」归入主星球`
+          : `已将「${item?.name ?? '项目'}」归入卫星「${targetName}」`,
+        'info',
+      )
+      return outcome.workspace
+    })
   }
 
   function launch(item: DesktopItem) {
     if (item.missing) {
-      set({
-        error: undefined,
-        notice: `外部原件已失联：${item.name}，可点击右侧按钮移除引用`,
-      })
+      showToast(`外部原件已失联：${item.name}，可点击移除按钮清理引用`, 'error')
       return
     }
     api
       .launchItem(item.id)
-      .then(() =>
-        set({
-          error: undefined,
-          notice: demo ? '模拟启动 · ' + item.name : '已请求打开 · ' + item.name,
-        }),
-      )
+      .then(() => {
+        triggerShockwave()
+        showToast(demo ? `正在极速启动：${item.name}` : `已请求启动：${item.name}`, 'info')
+      })
       .catch(fail)
   }
 
-  function createNewTarget(name: string, role: TargetRole) {
+  function createPlanet(name: string, planetType: PlanetVisualTypeId) {
     if (!api.createTarget) {
-      fail(new Error('当前宿主版本暂不支持自定义星球'))
+      fail(new Error('当前宿主版本暂不支持新建星球'))
       return
     }
-    const parentId = role === 'satellite' ? useStore.getState().activeMainId : null
-    runMutation(
+    void runMutation(
       async () => {
         const prevIds = new Set((useStore.getState().data?.targets ?? []).map(t => t.id))
-        const next = await api.createTarget!(name, role, parentId)
+        let next = await api.createTarget!(name, 'main', null)
         const created = next.targets.find(t => !prevIds.has(t.id))
         if (created) {
-          if (role === 'main') {
-            set({ activeMainId: created.id, selected: created.id, createRole: null })
-          } else {
-            set({ selected: created.id, createRole: null })
+          if (api.updateTarget) {
+            next = await api.updateTarget(created.id, { planetTheme: planetType })
           }
-        } else {
-          set({ createRole: null })
+          set({ activeMainId: created.id, openDrawerTarget: null })
         }
         return next
       },
-      role === 'main' ? `已新建主星球 · ${name.trim()}` : `已新建卫星 · ${name.trim()}`,
+      `已创建星球「${name.trim()}」`,
+      true,
     )
   }
 
-  function updateExistingTarget(targetId: string, patch: TargetPatch) {
+  function createSatellite(
+    name: string,
+    orbitIndex: number,
+    satType: SatEmblemTypeId,
+    color: SatColorId,
+  ) {
+    if (!api.createTarget) {
+      fail(new Error('当前宿主版本暂不支持添加卫星'))
+      return
+    }
+    const parentId = useStore.getState().activeMainId
+    void runMutation(
+      async () => {
+        const prevIds = new Set((useStore.getState().data?.targets ?? []).map(t => t.id))
+        let next = await api.createTarget!(name, 'satellite', parentId)
+        const created = next.targets.find(t => !prevIds.has(t.id))
+        if (created) {
+          if (api.updateTarget) {
+            next = await api.updateTarget(created.id, {
+              orbitIndex,
+              planetTheme: encodeSatelliteTheme(satType, color),
+            })
+          }
+          set({ openDrawerTarget: { type: 'sat', id: created.id } })
+        }
+        return next
+      },
+      `已部署卫星「${name.trim()}」`,
+    )
+  }
+
+  function updateTarget(targetId: string, patch: TargetPatch) {
     if (!api.updateTarget) {
       fail(new Error('当前宿主版本暂不支持修改星球配置'))
       return
     }
-    runMutation(() => api.updateTarget!(targetId, patch), '已保存星球配置')
+    void runMutation(() => api.updateTarget!(targetId, patch), '已保存星轨与外观配置', true)
   }
 
-  function deleteExistingTarget(targetId: string, reassignToTargetId: string | null) {
+  function deleteTarget(targetId: string, reassignToTargetId: string | null) {
     if (!api.deleteTarget) {
       fail(new Error('当前宿主版本暂不支持删除星球'))
       return
     }
-    runMutation(() => api.deleteTarget!(targetId, reassignToTargetId), '已删除星球并迁移关联条目')
+    void runMutation(
+      () => api.deleteTarget!(targetId, reassignToTargetId),
+      '已删除轨道并迁移关联项目',
+    )
   }
 
-  function reorderSiblingTargets(orderedIds: string[]) {
+  function reorderTargets(orderedIds: string[]) {
     if (!api.reorderTargets) {
       fail(new Error('当前宿主版本暂不支持排序'))
       return
     }
-    runMutation(() => api.reorderTargets!(orderedIds), '已更新同层排序')
+    void runMutation(() => api.reorderTargets!(orderedIds), '已更新星系排序')
   }
 
-  function togglePin(kind: PinKind, id: string, nextPinned: boolean) {
+  function togglePin(kind: PinKind, id: string, nextPinned: boolean, label?: string) {
     if (!api.setPinned) {
       fail(new Error('当前宿主版本暂不支持置顶'))
       return
     }
-    runMutation(
-      () => api.setPinned!(kind, id, nextPinned),
-      nextPinned ? '已置顶' : '已取消置顶',
-    )
+    const msg =
+      kind === 'item'
+        ? nextPinned
+          ? `已置顶「${label ?? '项目'}」至底部指挥坞`
+          : `已取消置顶「${label ?? '项目'}」`
+        : nextPinned
+          ? `已置顶「${label ?? '星球'}」`
+          : `已取消置顶「${label ?? '星球'}」`
+    void runMutation(() => api.setPinned!(kind, id, nextPinned), msg)
   }
 
   function pickExternal(targetId: string | null, mode: PickMode) {
     if (!api.pickExternalItems) {
-      fail(new Error('当前宿主版本暂不支持添加外部引用'))
+      fail(new Error('当前宿主版本暂不支持挂载外部快捷方式'))
       return
     }
-    runMutation(
+    void runMutation(
       () => api.pickExternalItems!(targetId, mode),
-      mode === 'folder' ? '已同步外部文件夹引用' : '已同步外部文件引用',
+      mode === 'folder'
+        ? '已建立外部文件夹快捷方式（原件未移动）'
+        : '已建立外部文件快捷方式（原件未移动）',
+      true,
     )
   }
 
   function removeExternal(item: DesktopItem) {
     if (!api.removeExternalItem) {
-      fail(new Error('当前宿主版本暂不支持移除外部引用'))
+      fail(new Error('当前宿主版本暂不支持移除外部快捷方式'))
       return
     }
-    runMutation(
+    void runMutation(
       () => api.removeExternalItem!(item.id),
-      `已移除外部引用 · ${item.name}（未修改磁盘原件）`,
+      `已移除外部快捷方式「${item.name}」（原文件未受影响）`,
     )
+  }
+
+  function handleAutoOrganize() {
+    const state = useStore.getState()
+    const data = state.data
+    if (!data) return
+    const resolvedMainId = resolveActiveMainId(data.targets, state.activeMainId)
+    const activeMain = data.targets.find(t => t.id === resolvedMainId)
+    const activeSatellites = resolvedMainId
+      ? getSatellitesForMain(data.targets, resolvedMainId)
+      : []
+    const plan = planAutoOrganize(data.items, activeMain, activeSatellites)
+    if (plan.length === 0) {
+      showToast('桌面待整理区已清空', 'info')
+      return
+    }
+
+    void session.update(async () => {
+      let latest = data
+      const applied: Array<{ itemId: string; prevTargetId: string | null }> = []
+      try {
+        for (const step of plan) {
+          latest = await api.assignItem(step.itemId, step.nextTargetId)
+          applied.push({ itemId: step.itemId, prevTargetId: step.prevTargetId })
+        }
+      } catch (err) {
+        if (applied.length > 0) {
+          set(s => ({
+            data: latest,
+            rollbackStack: pushRollbackBatch(s.rollbackStack, applied),
+          }))
+        }
+        throw err
+      }
+      set(s => ({
+        rollbackStack: pushRollbackBatch(s.rollbackStack, applied),
+      }))
+      triggerShockwave()
+      showToast(`一键整理完成：已归类 ${applied.length} 项，已保留可回退快照`, 'info')
+      return latest
+    })
+  }
+
+  function handleRollback() {
+    const state = useStore.getState()
+    const { batch, rest } = popRollbackBatch(state.rollbackStack)
+    if (!batch || !state.data) return
+
+    void session.update(async () => {
+      let latest = useStore.getState().data ?? state.data!
+      const validIds = new Set(latest.items.map(i => i.id))
+      for (const entry of batch) {
+        if (!validIds.has(entry.itemId)) continue
+        latest = await api.assignItem(entry.itemId, entry.prevTargetId)
+      }
+      set({ rollbackStack: rest, openDrawerTarget: null })
+      showToast('已完整回退至整理前状态', 'info')
+      return latest
+    })
   }
 
   function App() {
     const {
       data,
       activeMainId,
-      selected,
-      dragging,
-      visible,
-      query,
-      paletteOpen,
-      configOpen,
-      createRole,
-      notice,
+      openDrawerTarget,
+      desktopFilter,
+      userMotionEnabled,
+      windowVisible,
+      isMaximized,
+      drag,
+      modalMode,
+      rollbackStack,
+      shockwaveTick,
+      toast,
       error,
     } = useStore()
 
-    const [draftName, setDraftName] = useState('')
+    const bridgeWrapRef = useRef<HTMLElement>(null)
+    const canvasRef = useRef<HTMLCanvasElement>(null)
+    const searchInputRef = useRef<HTMLInputElement>(null)
+    const [reducedMotion, setReducedMotion] = useState(false)
 
+    // Watch prefers-reduced-motion
+    useEffect(() => {
+      if (typeof window.matchMedia !== 'function') return
+      const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+      setReducedMotion(mq.matches)
+      const onChange = () => setReducedMotion(mq.matches)
+      mq.addEventListener('change', onChange)
+      return () => mq.removeEventListener('change', onChange)
+    }, [])
+
+    // Sync body class for maximized mode
+    useEffect(() => {
+      document.body.classList.toggle('is-maximized-body', isMaximized)
+      return () => document.body.classList.remove('is-maximized-body')
+    }, [isMaximized])
+
+    // Watch browser visibilitychange / blur / focus for low-CPU pausing
+    useEffect(() => {
+      if (!demo) return
+      const syncVis = () => {
+        set({ windowVisible: !document.hidden })
+      }
+      document.addEventListener('visibilitychange', syncVis)
+      return () => document.removeEventListener('visibilitychange', syncVis)
+    }, [])
+
+    // Global keyboard shortcuts: Ctrl+K / '/' focuses telemetry search; Escape cancels drag or closes modal/drawer
     useEffect(() => {
       function onKeyDown(e: KeyboardEvent) {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
           e.preventDefault()
-          set(s => ({ paletteOpen: !s.paletteOpen }))
+          searchInputRef.current?.focus()
+          searchInputRef.current?.select()
           return
         }
-        if (e.key === 'Escape' && useStore.getState().paletteOpen) {
-          e.preventDefault()
-          set({ paletteOpen: false })
-          return
+        if (e.key === 'Escape') {
+          const st = useStore.getState()
+          if (st.drag.draggingItemId) {
+            e.preventDefault()
+            // Strict requirement: cancelling drag NEVER calls assignItem(itemId, null)
+            set({ drag: cancelOrEndDrag() })
+            return
+          }
+          if (st.modalMode) {
+            e.preventDefault()
+            set({ modalMode: null })
+            return
+          }
+          if (st.openDrawerTarget) {
+            e.preventDefault()
+            set({ openDrawerTarget: null })
+            return
+          }
         }
-        if (
-          e.key === '/' &&
-          !e.ctrlKey &&
-          !e.metaKey &&
-          !e.altKey &&
-          !useStore.getState().paletteOpen
-        ) {
+        if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
           const tag = (e.target as HTMLElement | null)?.tagName
           if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
             e.preventDefault()
-            set({ paletteOpen: true })
+            searchInputRef.current?.focus()
           }
         }
       }
@@ -354,386 +577,556 @@ function mount(api: Adapter, demo: boolean) {
       () => resolveActiveMainId(targets, activeMainId),
       [targets, activeMainId],
     )
-    const activeSystemTargets = useMemo(
-      () => getActiveSystemTargets(targets, resolvedMainId),
-      [targets, resolvedMainId],
+    const activeMain = useMemo(
+      () => mainStars.find(m => m.id === resolvedMainId) ?? mainStars[0],
+      [mainStars, resolvedMainId],
+    )
+    const activeSatellites = useMemo(
+      () => (activeMain ? getSatellitesForMain(targets, activeMain.id) : []),
+      [targets, activeMain],
     )
 
     const counts = useMemo(() => {
       const map = new Map<string | null, number>()
-      for (const { targetId } of items) map.set(targetId, (map.get(targetId) ?? 0) + 1)
+      for (const { targetId } of items) {
+        map.set(targetId, (map.get(targetId) ?? 0) + 1)
+      }
       return map
     }, [items])
 
-    const selectedTarget = useMemo(
-      () => targets.find(t => t.id === selected) ?? null,
-      [targets, selected],
-    )
+    const activeSystemIds = useMemo(() => {
+      const ids = new Set<string>()
+      if (activeMain) ids.add(activeMain.id)
+      for (const sat of activeSatellites) ids.add(sat.id)
+      return ids
+    }, [activeMain, activeSatellites])
 
-    const selectedSiblings = useMemo(() => {
-      if (!selectedTarget) return []
-      if (resolveTargetRole(selectedTarget) === 'main') return mainStars
-      const parent = resolveMainIdForTarget(targets, selectedTarget.id)
-      return parent ? getSatellitesForMain(targets, parent) : []
-    }, [selectedTarget, mainStars, targets])
-
-    const rows = useMemo(() => {
+    // Pinned quick-launch items for bottom command dock (all pinned items in active galaxy, sorted stably)
+    const pinnedDockItems = useMemo(() => {
       const scoped = items.filter(
-        i => i.targetId === selected && matchesPinyinQuery(i.name, query, i.pinyinKeys),
+        i => i.pinned && i.targetId !== null && activeSystemIds.has(i.targetId),
       )
       return sortItems(scoped)
-    }, [items, selected, query])
+    }, [items, activeSystemIds])
 
-    const canDeleteSelected = Boolean(
-      selectedTarget &&
-        (resolveTargetRole(selectedTarget) === 'satellite' || mainStars.length > 1),
-    )
+    // Drawer items sorted by pinned + pinOrder + name
+    const drawerItems = useMemo(() => {
+      if (!openDrawerTarget) return []
+      return sortItems(items.filter(i => i.targetId === openDrawerTarget.id))
+    }, [items, openDrawerTarget])
+
+    // Motion is active only when user enabled it, window visible, no reduced-motion, AND NOT dragging
+    const motionActive = isOrbitMotionActive({
+      userMotionEnabled,
+      windowVisible,
+      draggingItemId: drag.draggingItemId,
+      reducedMotion,
+    })
+
+    // Quick-put destination: open drawer target if any, else active main planet
+    const quickAssignTarget = useMemo(() => {
+      if (openDrawerTarget) {
+        return targets.find(t => t.id === openDrawerTarget.id) ?? activeMain
+      }
+      return activeMain
+    }, [openDrawerTarget, targets, activeMain])
 
     return (
-      <main>
-        <section className="sky">
-          <header className="sky-header">
-            <div className="brand">
-              <Logo size={24} color="#71e6ff" />
-              <span className="brand-title">Universe Box</span>
-              {demo && <small>演示模式</small>}
-            </div>
-
-            <nav className="star-switcher" aria-label="主星球切换">
-              {mainStars.map(star => (
-                <button
-                  key={star.id}
-                  type="button"
-                  className={`star-pill${star.id === resolvedMainId ? ' active' : ''}`}
-                  aria-pressed={star.id === resolvedMainId}
-                  onClick={() => switchMain(star.id)}
-                  title={`切换到主星球：${star.name}`}
-                >
-                  {star.pinned && <span className="pill-pin">★</span>}
-                  <span className="truncate">{star.name}</span>
-                </button>
-              ))}
-              {api.createTarget && (
-                <button
-                  type="button"
-                  className="star-pill add-pill"
-                  title="新建主星球"
-                  aria-label="新建主星球"
-                  onClick={() => {
-                    setDraftName('')
-                    set({ createRole: 'main', configOpen: false })
-                  }}
-                >
-                  <Plus size={14} />
-                </button>
-              )}
-            </nav>
-
-            <button
-              type="button"
-              className="palette-trigger"
-              title="全局离线拼音搜索 (Ctrl+K 或 /)"
-              aria-label="全局离线拼音搜索"
-              onClick={() => set({ paletteOpen: true })}
-            >
-              <Search size={15} />
-              <span className="trigger-text">拼音搜索</span>
-              <kbd>Ctrl+K</kbd>
-            </button>
-          </header>
-
-          <div className="stage">
-            <Orbit
-              targets={activeSystemTargets}
-              counts={counts}
-              selected={selected}
-              visible={visible}
-              select={select}
-              dragging={!!dragging}
-              drop={target => dragging && assign(dragging, target)}
-            />
-          </div>
-          <footer>拖到星球归类　·　点击星球查看内容　·　Ctrl+K / 拼音快搜</footer>
-        </section>
-
-        <aside>
-          <div className="aside-top">
-            <button
-              type="button"
-              title="返回待整理"
-              aria-label="返回待整理"
-              onClick={() => select(null)}
-            >
-              <Inbox size={20} />
-            </button>
-            <h1 className="truncate">{selectedTarget?.name ?? '待整理'}</h1>
-            <small>{counts.get(selected) ?? 0}</small>
-
-            <div className="aside-actions">
-              {selectedTarget && api.setPinned && (
-                <button
-                  type="button"
-                  title={selectedTarget.pinned ? '取消置顶星球' : '置顶星球'}
-                  aria-label={selectedTarget.pinned ? '取消置顶星球' : '置顶星球'}
-                  className={selectedTarget.pinned ? 'active-pin' : ''}
-                  onClick={() =>
-                    togglePin('target', selectedTarget.id, !selectedTarget.pinned)
-                  }
-                >
-                  {selectedTarget.pinned ? <PinOff size={16} /> : <Pin size={16} />}
-                </button>
-              )}
-              {selectedTarget && api.updateTarget && (
-                <button
-                  type="button"
-                  title="配置星球外观与轨道"
-                  aria-label="配置星球外观与轨道"
-                  aria-expanded={configOpen}
-                  onClick={() => set(s => ({ configOpen: !s.configOpen, createRole: null }))}
-                >
-                  <SlidersHorizontal size={16} />
-                </button>
-              )}
-              {api.createTarget && (
-                <button
-                  type="button"
-                  title="在当前主星球下新建卫星"
-                  aria-label="新建卫星"
-                  onClick={() => {
-                    setDraftName('')
-                    set({ createRole: 'satellite', configOpen: false })
-                  }}
-                >
-                  <Plus size={17} />
-                </button>
-              )}
-              <button
-                type="button"
-                title="刷新"
-                aria-label="刷新"
-                onClick={() => (data ? session.update(api.getWorkspace) : session.start())}
-              >
-                <RefreshCw size={16} />
-              </button>
-            </div>
+      <div
+        id="win11Frame"
+        className={`win11-frame${isMaximized ? ' is-maximized' : ''}${!motionActive ? ' motion-paused' : ''}${drag.draggingItemId ? ' is-dragging-item' : ''}`}
+      >
+        {/* Top 34px Win11 Dark Frosted Titlebar */}
+        <header className="win11-titlebar">
+          <div className="titlebar-brand">
+            <span className="titlebar-app-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                <defs>
+                  <linearGradient id="ubLogoGrad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stopColor="#38bdf8" />
+                    <stop offset="55%" stopColor="#a855f7" />
+                    <stop offset="100%" stopColor="#2dd4bf" />
+                  </linearGradient>
+                </defs>
+                <rect width="24" height="24" rx="6" fill="#0b1530" />
+                <ellipse
+                  cx="12"
+                  cy="12"
+                  rx="8.5"
+                  ry="4"
+                  transform="rotate(-24 12 12)"
+                  stroke="url(#ubLogoGrad)"
+                  strokeWidth="1.4"
+                />
+                <circle cx="12" cy="12" r="4.2" fill="url(#ubLogoGrad)" />
+                <circle cx="18.2" cy="9.1" r="1.4" fill="#f5d08a" />
+              </svg>
+            </span>
+            <span className="titlebar-title">宇宙盒 - Universe Box</span>
+            {demo && <span className="titlebar-demo-badge">离线预览</span>}
           </div>
 
-          {createRole && (
-            <form
-              className="inline-create"
-              onSubmit={e => {
-                e.preventDefault()
-                if (!draftName.trim()) return
-                createNewTarget(draftName, createRole)
-                setDraftName('')
+          <div className="titlebar-controls">
+            <button
+              id="winMinBtn"
+              type="button"
+              className="win11-btn"
+              title="最小化（后台自动暂停环绕动效）"
+              aria-label="最小化"
+              onClick={() => {
+                set({ userMotionEnabled: false })
+                showToast('已切换省电静音模式（桌面端最小化时将自动暂停环绕）', 'info')
               }}
             >
-              <input
-                autoFocus
-                maxLength={24}
-                value={draftName}
-                placeholder={
-                  createRole === 'main' ? '输入新主星球名称（1-24字）' : '输入新卫星名称（1-24字）'
-                }
-                aria-label={createRole === 'main' ? '新主星球名称' : '新卫星名称'}
-                onChange={e => setDraftName(e.target.value)}
-              />
-              <button type="submit" className="primary-btn">
-                创建
-              </button>
-              <button
-                type="button"
-                className="mini-btn"
-                onClick={() => set({ createRole: null })}
-              >
-                取消
-              </button>
-            </form>
-          )}
-
-          {configOpen && selectedTarget && (
-            <PlanetConfigPanel
-              target={selectedTarget}
-              allTargets={targets}
-              mainStars={mainStars}
-              siblings={selectedSiblings}
-              canDelete={canDeleteSelected}
-              onClose={() => set({ configOpen: false })}
-              onUpdate={updateExistingTarget}
-              onReorder={reorderSiblingTargets}
-              onDelete={deleteExistingTarget}
-            />
-          )}
-
-          <div className="aside-toolbar">
-            <label className="search flex items-center gap-2">
-              <Search size={15} />
-              <input
-                placeholder="筛选当前列表（支持拼音/首字母）"
-                aria-label="搜索当前列表"
-                value={query}
-                onChange={e => set({ query: e.target.value })}
-              />
-            </label>
-            {api.pickExternalItems && (
-              <div className="external-actions">
-                <button
-                  type="button"
-                  className="mini-btn"
-                  title="挂载外部文件到当前位置（不移动原件）"
-                  onClick={() => pickExternal(selected, 'file')}
-                >
-                  <FilePlus size={14} /> 外部文件
-                </button>
-                <button
-                  type="button"
-                  className="mini-btn"
-                  title="挂载外部文件夹到当前位置（不移动原件）"
-                  onClick={() => pickExternal(selected, 'folder')}
-                >
-                  <FolderPlus size={14} /> 外部目录
-                </button>
-              </div>
-            )}
+              <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
+                <path d="M1 5.5H10" stroke="currentColor" strokeWidth="1.1" />
+              </svg>
+            </button>
+            <button
+              id="winMaxBtn"
+              type="button"
+              className="win11-btn"
+              title={isMaximized ? '还原窗口大小' : '最大化'}
+              aria-label={isMaximized ? '还原窗口大小' : '最大化'}
+              onClick={() => set(s => ({ isMaximized: !s.isMaximized }))}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+                <rect x="1" y="1" width="8" height="8" rx="1" stroke="currentColor" strokeWidth="1.1" />
+              </svg>
+            </button>
+            <button
+              id="winCloseBtn"
+              type="button"
+              className="win11-btn close-btn"
+              title="关闭到系统托盘"
+              aria-label="关闭到托盘"
+              onClick={() =>
+                showToast('桌面客户端关闭将隐藏至系统托盘（极低内存常驻）', 'info')
+              }
+            >
+              <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
+                <path
+                  d="M1.5 1.5L9.5 9.5M9.5 1.5L1.5 9.5"
+                  stroke="currentColor"
+                  strokeWidth="1.15"
+                />
+              </svg>
+            </button>
           </div>
+        </header>
 
-          {error && <p role="alert">{error}</p>}
-
-          <ul>
-            {rows.map(item => {
-              const Icon =
-                item.kind === 'folder' ? Folder : item.kind === 'shortcut' ? ArrowUpRight : File
-              const icon: string | null = item.iconUrl
-              const isMissing = Boolean(item.missing)
-
-              return (
-                <li
-                  key={item.id}
-                  draggable={!isMissing}
-                  className={`item-row flex items-center${isMissing ? ' item-missing' : ''}`}
-                  onDragStart={e => {
-                    if (isMissing) return
-                    e.dataTransfer.effectAllowed = 'move'
-                    e.dataTransfer.setData('application/x-universe-item', item.id)
-                    set({ dragging: item.id })
-                  }}
-                  onDragEnd={() => set({ dragging: undefined })}
-                >
+        {/* Main Workspace Body */}
+        <div className="workspace-body">
+          {/* Left Compact Navigation Rail (~212px) */}
+          <aside className="nav-rail" aria-label="我的星系导航">
+            <div className="nav-rail-top">
+              {api.createTarget && (
+                <div className="nav-new-planet-wrap">
                   <button
+                    id="btnNewPlanet"
                     type="button"
-                    className="launch flex items-center gap-3 min-w-0 grow"
-                    title={isMissing ? `${item.name}（外部原件已失联）` : item.name}
-                    onClick={() => launch(item)}
+                    className="new-planet-btn"
+                    title="新建星球"
+                    onClick={() => set({ modalMode: { type: 'new-planet' } })}
                   >
-                    <span className={'icon ' + item.kind}>
-                      {icon ? (
-                        <img src={icon} alt="" draggable={false} />
-                      ) : isMissing ? (
-                        <AlertTriangle size={18} />
-                      ) : (
-                        <Icon size={19} />
-                      )}
-                    </span>
-                    <span className="truncate text-left">
-                      <span className="item-title-line">
-                        {item.pinned && <Pin size={12} className="inline-pin" />}
-                        <span className="truncate">{item.name}</span>
+                    <Plus size={16} className="text-sky-300 shrink-0" />
+                    <span className="rail-label truncate">新建星球</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="rail-section-title">
+                <span>我的星系</span>
+              </div>
+
+              <nav id="planetRailList" className="planet-rail-list custom-scroll" aria-label="主星球列表">
+                {mainStars.map(star => {
+                  const active = star.id === activeMain?.id
+                  const starSats = getSatellitesForMain(targets, star.id)
+                  const total =
+                    (counts.get(star.id) ?? 0) +
+                    starSats.reduce((sum, s) => sum + (counts.get(s.id) ?? 0), 0)
+                  const visual = getPlanetVisualType(star.planetTheme, star.id)
+                  return (
+                    <button
+                      key={star.id}
+                      type="button"
+                      className={`rail-item${active ? ' active' : ''}`}
+                      aria-pressed={active}
+                      onClick={() =>
+                        set({
+                          activeMainId: star.id,
+                          openDrawerTarget: null,
+                        })
+                      }
+                    >
+                      <span className="rail-item-left">
+                        <Globe
+                          size={15}
+                          className="shrink-0"
+                          style={{ color: active ? visual.accent : '#94a3b8' }}
+                        />
+                        <span className="rail-label truncate">
+                          {star.pinned && <span className="rail-pin-star">★</span>}
+                          {star.name}
+                        </span>
                       </span>
-                      <span className="source">
-                        {sourceLabel(item.source)}
-                        {isMissing && <span className="missing-badge">已失联</span>}
-                      </span>
+                      <span className="rail-count">{total}</span>
+                    </button>
+                  )
+                })}
+              </nav>
+
+              <div className="rail-aux-group">
+                {api.createTarget && (
+                  <button
+                    id="btnAddSatelliteRail"
+                    type="button"
+                    className="rail-item"
+                    onClick={() => set({ modalMode: { type: 'new-sat' } })}
+                  >
+                    <span className="rail-item-left">
+                      <OrbitIcon size={15} className="shrink-0 text-purple-400" />
+                      <span className="rail-label truncate">添加分类卫星</span>
                     </span>
                   </button>
+                )}
+                {api.pickExternalItems && (
+                  <button
+                    id="btnAddExternalRail"
+                    type="button"
+                    className="rail-item"
+                    onClick={() =>
+                      set({
+                        modalMode: {
+                          type: 'add-external',
+                          defaultTargetId: openDrawerTarget?.id ?? activeMain?.id ?? null,
+                        },
+                      })
+                    }
+                  >
+                    <span className="rail-item-left">
+                      <Link2 size={15} className="shrink-0 text-teal-400" />
+                      <span className="rail-label truncate">外部快捷方式</span>
+                    </span>
+                  </button>
+                )}
+                <button
+                  id="btnToggleMotion"
+                  type="button"
+                  className="rail-item"
+                  onClick={() => {
+                    const next = !userMotionEnabled
+                    set({ userMotionEnabled: next })
+                    showToast(next ? '已恢复星系轻量环绕' : '已暂停环绕与粒子动效', 'info')
+                  }}
+                >
+                  <span className="rail-item-left">
+                    {userMotionEnabled ? (
+                      <Pause size={15} className="shrink-0 text-sky-400" />
+                    ) : (
+                      <Play size={15} className="shrink-0 text-amber-300" />
+                    )}
+                    <span id="motionLabel" className="rail-label truncate">
+                      {userMotionEnabled ? '轻量环绕：运行' : '轻量环绕：省电暂停'}
+                    </span>
+                  </span>
+                </button>
+              </div>
+            </div>
 
-                  {isMissing && item.source === 'external' && api.removeExternalItem ? (
-                    <button
-                      type="button"
-                      className="mini-btn danger shrink-0"
-                      title="仅移除失联外部引用，不修改磁盘原件"
-                      onClick={() => removeExternal(item)}
-                    >
-                      <Trash2 size={13} /> 移除
-                    </button>
-                  ) : (
-                    <div className="row-controls">
-                      {api.setPinned && (
-                        <button
-                          type="button"
-                          className={`row-icon-btn${item.pinned ? ' active-pin' : ''}`}
-                          title={item.pinned ? '取消置顶' : '置顶条目'}
-                          aria-label={item.pinned ? `取消置顶 ${item.name}` : `置顶 ${item.name}`}
-                          onClick={() => togglePin('item', item.id, !item.pinned)}
-                        >
-                          {item.pinned ? <PinOff size={14} /> : <Pin size={14} />}
-                        </button>
-                      )}
-                      {item.source === 'external' && api.removeExternalItem && (
-                        <button
-                          type="button"
-                          className="row-icon-btn danger-hover"
-                          title="移除外部引用（不删除磁盘原件）"
-                          aria-label={`移除外部引用 ${item.name}`}
-                          onClick={() => removeExternal(item)}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      )}
-                      <label className="picker">
-                        <ChevronDown size={15} />
-                        <select
-                          aria-label={'归类 ' + item.name}
-                          value={selected ?? ''}
-                          onChange={e => assign(item.id, e.target.value || null)}
-                        >
-                          <option value="">待整理</option>
-                          {mainStars.map(star => (
-                            <optgroup key={star.id} label={star.name}>
-                              <option value={star.id}>{star.name}（主星球）</option>
-                              {getSatellitesForMain(targets, star.id).map(sat => (
-                                <option key={sat.id} value={sat.id}>
-                                  └ {sat.name}
-                                </option>
-                              ))}
-                            </optgroup>
-                          ))}
-                        </select>
-                      </label>
-                    </div>
+            <div className="nav-rail-footer">
+              <div className="resource-pill">
+                <span
+                  className={`resource-dot${userMotionEnabled ? ' is-running' : ''}`}
+                  aria-hidden="true"
+                />
+                <span id="resourceBadge" className="backend-copy resource-text">
+                  {userMotionEnabled ? '轻量 · 42 MB' : '极省电 · 0% CPU'}
+                </span>
+              </div>
+              <div className="backend-copy version-copy">Universe Box 0.1.0</div>
+            </div>
+          </aside>
+
+          {/* Panoramic Deep-Space Bridge Main Canvas + Right Staging Bay */}
+          <main
+            className="bridge-canvas-wrap"
+            id="bridgeWrap"
+            ref={bridgeWrapRef}
+            onClick={e => {
+              if (
+                openDrawerTarget &&
+                !(e.target as HTMLElement).closest('#orbitDrawer') &&
+                !(e.target as HTMLElement).closest('#singularityStage') &&
+                !(e.target as HTMLElement).closest('.satellite-orb')
+              ) {
+                set({ openDrawerTarget: null })
+              }
+            }}
+          >
+            {/* Full-bleed 3D projected orbital particle & track canvas */}
+            <canvas
+              ref={canvasRef}
+              id="orbitalCanvas"
+              className="orbital-canvas"
+              aria-hidden="true"
+            />
+
+            {/* Panoramic bridge viewport highlight border */}
+            <div className="bridge-viewport-frame" aria-hidden="true" />
+
+            {/* Central Galaxy Stage Section */}
+            <section id="galaxyZone" className="galaxy-zone">
+              {/* Top Floating Telemetry & Offline Pinyin Search Capsule */}
+              <TelemetrySearchBar
+                inputRef={searchInputRef}
+                activeMain={activeMain}
+                workspace={data}
+                onEditPlanet={() => {
+                  if (activeMain) {
+                    set({ modalMode: { type: 'edit-planet', targetId: activeMain.id } })
+                  }
+                }}
+                onSelectTarget={target => {
+                  const mainId = resolveMainIdForTarget(targets, target.id)
+                  const role = resolveTargetRole(target)
+                  set({
+                    activeMainId: mainId ?? activeMain?.id ?? null,
+                    openDrawerTarget: {
+                      type: role === 'main' ? 'main' : 'sat',
+                      id: target.id,
+                    },
+                  })
+                }}
+                onLaunchItem={launch}
+                onLocateItem={item => {
+                  if (!item.targetId) {
+                    set({ openDrawerTarget: null, desktopFilter: 'all' })
+                    showToast(`「${item.name}」位于右侧桌面待整理区`, 'info')
+                    return
+                  }
+                  const target = targets.find(t => t.id === item.targetId)
+                  if (!target) return
+                  const mainId = resolveMainIdForTarget(targets, target.id)
+                  const role = resolveTargetRole(target)
+                  set({
+                    activeMainId: mainId ?? activeMain?.id ?? null,
+                    openDrawerTarget: {
+                      type: role === 'main' ? 'main' : 'sat',
+                      id: target.id,
+                    },
+                  })
+                }}
+                onRemoveExternal={removeExternal}
+              />
+
+              {error && (
+                <div role="alert" className="bridge-error-banner">
+                  {error}
+                </div>
+              )}
+
+              {/* Central Nebula Crystal Main Planet + Orbiting Satellites + 3D Canvas */}
+              <OrbitStage
+                bridgeWrapRef={bridgeWrapRef}
+                canvasRef={canvasRef}
+                mainStar={activeMain}
+                satellites={activeSatellites}
+                counts={counts}
+                openDrawerTarget={openDrawerTarget}
+                motionActive={motionActive}
+                draggingItemId={drag.draggingItemId}
+                dragOverTargetId={drag.dragOverTargetId}
+                shockwaveTick={shockwaveTick}
+                onSelectMain={mainId =>
+                  set(s => ({
+                    openDrawerTarget:
+                      s.openDrawerTarget?.type === 'main' && s.openDrawerTarget.id === mainId
+                        ? null
+                        : { type: 'main', id: mainId },
+                  }))
+                }
+                onSelectSatellite={satId =>
+                  set(s => ({
+                    openDrawerTarget:
+                      s.openDrawerTarget?.type === 'sat' && s.openDrawerTarget.id === satId
+                        ? null
+                        : { type: 'sat', id: satId },
+                  }))
+                }
+                onDragEnterTarget={(targetId, kind) =>
+                  set(s => ({ drag: enterDragTarget(s.drag, targetId, kind) }))
+                }
+                onDragLeaveTarget={targetId =>
+                  set(s => ({ drag: leaveDragTarget(s.drag, targetId) }))
+                }
+                onDropOnTarget={handleDropOnTarget}
+              />
+
+              {/* Main Planet / Satellite Content Drawer */}
+              <OrbitDrawer
+                openDrawerTarget={openDrawerTarget}
+                activeMain={activeMain}
+                allTargets={targets}
+                mainStars={mainStars}
+                items={drawerItems}
+                canPin={Boolean(api.setPinned)}
+                canUpdateTarget={Boolean(api.updateTarget)}
+                canPickExternal={Boolean(api.pickExternalItems)}
+                canRemoveExternal={Boolean(api.removeExternalItem)}
+                onClose={() => set({ openDrawerTarget: null })}
+                onLaunchItem={launch}
+                onTogglePinItem={item => togglePin('item', item.id, !item.pinned, item.name)}
+                onTogglePinTarget={target =>
+                  togglePin('target', target.id, !target.pinned, target.name)
+                }
+                onAssignItem={(itemId, targetId) => assign(itemId, targetId)}
+                onRemoveExternal={removeExternal}
+                onCustomizePlanet={() => {
+                  if (activeMain) {
+                    set({ modalMode: { type: 'edit-planet', targetId: activeMain.id } })
+                  }
+                }}
+                onCustomizeSat={satId => set({ modalMode: { type: 'edit-sat', targetId: satId } })}
+                onOpenAddExternal={targetId =>
+                  set({ modalMode: { type: 'add-external', defaultTargetId: targetId } })
+                }
+              />
+
+              {/* Bottom Floating Obsidian Glass Command Dock */}
+              <div id="commandDock" className="command-dock">
+                <div className="dock-pinned-zone custom-scroll">
+                  <span className="dock-pinned-label">
+                    <Pin size={13} />
+                    <span className="dock-pinned-word">置顶</span>
+                  </span>
+                  <div id="pinnedDockList" className="dock-pinned-list">
+                    {pinnedDockItems.length === 0 ? (
+                      <span className="dock-pinned-empty">点主星球或卫星置顶常用 App</span>
+                    ) : (
+                      pinnedDockItems.map(item => {
+                        const Icon =
+                          item.kind === 'folder'
+                            ? Folder
+                            : item.kind === 'shortcut'
+                              ? ArrowUpRight
+                              : File
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className="dock-pill-btn"
+                            title={item.name}
+                            onClick={() => launch(item)}
+                          >
+                            {item.iconUrl ? (
+                              <img
+                                src={item.iconUrl}
+                                alt=""
+                                draggable={false}
+                                className="dock-item-img"
+                              />
+                            ) : (
+                              <Icon size={14} className="text-sky-300 shrink-0" />
+                            )}
+                            <span className="truncate max-w-[110px]">{item.name}</span>
+                          </button>
+                        )
+                      })
+                    )}
+                  </div>
+                </div>
+
+                <div className="dock-divider" aria-hidden="true" />
+
+                <button
+                  type="button"
+                  id="btnRollback"
+                  disabled={rollbackStack.length === 0}
+                  className="dock-pill-btn"
+                  title="回退上一次桌面整理"
+                  onClick={handleRollback}
+                >
+                  <Undo2 size={14} className="text-amber-300" />
+                  <span>回退</span>
+                  {rollbackStack.length > 0 && (
+                    <span id="rollbackCount" className="rollback-badge">
+                      {rollbackStack.length}
+                    </span>
                   )}
-                </li>
-              )
-            })}
-            {!rows.length && (
-              <li className="empty">
-                {!data
-                  ? error
-                    ? '请刷新重试'
-                    : '正在读取桌面…'
-                  : query
-                    ? '没有匹配的条目'
-                    : selected
-                      ? '星球暂无条目'
-                      : '已全部整理'}
-              </li>
-            )}
-          </ul>
+                </button>
 
-          <footer role="status" className="truncate">
-            {notice || '点击条目打开　·　支持置顶与外部引用挂载'}
-          </footer>
-        </aside>
+                <button
+                  type="button"
+                  id="btnAutoOrganize"
+                  className="dock-trigger-btn"
+                  onClick={handleAutoOrganize}
+                >
+                  <Sparkles size={15} className="text-sky-200" />
+                  <span>一键整理桌面</span>
+                </button>
+              </div>
+            </section>
 
-        <SearchPalette
-          open={paletteOpen}
-          workspace={data}
-          onClose={() => set({ paletteOpen: false })}
-          onSelectTarget={target => select(target.id)}
-          onLaunchItem={item => launch(item)}
-          onLocateItem={item => select(item.targetId)}
-          onRemoveExternal={item => removeExternal(item)}
+            {/* Right Floating Glass Staging Bay (~274px) */}
+            <StagingBay
+              items={items}
+              filter={desktopFilter}
+              draggingItemId={drag.draggingItemId}
+              allTargets={targets}
+              mainStars={mainStars}
+              quickAssignTargetId={quickAssignTarget?.id ?? null}
+              quickAssignLabel={quickAssignTarget?.name ?? '主星球'}
+              hasData={Boolean(data)}
+              canPickExternal={Boolean(api.pickExternalItems)}
+              onChangeFilter={filter => set({ desktopFilter: filter })}
+              onRefresh={() => (data ? void session.update(api.getWorkspace) : void session.start())}
+              onDragStartItem={itemId => set({ drag: startDragItem(itemId) })}
+              onDragEndItem={() => set({ drag: cancelOrEndDrag() })}
+              onQuickAssign={(itemId, targetId) => assign(itemId, targetId)}
+              onLaunchItem={launch}
+              onOpenAddExternal={() =>
+                set({
+                  modalMode: {
+                    type: 'add-external',
+                    defaultTargetId: openDrawerTarget?.id ?? activeMain?.id ?? null,
+                  },
+                })
+              }
+            />
+
+            {/* Floating Toast Feedback */}
+            <div
+              id="bridgeToast"
+              role="status"
+              aria-live="polite"
+              className={`bridge-toast${toast ? ' is-visible' : ''}${toast?.tone === 'error' ? ' is-error' : ''}`}
+            >
+              {toast?.text ?? ''}
+            </div>
+          </main>
+        </div>
+
+        {/* Unified Deep-Space Modal */}
+        <BridgeModal
+          mode={modalMode}
+          activeMain={activeMain}
+          allTargets={targets}
+          mainStars={mainStars}
+          activeSatellites={activeSatellites}
+          onClose={() => set({ modalMode: null })}
+          onCreatePlanet={createPlanet}
+          onUpdateTarget={updateTarget}
+          onCreateSatellite={createSatellite}
+          onDeleteTarget={deleteTarget}
+          onReorderTargets={reorderTargets}
+          onTogglePinTarget={target =>
+            togglePin('target', target.id, !target.pinned, target.name)
+          }
+          onPickExternal={pickExternal}
         />
-      </main>
+      </div>
     )
   }
 
@@ -745,6 +1138,7 @@ function mount(api: Adapter, demo: boolean) {
   }
   window.addEventListener('pageshow', restore)
   return () => {
+    if (toastTimer) clearTimeout(toastTimer)
     session.stop()
     window.removeEventListener('pagehide', session.stop)
     window.removeEventListener('pageshow', restore)

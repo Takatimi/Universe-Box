@@ -21,11 +21,51 @@ function makeError(code: string, message: string): Error & { code: string } {
 
 function createInitialTargets(): Target[] {
   return [
-    { id: 'main', name: '主星球', role: 'main', parentId: null, order: 0, pinned: true },
-    { id: 'work', name: '办公', role: 'satellite', parentId: 'main', order: 0, orbitIndex: 0 },
-    { id: 'tools', name: '工具', role: 'satellite', parentId: 'main', order: 1, orbitIndex: 1 },
-    { id: 'media', name: '影音', role: 'satellite', parentId: 'main', order: 2, orbitIndex: 2 },
-    { id: 'files', name: '文件', role: 'satellite', parentId: 'main', order: 3, orbitIndex: 3 },
+    {
+      id: 'main',
+      name: '主星球',
+      role: 'main',
+      parentId: null,
+      order: 0,
+      pinned: true,
+      planetTheme: 'nebula_cyan',
+    },
+    {
+      id: 'work',
+      name: '办公',
+      role: 'satellite',
+      parentId: 'main',
+      order: 0,
+      orbitIndex: 0,
+      planetTheme: 'dev_core__cyan',
+    },
+    {
+      id: 'tools',
+      name: '工具',
+      role: 'satellite',
+      parentId: 'main',
+      order: 1,
+      orbitIndex: 1,
+      planetTheme: 'app_hub__teal',
+    },
+    {
+      id: 'media',
+      name: '影音',
+      role: 'satellite',
+      parentId: 'main',
+      order: 2,
+      orbitIndex: 2,
+      planetTheme: 'media_orb__gold',
+    },
+    {
+      id: 'files',
+      name: '文件',
+      role: 'satellite',
+      parentId: 'main',
+      order: 3,
+      orbitIndex: 3,
+      planetTheme: 'doc_vault__violet',
+    },
   ]
 }
 
