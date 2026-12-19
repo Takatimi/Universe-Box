@@ -468,8 +468,8 @@ export function SettingsPanel({
                 </div>
               )}
               {accentWasAdjusted && !hexInvalid && (
-                <div className="settings-inline-info">
-                  已自动微调深色背景下的强调色文字亮度，确保可读对比度（WCAG AA）。
+                <div id="accentAdjustedNotice" className="settings-inline-info">
+                  已自动调亮文字以保证当前界面可读性，所选颜色不变。
                 </div>
               )}
             </div>

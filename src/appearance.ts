@@ -194,6 +194,40 @@ export function contrastRatio(a: Rgb, b: Rgb): number {
   return (lighter + 0.05) / (darker + 0.05)
 }
 
+function roundRgb({ r, g, b }: Rgb): Rgb {
+  return {
+    r: Math.max(0, Math.min(255, Math.round(r))),
+    g: Math.max(0, Math.min(255, Math.round(g))),
+    b: Math.max(0, Math.min(255, Math.round(b))),
+  }
+}
+
+export function compositeRgb(fg: Rgb, alpha: number, bg: Rgb): Rgb {
+  const a = Math.max(0, Math.min(1, alpha))
+  return {
+    r: fg.r * a + bg.r * (1 - a),
+    g: fg.g * a + bg.g * (1 - a),
+    b: fg.b * a + bg.b * (1 - a),
+  }
+}
+
+export function parseCssColor(color: string): { rgb: Rgb; alpha: number } | null {
+  const hex = parseHexRgb(color.trim())
+  if (hex) return { rgb: hex, alpha: 1 }
+  const match = color
+    .trim()
+    .match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([\d.]+))?\s*\)$/i)
+  if (!match) return null
+  return {
+    rgb: {
+      r: Math.max(0, Math.min(255, Number.parseInt(match[1], 10))),
+      g: Math.max(0, Math.min(255, Number.parseInt(match[2], 10))),
+      b: Math.max(0, Math.min(255, Number.parseInt(match[3], 10))),
+    },
+    alpha: match[4] === undefined ? 1 : Math.max(0, Math.min(1, Number.parseFloat(match[4]))),
+  }
+}
+
 function mixRgb(a: Rgb, b: Rgb, weightB: number): Rgb {
   const w = Math.max(0, Math.min(1, weightB))
   return {
@@ -203,40 +237,117 @@ function mixRgb(a: Rgb, b: Rgb, weightB: number): Rgb {
   }
 }
 
+export type AccentSurfaceSpec = {
+  readonly label: string
+  readonly base: Rgb
+  readonly selfTintAlpha?: number
+}
+
+// Worst-case pixel behind .settings-overlay.is-appearance-preview (rgba(2, 6, 18, 0.36) over #ffffff)
+const PREVIEW_OVERLAY_WORST_BACKDROP: Rgb = compositeRgb(
+  { r: 2, g: 6, b: 18 },
+  0.36,
+  { r: 255, g: 255, b: 255 },
+)
+
 /**
- * Guarantees WCAG AA (>= 4.5:1) legibility for accent text & borders on dark theme surfaces,
- * even when the user inputs a very dark custom #RRGGBB accent.
+ * Computes actual composited background surfaces where accent-colored text/icons render
+ * for a theme preset (including translucent preview badge, card boxes, alert hover buttons,
+ * and quick-assign chips).
+ */
+export function getThemeAccentSurfaces(preset: AppearanceThemePreset): readonly AccentSurfaceSpec[] {
+  const surfaceDark = parseHexRgb(preset.surfaceDarkHex) ?? { r: 10, g: 16, b: 34 }
+  const modalParsed = parseCssColor(preset.modalBg) ?? { rgb: surfaceDark, alpha: 0.97 }
+  const modalDark = compositeRgb(modalParsed.rgb, modalParsed.alpha, surfaceDark)
+  const modalWorst = compositeRgb(modalParsed.rgb, modalParsed.alpha, PREVIEW_OVERLAY_WORST_BACKDROP)
+  const cardBox = compositeRgb({ r: 15, g: 23, b: 42 }, 0.62, modalWorst)
+  const warnAlert = compositeRgb({ r: 120, g: 53, b: 15 }, 0.34, cardBox)
+  const errAlert = compositeRgb({ r: 127, g: 29, b: 29 }, 0.38, cardBox)
+  const inlineBtnWarn = compositeRgb({ r: 15, g: 23, b: 42 }, 0.72, warnAlert)
+  const inlineBtnErr = compositeRgb({ r: 15, g: 23, b: 42 }, 0.72, errAlert)
+  const stagingBase = compositeRgb({ r: 15, g: 23, b: 42 }, 0.5, surfaceDark)
+
+  return [
+    { label: 'surfaceDark', base: surfaceDark },
+    { label: 'modalDark', base: modalDark },
+    { label: 'modalWorst', base: modalWorst },
+    { label: 'previewBadgeDark', base: modalDark, selfTintAlpha: 0.16 },
+    { label: 'previewBadgeWorst', base: modalWorst, selfTintAlpha: 0.16 },
+    { label: 'settingsCardBox', base: cardBox },
+    { label: 'inlineBtnWarn', base: inlineBtnWarn },
+    { label: 'inlineBtnErr', base: inlineBtnErr },
+    { label: 'quickPut', base: stagingBase, selfTintAlpha: 0.14 },
+    { label: 'quickPutDirect', base: surfaceDark, selfTintAlpha: 0.14 },
+  ]
+}
+
+export function evaluateSurfaceContrast(candidate: Rgb, surface: AccentSurfaceSpec): number {
+  const effectiveBg =
+    surface.selfTintAlpha && surface.selfTintAlpha > 0
+      ? compositeRgb(candidate, surface.selfTintAlpha, surface.base)
+      : surface.base
+  return contrastRatio(candidate, effectiveBg)
+}
+
+export function ensureReadableAccentOnSurfaces(
+  hex: string,
+  surfaces: readonly AccentSurfaceSpec[],
+  minRatio = 4.5,
+): string {
+  const accentRgb = parseHexRgb(hex)
+  if (!accentRgb) return '#38bdf8'
+  const passesAll = (candidate: Rgb) =>
+    surfaces.every(surface => evaluateSurfaceContrast(candidate, surface) >= minRatio)
+
+  if (passesAll(accentRgb)) {
+    return rgbToHex(accentRgb)
+  }
+  const white: Rgb = { r: 248, g: 250, b: 252 }
+  for (let step = 1; step <= 256; step++) {
+    const candidate = roundRgb(mixRgb(accentRgb, white, step / 256))
+    if (passesAll(candidate)) {
+      return rgbToHex(candidate)
+    }
+  }
+  return '#ffffff'
+}
+
+/**
+ * Guarantees >= 4.5:1 contrast for accent text & borders on dark/composited surfaces,
+ * even when the user inputs a very dark or mid-tone custom #RRGGBB accent.
  */
 export function ensureReadableAccentOnDark(
   hex: string,
   surfaceHex = '#0a1022',
   minRatio = 4.5,
+  selfTintAlpha = 0,
 ): string {
-  const accentRgb = parseHexRgb(hex)
   const surfaceRgb = parseHexRgb(surfaceHex) ?? { r: 10, g: 16, b: 34 }
-  if (!accentRgb) return '#38bdf8'
-  if (contrastRatio(accentRgb, surfaceRgb) >= minRatio) {
-    return rgbToHex(accentRgb)
-  }
-  const white: Rgb = { r: 248, g: 250, b: 252 }
-  for (let step = 1; step <= 40; step++) {
-    const candidate = mixRgb(accentRgb, white, step / 40)
-    if (contrastRatio(candidate, surfaceRgb) >= minRatio) {
-      return rgbToHex(candidate)
-    }
-  }
-  return '#e2e8f0'
+  const surfaces: AccentSurfaceSpec[] =
+    selfTintAlpha > 0
+      ? [
+          { label: 'surface', base: surfaceRgb },
+          { label: 'tintedSurface', base: surfaceRgb, selfTintAlpha },
+        ]
+      : [{ label: 'surface', base: surfaceRgb }]
+  return ensureReadableAccentOnSurfaces(hex, surfaces, minRatio)
 }
 
 /**
  * Guarantees readable foreground text (>= 4.5:1) on solid accent-filled buttons/badges.
  */
-export function pickContrastTextOnAccent(hex: string): '#040711' | '#ffffff' {
+export function pickContrastTextOnAccent(hex: string): '#040711' | '#000000' | '#ffffff' {
   const rgb = parseHexRgb(hex)
   if (!rgb) return '#040711'
   const dark: Rgb = { r: 4, g: 7, b: 17 }
+  const pureBlack: Rgb = { r: 0, g: 0, b: 0 }
   const light: Rgb = { r: 255, g: 255, b: 255 }
-  return contrastRatio(rgb, dark) >= contrastRatio(rgb, light) ? '#040711' : '#ffffff'
+  const darkRatio = contrastRatio(rgb, dark)
+  const lightRatio = contrastRatio(rgb, light)
+  if (Math.max(darkRatio, lightRatio) >= 4.5) {
+    return darkRatio >= lightRatio ? '#040711' : '#ffffff'
+  }
+  return contrastRatio(rgb, pureBlack) >= lightRatio ? '#000000' : '#ffffff'
 }
 
 export function getThemePreset(theme: AppearanceTheme): AppearanceThemePreset {
@@ -320,7 +431,7 @@ export type ResolvedAppearance = {
   accentRgbString: string
   readableAccentRgbString: string
   secondaryRgbString: string
-  onAccentText: '#040711' | '#ffffff'
+  onAccentText: '#040711' | '#000000' | '#ffffff'
   canvasGlowInner: string
   canvasGlowMid: string
   canvasGlowOuter: string
@@ -334,7 +445,11 @@ export function resolveAppearance(appearance: AppearanceSettings): ResolvedAppea
   const preset = getThemePreset(normalized.theme)
   const isDefaultDeepSpace = normalized.theme === 'deep_space' && normalized.accent === null
   const effectiveAccent = normalized.accent ?? preset.defaultAccent
-  const readableAccent = ensureReadableAccentOnDark(effectiveAccent, preset.surfaceDarkHex, 4.5)
+  const readableAccent = ensureReadableAccentOnSurfaces(
+    effectiveAccent,
+    getThemeAccentSurfaces(preset),
+    4.5,
+  )
   const accentRgb = parseHexRgb(effectiveAccent) ?? { r: 56, g: 189, b: 248 }
   const readableRgb = parseHexRgb(readableAccent) ?? accentRgb
   const secondaryRgb = parseHexRgb(preset.secondaryHex) ?? { r: 168, g: 85, b: 247 }

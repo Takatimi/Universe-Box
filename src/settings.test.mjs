@@ -5,12 +5,17 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import * as esbuild from 'esbuild'
 import {
+  ACCENT_SWATCHES,
   APPEARANCE_THEMES,
   DEFAULT_APPEARANCE,
+  compositeRgb,
   computeStardustCounts,
   contrastRatio,
   createSettingsController,
   ensureReadableAccentOnDark,
+  evaluateSurfaceContrast,
+  getThemeAccentSurfaces,
+  parseCssColor,
   parseHexRgb,
   pickContrastTextOnAccent,
   resolveAppearance,
@@ -249,17 +254,61 @@ test('settings native commands: unwrap envelopes, enforce positional args, and s
   )
 })
 
-test('appearance engine: Deep Space stays baseline, WCAG AA contrast holds for all presets & extreme custom accents, stardust density scales cleanly', () => {
+test('appearance engine: Deep Space stays baseline, >= 4.5:1 composited contrast holds for all presets & extreme custom accents, stardust density scales cleanly', () => {
   const def = resolveAppearance(DEFAULT_APPEARANCE)
   assert.equal(def.isDefaultDeepSpace, true)
   assert.equal(def.effectiveAccent, '#38bdf8')
   assert.equal(def.canvasGlowInner, 'rgba(139, 92, 246, 0.13)')
   assert.equal(def.canvasGlowMid, 'rgba(56, 189, 248, 0.06)')
 
-  const testAccents = [null, '#000000', '#0a0a0a', '#1e293b', '#38bdf8', '#2dd4bf', '#f59e0b', '#ffffff']
+  const testAccents = [
+    null,
+    '#000000',
+    '#0a0a0a',
+    '#1e293b',
+    '#333333',
+    '#555555',
+    '#777777',
+    '#808080',
+    '#cccccc',
+    '#ffffff',
+    '#ff0000',
+    '#008000',
+    '#0000ff',
+    '#8b5cf6',
+    '#38bdf8',
+    '#2dd4bf',
+    '#c084fc',
+    '#f59e0b',
+    '#fb7185',
+  ]
   for (const preset of APPEARANCE_THEMES) {
     const surfaceRgb = parseHexRgb(preset.surfaceDarkHex)
-    assert.ok(surfaceRgb)
+    const surfaces = getThemeAccentSurfaces(preset)
+    const modalParsed = parseCssColor(preset.modalBg)
+    assert.ok(surfaceRgb && modalParsed)
+
+    // Preset defaults and quick swatches remain unaltered
+    const defaultResolved = resolveAppearance({
+      theme: preset.id,
+      accent: null,
+      stardust_density: 50,
+      soft_motion: true,
+    })
+    assert.equal(defaultResolved.readableAccent, preset.defaultAccent)
+    for (const swatch of ACCENT_SWATCHES) {
+      const swResolved = resolveAppearance({
+        theme: preset.id,
+        accent: swatch.hex,
+        stardust_density: 50,
+        soft_motion: true,
+      })
+      assert.equal(swResolved.readableAccent, swatch.hex)
+    }
+
+    const modalDark = compositeRgb(modalParsed.rgb, modalParsed.alpha, surfaceRgb)
+    const tabsDark = compositeRgb({ r: 15, g: 23, b: 42 }, 0.72, modalDark)
+
     for (const accent of testAccents) {
       const resolved = resolveAppearance({
         theme: preset.id,
@@ -271,25 +320,85 @@ test('appearance engine: Deep Space stays baseline, WCAG AA contrast holds for a
       const onSolidRgb = parseHexRgb(resolved.onAccentText)
       assert.ok(readableRgb && onSolidRgb)
 
-      const ratioOnSurface = contrastRatio(readableRgb, surfaceRgb)
-      assert.ok(
-        ratioOnSurface >= 4.5,
-        `Theme ${preset.id} accent ${accent} -> ${resolved.readableAccent} contrast ${ratioOnSurface.toFixed(2)} < 4.5`,
-      )
+      // Preserve user's selected accent input value unchanged
+      assert.equal(resolved.effectiveAccent, accent ?? preset.defaultAccent)
+      assert.equal(resolved.cssVars['--ub-accent-raw'], accent ?? preset.defaultAccent)
 
+      // Every actual composited surface in the theme (preview badge, card box, alert hover btn, quick-put) >= 4.5:1
+      for (const surface of surfaces) {
+        const ratio = evaluateSurfaceContrast(readableRgb, surface)
+        assert.ok(
+          ratio >= 4.5,
+          `Theme ${preset.id} accent ${accent} -> ${resolved.readableAccent} on ${surface.label} contrast ${ratio.toFixed(3)} < 4.5`,
+        )
+      }
+
+      // Solid accent buttons (save, follow preset active, check badge) >= 4.5:1
       const ratioOnSolid = contrastRatio(onSolidRgb, readableRgb)
       assert.ok(
         ratioOnSolid >= 4.5,
-        `Theme ${preset.id} solid text ${resolved.onAccentText} on ${resolved.readableAccent} contrast ${ratioOnSolid.toFixed(2)} < 4.5`,
+        `Theme ${preset.id} solid text ${resolved.onAccentText} on ${resolved.readableAccent} contrast ${ratioOnSolid.toFixed(3)} < 4.5`,
+      )
+
+      // Active tab button (#ffffff text) & active theme card text (#f8fafc name, #cbd5e1 sub) >= 4.5:1
+      const activeTabBg = compositeRgb(readableRgb, 0.2, tabsDark)
+      assert.ok(
+        contrastRatio({ r: 255, g: 255, b: 255 }, activeTabBg) >= 4.5,
+        `Theme ${preset.id} active tab text contrast < 4.5 for accent ${accent}`,
+      )
+      const activeCardBg = compositeRgb(readableRgb, 0.16, modalDark)
+      assert.ok(
+        contrastRatio(parseHexRgb('#f8fafc'), activeCardBg) >= 4.5,
+        `Theme ${preset.id} active theme card title contrast < 4.5 for accent ${accent}`,
+      )
+      assert.ok(
+        contrastRatio(parseHexRgb('#cbd5e1'), activeCardBg) >= 4.5,
+        `Theme ${preset.id} active theme card subtitle contrast < 4.5 for accent ${accent}`,
       )
     }
   }
 
-  // Dark custom hex is lifted automatically
+  // QA-41 regression: Aurora + #000000 preview badge composited contrast >= 4.5 while keeping #000000 input
+  const auroraBlack = resolveAppearance({
+    theme: 'aurora',
+    accent: '#000000',
+    stardust_density: 50,
+    soft_motion: true,
+  })
+  assert.equal(auroraBlack.effectiveAccent, '#000000')
+  assert.equal(auroraBlack.cssVars['--ub-accent-raw'], '#000000')
+  assert.notEqual(auroraBlack.readableAccent, '#000000')
+  const auroraPreset = APPEARANCE_THEMES.find(t => t.id === 'aurora')
+  assert.ok(auroraPreset)
+  const auroraBlackRgb = parseHexRgb(auroraBlack.readableAccent)
+  assert.ok(auroraBlackRgb)
+  for (const surface of getThemeAccentSurfaces(auroraPreset)) {
+    const ratio = evaluateSurfaceContrast(auroraBlackRgb, surface)
+    assert.ok(
+      ratio >= 4.5,
+      `QA-41 Aurora #000000 on ${surface.label} contrast ${ratio.toFixed(3)} < 4.5`,
+    )
+  }
+
+  // Dark custom hex is lifted automatically; self-tinted surface helper respects alpha compositing
   const lifted = ensureReadableAccentOnDark('#050505', '#0a1022', 4.5)
   assert.notEqual(lifted, '#050505')
+  const liftedTinted = ensureReadableAccentOnDark('#000000', '#041118', 4.5, 0.16)
+  const liftedTintedRgb = parseHexRgb(liftedTinted)
+  assert.ok(liftedTintedRgb)
+  assert.ok(
+    contrastRatio(liftedTintedRgb, compositeRgb(liftedTintedRgb, 0.16, parseHexRgb('#041118'))) >= 4.5,
+  )
+
+  // Solid button contrast holds across full 0..255 grayscale including borderline #777777
   assert.equal(pickContrastTextOnAccent('#ffffff'), '#040711')
   assert.equal(pickContrastTextOnAccent('#1e1b4b'), '#ffffff')
+  for (let v = 0; v <= 255; v++) {
+    const hex = `#${v.toString(16).padStart(2, '0').repeat(3)}`
+    const fg = pickContrastTextOnAccent(hex)
+    const ratio = contrastRatio(parseHexRgb(fg), parseHexRgb(hex))
+    assert.ok(ratio >= 4.5, `pickContrastTextOnAccent(${hex}) -> ${fg} ratio ${ratio.toFixed(3)} < 4.5`)
+  }
 
   // Stardust density mapping
   assert.deepEqual(computeStardustCounts(0, 100, 280), {
@@ -387,11 +496,12 @@ test('settings controller: live preview does not persist, cancel reverts, save r
   assert.equal(ctrl.getState().autostart.enabled, false)
   assert.equal(counts.setAutostart, 0, 'autostart must never be toggled automatically')
 
-  // 1. Live preview does NOT write to disk; cancel reverts cleanly
+  // 1. Live preview does NOT write to disk; dark custom hex input (#000000) stays preserved; cancel reverts cleanly
   ctrl.open('appearance')
-  ctrl.updateDraft({ theme: 'aurora', accent: '#fb7185', stardust_density: 85, soft_motion: false })
+  ctrl.updateDraft({ theme: 'aurora', accent: '#000000', stardust_density: 85, soft_motion: false })
   assert.equal(counts.save, 0, 'live preview must NOT call saveAppearance')
   assert.equal(ctrl.getEffectiveAppearance().theme, 'aurora')
+  assert.equal(ctrl.getEffectiveAppearance().accent, '#000000', 'user chosen #000000 must be preserved')
   assert.equal(ctrl.isAppearanceDirty(), true)
 
   ctrl.cancel()
@@ -554,6 +664,12 @@ test('UI placement, keyboard/Esc, pause compatibility, and offline preview sync 
     /useEffect\(\(\)\s*=>\s*\{\s*controllerRef\.current\?\.drawNow\(\)/,
   )
 
+  // SettingsPanel copy avoids blanket WCAG claims and states selected color remains unchanged
+  const settingsPanelSrc = readFileSync(path.join(rootDir, 'src', 'SettingsPanel.tsx'), 'utf8')
+  assert.ok(!/WCAG/i.test(settingsPanelSrc), 'SettingsPanel must not make blanket WCAG claims')
+  assert.ok(settingsPanelSrc.includes('已自动调亮文字'))
+  assert.ok(settingsPanelSrc.includes('所选颜色不变'))
+
   // Offline preview contains settings entry, tabs, 4 theme presets, and zero external URLs
   assert.ok(previewHtml.includes('btnOpenSettings'))
   assert.ok(previewHtml.includes('autostartSwitch'))
@@ -562,4 +678,5 @@ test('UI placement, keyboard/Esc, pause compatibility, and offline preview sync 
   assert.ok(previewHtml.includes('aurora'))
   assert.ok(previewHtml.includes('nebula'))
   assert.ok(previewHtml.includes('amber'))
+  assert.ok(!/WCAG/i.test(previewHtml), 'offline preview must be synced without blanket WCAG claims')
 })

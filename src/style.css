@@ -2672,6 +2672,10 @@ input {
   color: #ffffff;
 }
 
+.theme-preset-card.is-active .theme-preset-sub {
+  color: #cbd5e1;
+}
+
 .theme-swatch {
   position: relative;
   width: 30px;
