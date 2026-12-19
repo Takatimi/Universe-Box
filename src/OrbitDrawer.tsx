@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react'
 import type { DesktopItem, Target } from './native/types'
 import { decodeSatelliteTheme, getPlanetVisualType, getSatPalette } from './bridgeTheme'
+import { INTERNAL_DRAG_MIME, resolveItemCategory } from './dragClassify'
 import type { OpenDrawerTarget } from './OrbitStage'
 import { getSatellitesForMain } from './workspaceModel'
 
@@ -22,6 +24,7 @@ type Props = {
   allTargets: Target[]
   mainStars: Target[]
   items: DesktopItem[]
+  draggingItemId: string | null
   canPin: boolean
   canUpdateTarget: boolean
   canPickExternal: boolean
@@ -32,16 +35,22 @@ type Props = {
   onTogglePinTarget: (target: Target) => void
   onAssignItem: (itemId: string, targetId: string | null) => void
   onRemoveExternal: (item: DesktopItem) => void
+  onDragStartItem: (itemId: string) => void
+  onDragEndItem: () => void
   onCustomizePlanet: () => void
   onCustomizeSat: (satId: string) => void
   onOpenAddExternal: (targetId: string) => void
 }
 
 function itemSubtitle(item: DesktopItem): string {
-  if (item.missing) return '外部快捷方式 · 已失联'
+  if (item.missing) {
+    return item.source === 'external' ? '外部引用失联' : '快捷方式目标已失联'
+  }
   if (item.source === 'external') return '外部快捷方式'
-  if (item.kind === 'shortcut') return '桌面软件'
-  if (item.kind === 'folder') return '桌面文件夹'
+  const category = resolveItemCategory(item)
+  if (category === 'app') return '桌面软件'
+  if (category === 'other') return '桌面应用 (UWP)'
+  if (category === 'folder') return '桌面文件夹'
   return item.source === 'public' ? '公共桌面文件' : '桌面文件'
 }
 
@@ -51,6 +60,7 @@ export function OrbitDrawer({
   allTargets,
   mainStars,
   items,
+  draggingItemId,
   canPin,
   canUpdateTarget,
   canPickExternal,
@@ -61,10 +71,40 @@ export function OrbitDrawer({
   onTogglePinTarget,
   onAssignItem,
   onRemoveExternal,
+  onDragStartItem,
+  onDragEndItem,
   onCustomizePlanet,
   onCustomizeSat,
   onOpenAddExternal,
 }: Props) {
+  const suppressClickUntilRef = useRef(0)
+  const suppressClickItemIdRef = useRef<string | null>(null)
+  const draggingCardRef = useRef(false)
+  const [dragPassthrough, setDragPassthrough] = useState(false)
+
+  useEffect(() => {
+    suppressClickUntilRef.current = 0
+    suppressClickItemIdRef.current = null
+    draggingCardRef.current = false
+  }, [openDrawerTarget?.id])
+
+  useEffect(() => {
+    if (!draggingItemId) {
+      if (draggingCardRef.current) {
+        draggingCardRef.current = false
+        suppressClickUntilRef.current = Math.max(suppressClickUntilRef.current, Date.now() + 300)
+      }
+      setDragPassthrough(false)
+      return
+    }
+    // Defer pointer-events: none by one frame so Chromium/WebView2 completes drag ghost capture
+    // before letting underlying planets & satellites receive dragover/drop directly through the drawer.
+    const rafId = requestAnimationFrame(() => {
+      setDragPassthrough(true)
+    })
+    return () => cancelAnimationFrame(rafId)
+  }, [draggingItemId])
+
   if (!openDrawerTarget || !activeMain) return null
 
   const isMain = openDrawerTarget.type === 'main'
@@ -88,7 +128,13 @@ export function OrbitDrawer({
     : '分类快捷方式 · 支持拖入归类'
 
   return (
-    <div id="orbitDrawer" className="orbit-drawer" role="region" aria-label={title}>
+    <div
+      id="orbitDrawer"
+      data-drag-passthrough={dragPassthrough ? 'true' : 'false'}
+      className={`orbit-drawer${dragPassthrough ? ' is-drag-passthrough' : ''}`}
+      role="region"
+      aria-label={title}
+    >
       <div className="drawer-header">
         <div className="drawer-title-group">
           <span
@@ -161,21 +207,67 @@ export function OrbitDrawer({
           </div>
         ) : (
           items.map(item => {
+            const category = resolveItemCategory(item)
             const Icon =
-              item.kind === 'folder'
+              category === 'folder'
                 ? Folder
-                : item.kind === 'shortcut'
+                : category === 'app' || category === 'other'
                   ? ArrowUpRight
                   : File
+            const iconClass =
+              category === 'folder'
+                ? 'folder'
+                : category === 'app' || category === 'other'
+                  ? 'shortcut'
+                  : 'file'
             const isMissing = Boolean(item.missing)
+            const isDragging = draggingItemId === item.id
 
             return (
               <div
                 key={item.id}
-                className={`drawer-item-card${isMissing ? ' is-missing' : ''}`}
-                onClick={() => onLaunchItem(item)}
+                draggable={true}
+                data-drawer-item-id={item.id}
+                data-dragging={isDragging ? 'true' : 'false'}
+                title={`${item.name} — 点击启动，或按住左键拖到其他星球/卫星`}
+                className={`drawer-item-card${isMissing ? ' is-missing' : ''}${isDragging ? ' is-dragging' : ''}`}
+                onClick={() => {
+                  if (
+                    draggingCardRef.current ||
+                    (suppressClickItemIdRef.current === item.id &&
+                      Date.now() < suppressClickUntilRef.current)
+                  ) {
+                    return
+                  }
+                  onLaunchItem(item)
+                }}
+                onDragStart={e => {
+                  const sourceEl = e.target as HTMLElement | null
+                  if (sourceEl?.closest('.drawer-item-actions')) {
+                    e.preventDefault()
+                    return
+                  }
+                  draggingCardRef.current = true
+                  suppressClickItemIdRef.current = item.id
+                  suppressClickUntilRef.current = Date.now() + 450
+                  e.dataTransfer.effectAllowed = 'move'
+                  e.dataTransfer.setData(INTERNAL_DRAG_MIME, item.id)
+                  e.dataTransfer.setData('text/plain', item.id)
+                  try {
+                    e.dataTransfer.setDragImage?.(e.currentTarget, 24, 20)
+                  } catch {
+                    // Ignore synthetic DataTransfer environments
+                  }
+                  onDragStartItem(item.id)
+                }}
+                onDragEnd={() => {
+                  draggingCardRef.current = false
+                  suppressClickItemIdRef.current = item.id
+                  suppressClickUntilRef.current = Date.now() + 450
+                  onDragEndItem()
+                }}
               >
-                <div className={`drawer-item-icon ${item.kind}`}>
+                <div className={`drawer-item-icon ${iconClass}`}>
                   {item.iconUrl ? (
                     <img src={item.iconUrl} alt="" draggable={false} />
                   ) : isMissing ? (
@@ -186,7 +278,7 @@ export function OrbitDrawer({
                 </div>
 
                 <div className="drawer-item-body">
-                  <div className="drawer-item-name truncate" title={item.name}>
+                  <div className="drawer-item-name truncate">
                     {item.name}
                   </div>
                   <div
@@ -198,7 +290,12 @@ export function OrbitDrawer({
 
                 <div
                   className="drawer-item-actions"
+                  draggable={false}
                   onClick={e => e.stopPropagation()}
+                  onDragStart={e => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                  }}
                 >
                   {canPin && (
                     <button

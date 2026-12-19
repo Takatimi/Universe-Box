@@ -29,6 +29,8 @@ export type DesktopItemSource = 'user' | 'public' | 'external';
 
 export type DesktopItemKind = 'file' | 'folder' | 'shortcut';
 
+export type DesktopItemCategory = 'app' | 'file' | 'folder' | 'other';
+
 export type DesktopItem = {
   id: string;
   name: string;
@@ -40,6 +42,10 @@ export type DesktopItem = {
   pinOrder?: number;
   missing?: boolean;
   pinyinKeys?: string[];
+  /** Optional backend-resolved actual target category (e.g. .lnk -> .exe/UWP => 'app', dir => 'folder', doc => 'file') */
+  category?: DesktopItemCategory;
+  /** Optional backend-resolved lowercase target extension with leading dot (e.g. '.pdf', '.exe') or null */
+  targetExt?: string | null;
 };
 
 export type Workspace = {
@@ -123,6 +129,8 @@ export type PyWebviewApi = {
     mode?: PickMode,
   ) => Promise<unknown> | unknown;
   remove_external_item: (itemId: string) => Promise<unknown> | unknown;
+  arm_external_drop: (nonce: string, targetId: string) => Promise<unknown> | unknown;
+  commit_external_drop: (nonce: string, targetId: string) => Promise<unknown> | unknown;
 };
 
 export type PyWebviewNamespace = {
@@ -140,6 +148,8 @@ export const NATIVE_COMMANDS = {
   SET_PINNED: 'set_pinned',
   PICK_EXTERNAL_ITEMS: 'pick_external_items',
   REMOVE_EXTERNAL_ITEM: 'remove_external_item',
+  ARM_EXTERNAL_DROP: 'arm_external_drop',
+  COMMIT_EXTERNAL_DROP: 'commit_external_drop',
 } as const;
 
 export const NATIVE_EVENTS = {

@@ -36,13 +36,17 @@ test('REG-M1-03: preview/preview.html is self-contained, strictly offline, and s
   assert.ok(html.includes('staging-bay'), 'preview must include right floating glass staging bay')
   assert.ok(html.includes('orbit-drawer'), 'preview must include main/satellite content drawer')
 
-  // Must NOT include duplicate fake window controls or fabricated memory/CPU readouts
+  // Must NOT include duplicate fake window controls, fabricated memory/CPU readouts, or removed UI clutter
   assert.ok(!html.includes('win11-titlebar'), 'preview must not render duplicate fake titlebar')
   assert.ok(!html.includes('winMinBtn'), 'preview must not render fake minimize button')
   assert.ok(!html.includes('winMaxBtn'), 'preview must not render fake maximize button')
   assert.ok(!html.includes('winCloseBtn'), 'preview must not render fake close button')
   assert.ok(!html.includes('42 MB'), 'preview must not show fabricated hardcoded memory figure')
   assert.ok(!html.includes('0% CPU'), 'preview must not show fabricated hardcoded CPU figure')
+  assert.ok(!html.includes('rail-brand-header'), 'preview must not include removed top-left brand icon header')
+  assert.ok(!html.includes('btnAddExternalFooter'), 'preview must not include removed staging footer button')
+  assert.ok(html.includes('fileExtSearchInput'), 'preview must include file extension combobox search')
+  assert.ok(html.includes('is-drag-passthrough'), 'preview must include OrbitDrawer drag passthrough support')
 
   // Lifecycle, responsive, and WebView2 drag-and-drop compliance
   assert.ok(html.includes('visibilitychange'), 'preview must include visibility pause listener')

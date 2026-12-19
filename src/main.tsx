@@ -24,16 +24,23 @@ import {
   type SatEmblemTypeId,
 } from './bridgeTheme'
 import {
+  ALL_FILE_EXTENSIONS,
   cancelOrEndDrag,
   enterDragTarget,
   executeDropClassify,
+  executeExternalDrop,
   INITIAL_DRAG_STATE,
+  INTERNAL_DRAG_MIME,
+  isAnyDragActive,
+  isExternalFileTransfer,
+  isInternalItemTransfer,
   isOrbitMotionActive,
   leaveDragTarget,
   planAutoOrganize,
   popRollbackBatch,
   pushRollbackBatch,
   startDragItem,
+  startExternalDrag,
   type DragClassifyState,
   type RollbackBatch,
   type StagingFilter,
@@ -75,6 +82,8 @@ type Adapter = {
   setPinned?(kind: PinKind, id: string, pinned: boolean): Promise<Workspace>
   pickExternalItems?(targetId: string | null, mode?: PickMode): Promise<Workspace>
   removeExternalItem?(itemId: string): Promise<Workspace>
+  armExternalDrop?(nonce: string, targetId: string): void
+  commitExternalDrop?(nonce: string, targetId: string): Promise<Workspace>
   onDesktopChanged(callback: () => void): Promise<() => void>
   onWindowVisibilityChanged(callback: (visible: boolean) => void): Promise<() => void>
 }
@@ -92,6 +101,8 @@ type State = {
   activeMainId: string | null
   openDrawerTarget: OpenDrawerTarget
   desktopFilter: StagingFilter
+  fileExtQuery: string
+  fileExtExact: boolean
   userMotionEnabled: boolean
   windowVisible: boolean
   drag: DragClassifyState
@@ -142,6 +153,8 @@ import.meta.hot?.dispose(() => {
 function formatError(reason: unknown): string {
   if (reason && typeof reason === 'object') {
     const code = 'code' in reason ? String((reason as { code?: unknown }).code) : ''
+    if (code === 'NOT_READY') return '桌面尚未就绪，请稍后重试'
+    if (code === 'INVALID_ARGUMENT') return '拖入或操作参数无效，已保留原状态'
     if (code === 'DUPLICATE_ITEM') return '所选外部项目已存在，未重复添加'
     if (code === 'UNSUPPORTED_FILE') return '不支持该文件类型或路径（仅限本地常规文件/文件夹）'
     if (code === 'TARGET_PROTECTED') return '至少需要保留一个主星球，无法删除'
@@ -160,11 +173,41 @@ function formatError(reason: unknown): string {
 function mount(api: Adapter, demo: boolean) {
   let toastSeq = 0
   let toastTimer: ReturnType<typeof setTimeout> | undefined
+  // B4: Record draggingItemId synchronously in ref during onDragStart, and defer React visual state
+  // to requestAnimationFrame so synchronous re-render never aborts WebView2/Edge native drag initiation.
+  let draggingItemIdRef: string | null = null
+  let dragStartRafId: number | null = null
+
+  function clearDragState() {
+    draggingItemIdRef = null
+    if (dragStartRafId !== null) {
+      cancelAnimationFrame(dragStartRafId)
+      dragStartRafId = null
+    }
+    set({ drag: cancelOrEndDrag() })
+  }
+
+  function beginInternalDrag(itemId: string) {
+    const cleaned = itemId.trim()
+    if (!cleaned) return
+    draggingItemIdRef = cleaned
+    if (dragStartRafId !== null) {
+      cancelAnimationFrame(dragStartRafId)
+    }
+    dragStartRafId = requestAnimationFrame(() => {
+      dragStartRafId = null
+      if (draggingItemIdRef === cleaned) {
+        set({ drag: startDragItem(cleaned) })
+      }
+    })
+  }
 
   const useStore = create<State>(() => ({
     activeMainId: null,
     openDrawerTarget: null,
     desktopFilter: 'all',
+    fileExtQuery: ALL_FILE_EXTENSIONS,
+    fileExtExact: false,
     userMotionEnabled: true,
     windowVisible: demo,
     drag: INITIAL_DRAG_STATE,
@@ -250,9 +293,9 @@ function mount(api: Adapter, demo: boolean) {
     transferredId: string | null,
   ) {
     const state = useStore.getState()
-    const itemId = transferredId || state.drag.draggingItemId
+    const itemId = transferredId || draggingItemIdRef || state.drag.draggingItemId
     // Always clear drag & highlight immediately so motion resumes & no stale highlight remains
-    set({ drag: cancelOrEndDrag() })
+    clearDragState()
     if (!itemId) return
 
     const item = state.data?.items.find(i => i.id === itemId)
@@ -284,9 +327,110 @@ function mount(api: Adapter, demo: boolean) {
     })
   }
 
+  function handleDropToStaging(transferredId: string | null) {
+    const state = useStore.getState()
+    const itemId = transferredId || draggingItemIdRef || state.drag.draggingItemId
+    clearDragState()
+    if (!itemId) return
+    const item = state.data?.items.find(i => i.id === itemId)
+    // Only unbind when actively dragged from an assigned planet/satellite into StagingBay
+    if (!item || item.targetId === null) return
+    assign(itemId, null)
+  }
+
+  function handleExternalDropOnTarget(
+    targetId: string,
+    kind: 'main' | 'satellite',
+    files: File[],
+  ) {
+    const state = useStore.getState()
+    // Immediately clear drag & highlight so orbits resume and no stale highlight remains
+    clearDragState()
+
+    if (!files || files.length === 0) {
+      showToast('未检测到可拖入的文件或文件夹（原件未变动）', 'info')
+      return
+    }
+
+    const webview = (
+      window as Window & {
+        chrome?: {
+          webview?: {
+            postMessageWithAdditionalObjects?: (message: string, objs: unknown[]) => void
+          }
+        }
+      }
+    ).chrome?.webview
+    const postFiles =
+      typeof webview?.postMessageWithAdditionalObjects === 'function'
+        ? webview.postMessageWithAdditionalObjects.bind(webview)
+        : null
+
+    if (!postFiles || !api.armExternalDrop || !api.commitExternalDrop) {
+      showToast('预览模式不支持系统文件原生拖入，请在客户端实机体验', 'info')
+      return
+    }
+
+    const target = state.data?.targets.find(t => t.id === targetId)
+    const targetName = target?.name ?? (kind === 'main' ? '主星球' : '卫星')
+
+    // Frozen M2 external drop protocol:
+    // (1) Sync arm_external_drop(nonce, targetId) -> (2) Sync postMessageWithAdditionalObjects('FilesDropped', objs)
+    // -> (3) Serialized commit_external_drop(nonce, targetId) via session.update.
+    // Any sync failure in (1) or (2) aborts cleanly without invoking (3) or mutating state.
+    void executeExternalDrop({
+      targetId,
+      targetKind: kind,
+      files,
+      armExternalDrop: api.armExternalDrop,
+      postMessageWithAdditionalObjects: postFiles,
+      commitExternalDrop: (nonce, tid) =>
+        new Promise<Workspace>((resolve, reject) => {
+          void session.update(async () => {
+            try {
+              const next = await api.commitExternalDrop!(nonce, tid)
+              resolve(next)
+              return next
+            } catch (err) {
+              reject(err)
+              throw err
+            }
+          })
+        }),
+    }).then(outcome => {
+      if (outcome.status === 'imported') {
+        if (kind === 'main') triggerShockwave()
+        showToast(
+          kind === 'main'
+            ? `已创建应用内快捷方式并归入主星球「${targetName}」（原件未移动）`
+            : `已创建应用内快捷方式并归入卫星「${targetName}」（原件未移动）`,
+          'info',
+        )
+        return
+      }
+      if (outcome.status === 'failed') {
+        // When arm or post failed, session.update was never called; surface error directly.
+        if (outcome.stage !== 'commit') {
+          fail(outcome.error)
+        }
+        return
+      }
+      if (outcome.reason === 'preview-unsupported') {
+        showToast('预览模式不支持系统文件原生拖入，请在客户端实机体验', 'info')
+      } else {
+        showToast('仅拖到主星球或卫星上才会创建引用，已取消本次拖入（原件未变动）', 'info')
+      }
+    })
+  }
+
   function launch(item: DesktopItem) {
     if (item.missing) {
-      showToast(`外部原件已失联：${item.name}，可点击移除按钮清理引用`, 'error')
+      showToast(
+        item.source === 'external'
+          ? `外部引用失联：${item.name}，可点击移除按钮清理引用`
+          : `快捷方式目标已失联：${item.name}，请检查桌面原快捷方式目标`,
+        'error',
+      )
       return
     }
     api
@@ -485,6 +629,8 @@ function mount(api: Adapter, demo: boolean) {
       activeMainId,
       openDrawerTarget,
       desktopFilter,
+      fileExtQuery,
+      fileExtExact,
       userMotionEnabled,
       windowVisible,
       drag,
@@ -537,10 +683,14 @@ function mount(api: Adapter, demo: boolean) {
         }
         if (e.key === 'Escape') {
           const st = useStore.getState()
-          if (st.drag.draggingItemId) {
+          if (isAnyDragActive(st.drag) || draggingItemIdRef !== null) {
             e.preventDefault()
-            // Strict requirement: cancelling drag NEVER calls assignItem(itemId, null)
-            set({ drag: cancelOrEndDrag() })
+            // Strict requirement: cancelling drag NEVER calls assignItem(itemId, null) or commitExternalDrop
+            const wasExternal = st.drag.externalDragActive
+            clearDragState()
+            if (wasExternal) {
+              showToast('已取消外部拖入（原件未变动）', 'info')
+            }
             return
           }
           if (st.modalMode) {
@@ -564,6 +714,94 @@ function mount(api: Adapter, demo: boolean) {
       }
       window.addEventListener('keydown', onKeyDown)
       return () => window.removeEventListener('keydown', onKeyDown)
+    }, [])
+
+    // Global drag lifecycle guards:
+    // 1. Cleanly reset internal/external drag state on dragend or window blur (no stuck freeze/highlight).
+    // 2. Intercept external OS file/folder dragenter/dragover/dragleave/drop at window level so orbits freeze
+    //    immediately and dropping on blank space NEVER navigates or opens originals.
+    useEffect(() => {
+      let externalDepth = 0
+
+      function onWindowDragEnd() {
+        externalDepth = 0
+        if (isAnyDragActive(useStore.getState().drag) || draggingItemIdRef !== null) {
+          clearDragState()
+        }
+      }
+
+      function onWindowBlur() {
+        externalDepth = 0
+        if (useStore.getState().drag.externalDragActive) {
+          clearDragState()
+        }
+      }
+
+      function onWindowDragEnter(e: globalThis.DragEvent) {
+        if (!isExternalFileTransfer(e.dataTransfer)) return
+        e.preventDefault()
+        externalDepth += 1
+        const st = useStore.getState()
+        if (!st.drag.externalDragActive) {
+          set({ drag: startExternalDrag(e.dataTransfer?.files?.length ?? 0) })
+        }
+      }
+
+      function onWindowDragOver(e: globalThis.DragEvent) {
+        if (!isExternalFileTransfer(e.dataTransfer)) return
+        e.preventDefault()
+        const st = useStore.getState()
+        if (!st.drag.externalDragActive) {
+          set({ drag: startExternalDrag(e.dataTransfer?.files?.length ?? 0) })
+        }
+        const targetEl = (e.target as HTMLElement | null)?.closest?.(
+          '[data-drop-target="main"], [data-drop-target="satellite"], [data-drop-target="main-rail"]',
+        )
+        if (!targetEl && e.dataTransfer) {
+          e.dataTransfer.dropEffect = 'none'
+          if (st.drag.dragOverTargetId !== null) {
+            set(s => ({
+              drag: { ...s.drag, dragOverTargetId: null, dragOverKind: null },
+            }))
+          }
+        }
+      }
+
+      function onWindowDragLeave(e: globalThis.DragEvent) {
+        if (!useStore.getState().drag.externalDragActive) return
+        externalDepth = Math.max(0, externalDepth - 1)
+        if (externalDepth === 0 || e.relatedTarget === null) {
+          externalDepth = 0
+          clearDragState()
+        }
+      }
+
+      function onWindowDrop(e: globalThis.DragEvent) {
+        if (!isExternalFileTransfer(e.dataTransfer) && !useStore.getState().drag.externalDragActive) {
+          return
+        }
+        // Blank-area or StagingBay external drop: prevent browser/WebView2 from opening the file,
+        // clear drag/highlight cleanly, and NEVER call arm/commitExternalDrop or mutate assignments.
+        e.preventDefault()
+        externalDepth = 0
+        clearDragState()
+        showToast('未落到主星球或卫星上，已取消外部拖入（原件未变动）', 'info')
+      }
+
+      window.addEventListener('dragend', onWindowDragEnd)
+      window.addEventListener('blur', onWindowBlur)
+      window.addEventListener('dragenter', onWindowDragEnter)
+      window.addEventListener('dragover', onWindowDragOver)
+      window.addEventListener('dragleave', onWindowDragLeave)
+      window.addEventListener('drop', onWindowDrop)
+      return () => {
+        window.removeEventListener('dragend', onWindowDragEnd)
+        window.removeEventListener('blur', onWindowBlur)
+        window.removeEventListener('dragenter', onWindowDragEnter)
+        window.removeEventListener('dragover', onWindowDragOver)
+        window.removeEventListener('dragleave', onWindowDragLeave)
+        window.removeEventListener('drop', onWindowDrop)
+      }
     }, [])
 
     const items = data?.items ?? []
@@ -617,8 +855,10 @@ function mount(api: Adapter, demo: boolean) {
       userMotionEnabled,
       windowVisible,
       draggingItemId: drag.draggingItemId,
+      externalDragActive: drag.externalDragActive,
       reducedMotion,
     })
+    const anyDragActive = isAnyDragActive(drag)
 
     // Quick-put destination: open drawer target if any, else active main planet
     const quickAssignTarget = useMemo(() => {
@@ -631,45 +871,13 @@ function mount(api: Adapter, demo: boolean) {
     return (
       <div
         id="appShell"
-        className={`app-shell${!demo ? ' is-native' : ''}${!motionActive ? ' motion-paused' : ''}${drag.draggingItemId ? ' is-dragging-item' : ''}`}
+        className={`app-shell${!demo ? ' is-native' : ''}${!motionActive ? ' motion-paused' : ''}${anyDragActive ? ' is-dragging-item' : ''}${drag.externalDragActive ? ' is-external-dragging' : ''}`}
       >
         {/* Main Workspace Body (relies on native OS window titlebar & controls; zero duplicate fake controls) */}
         <div className="workspace-body">
           {/* Left Compact Navigation Rail (~212px) */}
           <aside className="nav-rail" aria-label="我的星系导航">
             <div className="nav-rail-top">
-              {/* Compact Non-Control Brand Identity */}
-              <div className="rail-brand-header">
-                <span className="rail-brand-icon" aria-hidden="true">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
-                    <defs>
-                      <linearGradient id="ubLogoGrad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-                        <stop offset="0%" stopColor="#38bdf8" />
-                        <stop offset="55%" stopColor="#a855f7" />
-                        <stop offset="100%" stopColor="#2dd4bf" />
-                      </linearGradient>
-                    </defs>
-                    <rect width="24" height="24" rx="6" fill="#0b1530" />
-                    <ellipse
-                      cx="12"
-                      cy="12"
-                      rx="8.5"
-                      ry="4"
-                      transform="rotate(-24 12 12)"
-                      stroke="url(#ubLogoGrad)"
-                      strokeWidth="1.4"
-                    />
-                    <circle cx="12" cy="12" r="4.2" fill="url(#ubLogoGrad)" />
-                    <circle cx="18.2" cy="9.1" r="1.4" fill="#f5d08a" />
-                  </svg>
-                </span>
-                <div className="rail-brand-copy">
-                  <span className="rail-brand-name">宇宙盒</span>
-                  <span className="rail-brand-sub">Universe Box</span>
-                </div>
-                {demo && <span className="rail-demo-badge">离线预览</span>}
-              </div>
-
               {api.createTarget && (
                 <div className="nav-new-planet-wrap">
                   <button
@@ -697,11 +905,15 @@ function mount(api: Adapter, demo: boolean) {
                     (counts.get(star.id) ?? 0) +
                     starSats.reduce((sum, s) => sum + (counts.get(s.id) ?? 0), 0)
                   const visual = getPlanetVisualType(star.planetTheme, star.id)
+                  const isRailDropActive = Boolean(anyDragActive && drag.dragOverTargetId === star.id)
                   return (
                     <button
                       key={star.id}
                       type="button"
-                      className={`rail-item${active ? ' active' : ''}`}
+                      data-drop-target="main-rail"
+                      data-target-id={star.id}
+                      data-drop-active={isRailDropActive ? 'true' : 'false'}
+                      className={`rail-item${active ? ' active' : ''}${isRailDropActive ? ' drop-active' : ''}`}
                       aria-pressed={active}
                       onClick={() =>
                         set({
@@ -709,6 +921,81 @@ function mount(api: Adapter, demo: boolean) {
                           openDrawerTarget: null,
                         })
                       }
+                      onDragEnter={e => {
+                        const isExt = isExternalFileTransfer(e.dataTransfer)
+                        const isInt =
+                          !isExt &&
+                          isInternalItemTransfer(
+                            e.dataTransfer,
+                            draggingItemIdRef || drag.draggingItemId,
+                          )
+                        if (!isExt && !isInt) return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        set(s => {
+                          const base = isExt
+                            ? s.drag.externalDragActive
+                              ? s.drag
+                              : startExternalDrag(e.dataTransfer?.files?.length ?? 0)
+                            : s.drag.draggingItemId
+                              ? s.drag
+                              : draggingItemIdRef
+                                ? startDragItem(draggingItemIdRef)
+                                : s.drag
+                          return { drag: enterDragTarget(base, star.id, 'main') }
+                        })
+                      }}
+                      onDragOver={e => {
+                        const isExt = isExternalFileTransfer(e.dataTransfer)
+                        const isInt =
+                          !isExt &&
+                          isInternalItemTransfer(
+                            e.dataTransfer,
+                            draggingItemIdRef || drag.draggingItemId,
+                          )
+                        if (!isExt && !isInt) return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        if (e.dataTransfer) {
+                          e.dataTransfer.dropEffect = isExt ? 'copy' : 'move'
+                        }
+                        set(s => {
+                          const base = isExt
+                            ? s.drag.externalDragActive
+                              ? s.drag
+                              : startExternalDrag(e.dataTransfer?.files?.length ?? 0)
+                            : s.drag.draggingItemId
+                              ? s.drag
+                              : draggingItemIdRef
+                                ? startDragItem(draggingItemIdRef)
+                                : s.drag
+                          return { drag: enterDragTarget(base, star.id, 'main') }
+                        })
+                      }}
+                      onDragLeave={e => {
+                        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+                        set(s => ({ drag: leaveDragTarget(s.drag, star.id) }))
+                      }}
+                      onDrop={e => {
+                        const isExt = isExternalFileTransfer(e.dataTransfer)
+                        const isInt =
+                          !isExt &&
+                          isInternalItemTransfer(
+                            e.dataTransfer,
+                            draggingItemIdRef || drag.draggingItemId,
+                          )
+                        if (!isExt && !isInt) return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        if (isExt) {
+                          handleExternalDropOnTarget(star.id, 'main', Array.from(e.dataTransfer?.files ?? []))
+                          return
+                        }
+                        const custom = e.dataTransfer?.getData(INTERNAL_DRAG_MIME)
+                        const plain = e.dataTransfer?.getData('text/plain')
+                        const transferredId = (custom && custom.trim()) || (plain && plain.trim()) || null
+                        handleDropOnTarget(star.id, 'main', transferredId)
+                      }}
                     >
                       <span className="rail-item-left">
                         <Globe
@@ -887,6 +1174,7 @@ function mount(api: Adapter, demo: boolean) {
                 openDrawerTarget={openDrawerTarget}
                 motionActive={motionActive}
                 draggingItemId={drag.draggingItemId}
+                externalDragActive={drag.externalDragActive}
                 dragOverTargetId={drag.dragOverTargetId}
                 shockwaveTick={shockwaveTick}
                 onSelectMain={mainId =>
@@ -905,13 +1193,25 @@ function mount(api: Adapter, demo: boolean) {
                         : { type: 'sat', id: satId },
                   }))
                 }
-                onDragEnterTarget={(targetId, kind) =>
-                  set(s => ({ drag: enterDragTarget(s.drag, targetId, kind) }))
+                onDragEnterTarget={(targetId, kind, isExternal) =>
+                  set(s => {
+                    const base = isExternal
+                      ? s.drag.externalDragActive
+                        ? s.drag
+                        : startExternalDrag(s.drag.externalFileCount)
+                      : s.drag.draggingItemId
+                        ? s.drag
+                        : draggingItemIdRef
+                          ? startDragItem(draggingItemIdRef)
+                          : s.drag
+                    return { drag: enterDragTarget(base, targetId, kind) }
+                  })
                 }
                 onDragLeaveTarget={targetId =>
                   set(s => ({ drag: leaveDragTarget(s.drag, targetId) }))
                 }
                 onDropOnTarget={handleDropOnTarget}
+                onExternalDropOnTarget={handleExternalDropOnTarget}
               />
 
               {/* Main Planet / Satellite Content Drawer */}
@@ -921,6 +1221,7 @@ function mount(api: Adapter, demo: boolean) {
                 allTargets={targets}
                 mainStars={mainStars}
                 items={drawerItems}
+                draggingItemId={drag.draggingItemId}
                 canPin={Boolean(api.setPinned)}
                 canUpdateTarget={Boolean(api.updateTarget)}
                 canPickExternal={Boolean(api.pickExternalItems)}
@@ -933,6 +1234,8 @@ function mount(api: Adapter, demo: boolean) {
                 }
                 onAssignItem={(itemId, targetId) => assign(itemId, targetId)}
                 onRemoveExternal={removeExternal}
+                onDragStartItem={beginInternalDrag}
+                onDragEndItem={clearDragState}
                 onCustomizePlanet={() => {
                   if (activeMain) {
                     set({ modalMode: { type: 'edit-planet', targetId: activeMain.id } })
@@ -1023,27 +1326,41 @@ function mount(api: Adapter, demo: boolean) {
             <StagingBay
               items={items}
               filter={desktopFilter}
+              fileExtQuery={fileExtQuery}
+              fileExtExact={fileExtExact}
               draggingItemId={drag.draggingItemId}
+              isStagingDropActive={Boolean(
+                drag.draggingItemId &&
+                  drag.dragOverKind === 'staging' &&
+                  drag.dragOverTargetId === '__staging__',
+              )}
               allTargets={targets}
               mainStars={mainStars}
               quickAssignTargetId={quickAssignTarget?.id ?? null}
               quickAssignLabel={quickAssignTarget?.name ?? '主星球'}
               hasData={Boolean(data)}
-              canPickExternal={Boolean(api.pickExternalItems)}
               onChangeFilter={filter => set({ desktopFilter: filter })}
+              onChangeFileExt={(query, exact) => set({ fileExtQuery: query, fileExtExact: exact })}
               onRefresh={() => (data ? void session.update(api.getWorkspace) : void session.start())}
-              onDragStartItem={itemId => set({ drag: startDragItem(itemId) })}
-              onDragEndItem={() => set({ drag: cancelOrEndDrag() })}
+              onDragStartItem={beginInternalDrag}
+              onDragEndItem={clearDragState}
+              onDragEnterStaging={() => {
+                const activeId = draggingItemIdRef || useStore.getState().drag.draggingItemId
+                if (!activeId) return
+                const draggedItem = useStore.getState().data?.items.find(i => i.id === activeId)
+                // Only highlight StagingBay when dragging an assigned item back to unbind
+                if (!draggedItem || draggedItem.targetId === null) return
+                set(s => {
+                  const base = s.drag.draggingItemId ? s.drag : startDragItem(activeId)
+                  return { drag: enterDragTarget(base, '__staging__', 'staging') }
+                })
+              }}
+              onDragLeaveStaging={() =>
+                set(s => ({ drag: leaveDragTarget(s.drag, '__staging__') }))
+              }
+              onDropToStaging={handleDropToStaging}
               onQuickAssign={(itemId, targetId) => assign(itemId, targetId)}
               onLaunchItem={launch}
-              onOpenAddExternal={() =>
-                set({
-                  modalMode: {
-                    type: 'add-external',
-                    defaultTargetId: openDrawerTarget?.id ?? activeMain?.id ?? null,
-                  },
-                })
-              }
             />
 
             {/* Floating Toast Feedback */}
@@ -1089,6 +1406,7 @@ function mount(api: Adapter, demo: boolean) {
   window.addEventListener('pageshow', restore)
   return () => {
     if (toastTimer) clearTimeout(toastTimer)
+    if (dragStartRafId !== null) cancelAnimationFrame(dragStartRafId)
     session.stop()
     window.removeEventListener('pagehide', session.stop)
     window.removeEventListener('pageshow', restore)

@@ -1,6 +1,7 @@
 import { NativeAdapterError, normalizeBackendEnvelopeError } from './errors';
 import type {
   DesktopItem,
+  DesktopItemCategory,
   DesktopItemKind,
   DesktopItemSource,
   PickMode,
@@ -22,6 +23,13 @@ const VALID_KINDS: ReadonlySet<DesktopItemKind> = new Set<DesktopItemKind>([
   'file',
   'folder',
   'shortcut',
+]);
+
+const VALID_CATEGORIES: ReadonlySet<DesktopItemCategory> = new Set<DesktopItemCategory>([
+  'app',
+  'file',
+  'folder',
+  'other',
 ]);
 
 const VALID_ROLES: ReadonlySet<TargetRole> = new Set<TargetRole>(['main', 'satellite']);
@@ -456,6 +464,26 @@ export function validateDesktopItem(
       invalidResponse(operation, `items[${index}].pinyinKeys must be a string array`);
     }
     item.pinyinKeys = value.pinyinKeys as string[];
+  }
+
+  if (value.category !== undefined) {
+    if (
+      typeof value.category !== 'string' ||
+      !VALID_CATEGORIES.has(value.category as DesktopItemCategory)
+    ) {
+      invalidResponse(
+        operation,
+        `items[${index}].category must be "app", "file", "folder", or "other"`,
+      );
+    }
+    item.category = value.category as DesktopItemCategory;
+  }
+
+  if (value.targetExt !== undefined) {
+    if (value.targetExt !== null && typeof value.targetExt !== 'string') {
+      invalidResponse(operation, `items[${index}].targetExt must be a string or null`);
+    }
+    item.targetExt = value.targetExt;
   }
 
   return item;
