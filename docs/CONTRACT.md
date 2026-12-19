@@ -30,7 +30,7 @@ type Api = {
 所有 get_workspace 与 assign_item 共用前端串行队列，卸载丢弃旧响应并移除监听。后端串行执行。首次成功取快照前写入和启动返回 NOT_READY，桥接未就绪时等待就绪再取快照，不自动重放启动或写入。错误使用固定消息，不返回系统路径。
 window CustomEvent.detail 传递 desktop-changed（null，目录变动防抖或归类成功后重新取快照）及 window-visibility-changed（{visible:boolean}）。初始按隐藏暂停，后端在首次快照后同步，隐藏、最小化或失焦均为 false。
 
-* 仅枚举 Windows 已知文件夹 Desktop 和 PublicDesktop 的直接子项，忽略隐藏、系统项，不递归或跟随链接扫描。name 为显示名。同名不同来源独立保留。id 为来源与规范化绝对路径 UTF-16LE 的 SHA-256 十六进制摘要，重启稳定，改名视为新项。目标 ID 持久化，名称变更不影响 ID。
+* 仅枚举 Windows 已知文件夹 Desktop 和 PublicDesktop 的直接子项，忽略隐藏、系统项，不递归或跟随链接扫描。name 为显示名。同名不同来源独立保留。首次登记沿用来源与规范化绝对路径 UTF-16LE 的 SHA-256 十六进制摘要。已有身份记录时，同一来源内可唯一辨认的改名保留 ID，旧路径被另一个对象占用时为新对象分配独立 ID。详见 [增量扫描与验证](INCREMENTAL_SCAN.md)。目标 ID 持久化，名称变更不影响 ID。
 * iconUrl 为 Windows Shell 提取真实图标的 data:image/png;base64,...，缓存由后端管理，失败返回 null。前端不拼路径，不用模拟图标冒充真实图标。
 * 拖放仅提交两个 ID，null 清除归属。后端校验索引与目标，串行原子写入应用数据目录 assignments.json，成功再发布快照与事件，重复写同一归属幂等。失败保留旧状态，前端回滚。绝不移动、复制、删除桌面原件。
 * 启动只接受当前索引 ID，重新验证来源和条目存在，调用 Windows Shell 打开原项（含 .lnk 和 .url），不接受路径、命令或参数。成功仅表示系统已接收。

@@ -224,7 +224,7 @@ def main():
         window.events.before_show += lambda: install_caption(window.native)
         window.events.loaded += on_load
         window.events.closed += stop.set
-        observer = watch(desktop.shell.roots(), changed)
+        observer = watch(desktop.shell.roots(), changed, desktop.invalidate_membership)
         try:
             webview.start(pump, gui="edgechromium", debug=False, icon=str(icon_path))
         finally:
