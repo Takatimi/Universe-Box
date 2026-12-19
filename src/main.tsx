@@ -853,7 +853,7 @@ function mount(api: Adapter, demo: boolean) {
                 onLocateItem={item => {
                   if (!item.targetId) {
                     set({ openDrawerTarget: null, desktopFilter: 'all' })
-                    showToast(`「${item.name}」位于右侧桌面待整理区`, 'info')
+                    showToast(`「${item.name}」位于桌面待整理区`, 'info')
                     return
                   }
                   const target = targets.find(t => t.id === item.targetId)

@@ -69,7 +69,7 @@ export function StagingBay({
             <Monitor size={14} className="text-sky-400 shrink-0" />
             <span>桌面待整理区</span>
           </h3>
-          <p className="staging-subtitle">拖拽至左侧主星球或卫星</p>
+          <p className="staging-subtitle">拖到主星或卫星即可归类</p>
         </div>
         <div className="staging-header-right">
           <button
