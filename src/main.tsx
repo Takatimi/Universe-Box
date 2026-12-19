@@ -43,6 +43,7 @@ import {
   startDragItem,
   startExternalDrag,
   type DragClassifyState,
+  type ExternalDropEnvelope,
   type RollbackBatch,
   type StagingFilter,
 } from './dragClassify'
@@ -83,7 +84,6 @@ type Adapter = {
   setPinned?(kind: PinKind, id: string, pinned: boolean): Promise<Workspace>
   pickExternalItems?(targetId: string | null, mode?: PickMode): Promise<Workspace>
   removeExternalItem?(itemId: string): Promise<Workspace>
-  armExternalDrop?(nonce: string, targetId: string): void
   commitExternalDrop?(nonce: string, targetId: string): Promise<Workspace>
   onDesktopChanged(callback: () => void): Promise<() => void>
   onWindowVisibilityChanged(callback: (visible: boolean) => void): Promise<() => void>
@@ -389,7 +389,10 @@ function mount(api: Adapter, demo: boolean) {
       window as Window & {
         chrome?: {
           webview?: {
-            postMessageWithAdditionalObjects?: (message: string, objs: unknown[]) => void
+            postMessageWithAdditionalObjects?: (
+              message: ExternalDropEnvelope,
+              objs: unknown[],
+            ) => void
           }
         }
       }
@@ -399,7 +402,7 @@ function mount(api: Adapter, demo: boolean) {
         ? webview.postMessageWithAdditionalObjects.bind(webview)
         : null
 
-    if (!postFiles || !api.armExternalDrop || !api.commitExternalDrop) {
+    if (!postFiles || !api.commitExternalDrop) {
       showToast('预览模式不支持系统文件原生拖入，请在客户端实机体验', 'info')
       return
     }
@@ -407,15 +410,14 @@ function mount(api: Adapter, demo: boolean) {
     const target = state.data?.targets.find(t => t.id === targetId)
     const targetName = target?.name ?? (kind === 'main' ? '主星球' : '卫星')
 
-    // Frozen M2 external drop protocol:
-    // (1) Sync arm_external_drop(nonce, targetId) -> (2) Sync postMessageWithAdditionalObjects('FilesDropped', objs)
-    // -> (3) Serialized commit_external_drop(nonce, targetId) via session.update.
-    // Any sync failure in (1) or (2) aborts cleanly without invoking (3) or mutating state.
+    // Single-event atomic external drop protocol (`ub-external-drop`):
+    // (1) Sync postMessageWithAdditionalObjects({ type: 'ub-external-drop', nonce, targetId }, objs)
+    // -> (2) Serialized commit_external_drop(nonce, targetId) via session.update.
+    // Any sync failure in (1) aborts cleanly without invoking (2) or mutating state.
     void executeExternalDrop({
       targetId,
       targetKind: kind,
       files,
-      armExternalDrop: api.armExternalDrop,
       postMessageWithAdditionalObjects: postFiles,
       commitExternalDrop: (nonce, tid) =>
         new Promise<Workspace>((resolve, reject) => {
@@ -442,7 +444,7 @@ function mount(api: Adapter, demo: boolean) {
         return
       }
       if (outcome.status === 'failed') {
-        // When arm or post failed, session.update was never called; surface error directly.
+        // When post failed, session.update was never called; surface error directly.
         if (outcome.stage !== 'commit') {
           fail(outcome.error)
         }
@@ -814,7 +816,7 @@ function mount(api: Adapter, demo: boolean) {
           return
         }
         // Blank-area or StagingBay external drop: prevent browser/WebView2 from opening the file,
-        // clear drag/highlight cleanly, and NEVER call arm/commitExternalDrop or mutate assignments.
+        // clear drag/highlight cleanly, and NEVER call postMessageWithAdditionalObjects or commitExternalDrop.
         e.preventDefault()
         externalDepth = 0
         clearDragState()

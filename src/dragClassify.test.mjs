@@ -35,7 +35,7 @@ import {
   resolveItemExtension,
   startDragItem,
   startExternalDrag,
-  WEBVIEW2_FILES_DROPPED_MESSAGE,
+  UB_EXTERNAL_DROP_TYPE,
 } from './dragClassify.ts'
 import * as mock from './mock.ts'
 import { createSession } from './session.ts'
@@ -462,7 +462,7 @@ test('four-category resolution: .exe/.lnk->.exe -> app, UWP(other) -> all only, 
   assert.equal(matchesFileExtension('.docx', '.doc', { exact: true }), false)
 })
 
-test('native external drop enforces arm(nonce,targetId) -> postMessage("FilesDropped",files) -> commit(nonce,targetId), strict abort on errors, and ignores blank/Esc/staging', async () => {
+test('native external drop enforces atomic postMessage({type:"ub-external-drop",nonce,targetId},files) -> commit(nonce,targetId), aborts on throw, and ignores blank/Esc/staging', async () => {
   mock.resetMockWorkspace()
 
   // Transfer type discrimination: internal MIME vs external Files
@@ -526,9 +526,8 @@ test('native external drop enforces arm(nonce,targetId) -> postMessage("FilesDro
     'cancelling external drag must preserve manual pause state',
   )
 
-  // 1. Blank area, null target, and StagingBay MUST NEVER call arm, postMessage, or commit
+  // 1. Blank area, null target, and StagingBay MUST NEVER call postMessage or commit
   const forbiddenCalls = []
-  const spyArm = (n, t) => forbiddenCalls.push(['arm', n, t])
   const spyPost = (m, f) => forbiddenCalls.push(['post', m, f])
   const spyCommit = async (n, t) => {
     forbiddenCalls.push(['commit', n, t])
@@ -539,7 +538,6 @@ test('native external drop enforces arm(nonce,targetId) -> postMessage("FilesDro
     targetId: null,
     targetKind: null,
     files: [{ name: 'report.pdf' }],
-    armExternalDrop: spyArm,
     postMessageWithAdditionalObjects: spyPost,
     commitExternalDrop: spyCommit,
   })
@@ -550,7 +548,6 @@ test('native external drop enforces arm(nonce,targetId) -> postMessage("FilesDro
     targetId: '__staging__',
     targetKind: 'staging',
     files: [{ name: 'report.pdf' }],
-    armExternalDrop: spyArm,
     postMessageWithAdditionalObjects: spyPost,
     commitExternalDrop: spyCommit,
   })
@@ -563,7 +560,6 @@ test('native external drop enforces arm(nonce,targetId) -> postMessage("FilesDro
     targetId: 'work',
     targetKind: 'satellite',
     files: [{ name: 'report.pdf' }],
-    armExternalDrop: spyArm,
     postMessageWithAdditionalObjects: null,
     commitExternalDrop: spyCommit,
   })
@@ -571,7 +567,8 @@ test('native external drop enforces arm(nonce,targetId) -> postMessage("FilesDro
   assert.equal(previewRes.reason, 'preview-unsupported')
   assert.equal(forbiddenCalls.length, 0)
 
-  // 3. Valid main/satellite drop executes strictly: arm(nonce, targetId) -> post('FilesDropped', files) -> commit(nonce, targetId)
+  // 3. Valid main/satellite drop executes single-event atomic payload:
+  //    postMessageWithAdditionalObjects({ type: 'ub-external-drop', nonce, targetId }, files) -> commit(nonce, targetId)
   const sequence = []
   const dropFiles = [{ name: '外部合同.pdf' }, { name: '外部素材目录' }]
   const wsSnapshot = await mock.getWorkspace()
@@ -579,7 +576,6 @@ test('native external drop enforces arm(nonce,targetId) -> postMessage("FilesDro
     targetId: 'work',
     targetKind: 'satellite',
     files: dropFiles,
-    armExternalDrop: (nonce, tid) => sequence.push({ step: 'arm', nonce, tid }),
     postMessageWithAdditionalObjects: (msg, objs) => sequence.push({ step: 'post', msg, objs }),
     commitExternalDrop: async (nonce, tid) => {
       sequence.push({ step: 'commit', nonce, tid })
@@ -587,47 +583,25 @@ test('native external drop enforces arm(nonce,targetId) -> postMessage("FilesDro
     },
   })
   assert.equal(okRes.status, 'imported')
-  assert.equal(sequence.length, 3)
-  assert.equal(sequence[0].step, 'arm')
-  assert.equal(sequence[1].step, 'post')
-  assert.equal(sequence[1].msg, WEBVIEW2_FILES_DROPPED_MESSAGE)
-  assert.deepEqual(sequence[1].objs, dropFiles)
-  assert.equal(sequence[2].step, 'commit')
-  assert.equal(sequence[0].tid, 'work')
-  assert.equal(sequence[2].tid, 'work')
-  assert.equal(sequence[0].nonce, sequence[2].nonce)
-  assert.equal(sequence[0].nonce, okRes.nonce)
-  assert.ok(okRes.nonce.length > 0)
-
-  // 4. arm failure MUST abort immediately without calling postMessage or commit
-  const armAbortSeq = []
-  const armFail = await executeExternalDrop({
-    targetId: 'main',
-    targetKind: 'main',
-    files: dropFiles,
-    armExternalDrop: () => {
-      armAbortSeq.push('arm')
-      const err = new Error('NOT_READY')
-      err.code = 'NOT_READY'
-      throw err
-    },
-    postMessageWithAdditionalObjects: () => armAbortSeq.push('post'),
-    commitExternalDrop: async () => {
-      armAbortSeq.push('commit')
-      return wsSnapshot
-    },
+  assert.equal(sequence.length, 2)
+  assert.equal(sequence[0].step, 'post')
+  assert.deepEqual(sequence[0].msg, {
+    type: UB_EXTERNAL_DROP_TYPE,
+    nonce: okRes.nonce,
+    targetId: 'work',
   })
-  assert.equal(armFail.status, 'failed')
-  assert.equal(armFail.stage, 'arm')
-  assert.deepEqual(armAbortSeq, ['arm'])
+  assert.deepEqual(sequence[0].objs, dropFiles)
+  assert.equal(sequence[1].step, 'commit')
+  assert.equal(sequence[1].tid, 'work')
+  assert.equal(sequence[1].nonce, okRes.nonce)
+  assert.ok(okRes.nonce.length >= 8)
 
-  // 5. postMessage failure MUST abort immediately without calling commit
+  // 4. postMessage failure MUST abort immediately without calling commit
   const postAbortSeq = []
   const postFail = await executeExternalDrop({
     targetId: 'main',
     targetKind: 'main',
     files: dropFiles,
-    armExternalDrop: () => postAbortSeq.push('arm'),
     postMessageWithAdditionalObjects: () => {
       postAbortSeq.push('post')
       throw new Error('WebView2 post failed')
@@ -639,14 +613,13 @@ test('native external drop enforces arm(nonce,targetId) -> postMessage("FilesDro
   })
   assert.equal(postFail.status, 'failed')
   assert.equal(postFail.stage, 'post')
-  assert.deepEqual(postAbortSeq, ['arm', 'post'])
+  assert.deepEqual(postAbortSeq, ['post'])
 
-  // 6. commit failure surfaces backend error code cleanly
+  // 5. commit failure surfaces backend error code cleanly
   const commitFail = await executeExternalDrop({
     targetId: 'work',
     targetKind: 'satellite',
     files: dropFiles,
-    armExternalDrop: () => {},
     postMessageWithAdditionalObjects: () => {},
     commitExternalDrop: async () => {
       const err = new Error('所选项目不受支持')
@@ -661,13 +634,16 @@ test('native external drop enforces arm(nonce,targetId) -> postMessage("FilesDro
   mock.resetMockWorkspace()
 })
 
-test('UI simplification, B2/B3/B4 direct drag, missing .lnk branching, and frozen bridge whitelist contracts', () => {
+test('UI simplification, B2/B3/B4 direct drag, missing .lnk branching, and single-event ub-external-drop zero-legacy contracts', () => {
   const mainSrc = readFileSync(new URL('./main.tsx', import.meta.url), 'utf8')
   const stagingSrc = readFileSync(new URL('./StagingBay.tsx', import.meta.url), 'utf8')
   const drawerSrc = readFileSync(new URL('./OrbitDrawer.tsx', import.meta.url), 'utf8')
   const cssSrc = readFileSync(new URL('./style.css', import.meta.url), 'utf8')
+  const dragSrc = readFileSync(new URL('./dragClassify.ts', import.meta.url), 'utf8')
+  const mockSrc = readFileSync(new URL('./mock.ts', import.meta.url), 'utf8')
   const commandsSrc = readFileSync(new URL('./native/commands.ts', import.meta.url), 'utf8')
   const typesSrc = readFileSync(new URL('./native/types.ts', import.meta.url), 'utf8')
+  const indexSrc = readFileSync(new URL('./native/index.ts', import.meta.url), 'utf8')
 
   // UI simplification: no top-left purple planet brand header, no StagingBay bottom external button
   assert.doesNotMatch(mainSrc, /rail-brand-header/)
@@ -699,16 +675,25 @@ test('UI simplification, B2/B3/B4 direct drag, missing .lnk branching, and froze
   assert.match(drawerSrc, /外部引用失联/)
   assert.match(drawerSrc, /快捷方式目标已失联/)
 
-  // Frozen 2-arg bridge contract (zero leftover single-arg commit_external_drop or external-drop-result)
-  assert.match(typesSrc, /arm_external_drop:\s*\(nonce:\s*string,\s*targetId:\s*string\)/)
+  // Atomic ub-external-drop bridge contract: ZERO legacy arm_external_drop / FilesDropped / external-drop-result leftovers
+  assert.match(dragSrc, /UB_EXTERNAL_DROP_TYPE = 'ub-external-drop'/)
   assert.match(typesSrc, /commit_external_drop:\s*\(nonce:\s*string,\s*targetId:\s*string\)/)
-  assert.match(commandsSrc, /export function armExternalDrop\(nonce: string, targetId: string\)/)
   assert.match(commandsSrc, /export async function commitExternalDrop\(nonce: string, targetId: string\)/)
-  assert.doesNotMatch(typesSrc, /external-drop-result/)
-  assert.doesNotMatch(mainSrc, /external-drop-result/)
+  for (const [label, src] of [
+    ['main.tsx', mainSrc],
+    ['dragClassify.ts', dragSrc],
+    ['mock.ts', mockSrc],
+    ['native/types.ts', typesSrc],
+    ['native/commands.ts', commandsSrc],
+    ['native/index.ts', indexSrc],
+  ]) {
+    assert.doesNotMatch(src, /arm_external_drop|armExternalDrop|ARM_EXTERNAL_DROP/, `${label} must not reference legacy arm_external_drop`)
+    assert.doesNotMatch(src, /FilesDropped/, `${label} must not reference legacy FilesDropped`)
+    assert.doesNotMatch(src, /external-drop-result/, `${label} must not reference legacy external-drop-result`)
+  }
 })
 
-test('native bridge validator & mock contracts accept category=other/targetExt and enforce 2-arg (nonce, targetId) drop API', async () => {
+test('native bridge validator & mock contracts accept category=other/targetExt and enforce 2-arg (nonce, targetId) commit_external_drop API', async () => {
   const validatorsSrc = readFileSync(new URL('./native/validators.ts', import.meta.url), 'utf8')
   const commandsSrc = readFileSync(new URL('./native/commands.ts', import.meta.url), 'utf8')
   const typesSrc = readFileSync(new URL('./native/types.ts', import.meta.url), 'utf8')
@@ -719,18 +704,14 @@ test('native bridge validator & mock contracts accept category=other/targetExt a
   assert.match(validatorsSrc, /value\.category !== undefined/)
   assert.match(validatorsSrc, /value\.targetExt !== undefined/)
 
-  // Bridge exports both armExternalDrop and commitExternalDrop with zero legacy single-arg leftovers
-  assert.match(indexSrc, /armExternalDrop/)
+  // Bridge exports commitExternalDrop cleanly without armExternalDrop
   assert.match(indexSrc, /commitExternalDrop/)
-  assert.match(typesSrc, /ARM_EXTERNAL_DROP:\s*'arm_external_drop'/)
   assert.match(typesSrc, /COMMIT_EXTERNAL_DROP:\s*'commit_external_drop'/)
-  assert.match(commandsSrc, /arm_external_drop/)
   assert.match(commandsSrc, /invokePyWebviewMethod\(command,\s*nonce,\s*targetId\)/)
 
-  // Mock provides safe no-op armExternalDrop and non-mutating preview error for commitExternalDrop
+  // Mock provides safe non-mutating preview error for commitExternalDrop
   mock.resetMockWorkspace()
   const before = await mock.getWorkspace()
-  assert.doesNotThrow(() => mock.armExternalDrop('nonce-1', 'work'))
   await assert.rejects(
     () => mock.commitExternalDrop('nonce-1', 'work'),
     err => err && err.code === 'UNSUPPORTED_FILE',
@@ -806,7 +787,6 @@ test('QA c40aaa8 regression: resolveCompatibleDropEffect ensures main & satellit
           targetId,
           targetKind,
           files: batch,
-          armExternalDrop: () => {},
           postMessageWithAdditionalObjects: () => {},
           commitExternalDrop: async () => wsSnapshot,
         })
@@ -840,8 +820,7 @@ test('QA c40aaa8 regression: every drop generates a unique nonce, never reuses s
     targetId: 'main',
     targetKind: 'main',
     files: [{ name: 'a.txt' }],
-    armExternalDrop: n => seenNonces.push(['armA', n]),
-    postMessageWithAdditionalObjects: () => {},
+    postMessageWithAdditionalObjects: msg => seenNonces.push(['postA', msg]),
     commitExternalDrop: async n => {
       seenNonces.push(['commitA', n])
       commitAttempt++
@@ -850,13 +829,12 @@ test('QA c40aaa8 regression: every drop generates a unique nonce, never reuses s
   })
   assert.equal(resA.status, 'imported')
 
-  // Drop B: fails on work (simulating backend 3s isolation / UNSUPPORTED_FILE error)
+  // Drop B: fails on work (simulating backend rejection / UNSUPPORTED_FILE error)
   const resB = await executeExternalDrop({
     targetId: 'work',
     targetKind: 'satellite',
     files: [{ name: 'b-bad.lnk' }],
-    armExternalDrop: n => seenNonces.push(['armB', n]),
-    postMessageWithAdditionalObjects: () => {},
+    postMessageWithAdditionalObjects: msg => seenNonces.push(['postB', msg]),
     commitExternalDrop: async n => {
       seenNonces.push(['commitB', n])
       commitAttempt++
@@ -874,8 +852,7 @@ test('QA c40aaa8 regression: every drop generates a unique nonce, never reuses s
     targetId: 'work',
     targetKind: 'satellite',
     files: [{ name: 'c-good.pdf' }],
-    armExternalDrop: n => seenNonces.push(['armC', n]),
-    postMessageWithAdditionalObjects: () => {},
+    postMessageWithAdditionalObjects: msg => seenNonces.push(['postC', msg]),
     commitExternalDrop: async n => {
       seenNonces.push(['commitC', n])
       commitAttempt++
@@ -886,7 +863,10 @@ test('QA c40aaa8 regression: every drop generates a unique nonce, never reuses s
   assert.notEqual(resC.nonce, resA.nonce, 'drop C must not reuse succeeded nonce A')
   assert.notEqual(resC.nonce, resB.nonce, 'drop C must not reuse failed nonce B')
   assert.equal(commitAttempt, 3)
-  assert.equal(seenNonces[0][1], seenNonces[1][1])
-  assert.equal(seenNonces[2][1], seenNonces[3][1])
-  assert.equal(seenNonces[4][1], seenNonces[5][1])
+  assert.equal(seenNonces[0][1].type, UB_EXTERNAL_DROP_TYPE)
+  assert.equal(seenNonces[0][1].nonce, seenNonces[1][1])
+  assert.equal(seenNonces[2][1].type, UB_EXTERNAL_DROP_TYPE)
+  assert.equal(seenNonces[2][1].nonce, seenNonces[3][1])
+  assert.equal(seenNonces[4][1].type, UB_EXTERNAL_DROP_TYPE)
+  assert.equal(seenNonces[4][1].nonce, seenNonces[5][1])
 })

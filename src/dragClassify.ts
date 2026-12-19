@@ -86,7 +86,13 @@ export type DataTransferLike = {
 }
 
 export const INTERNAL_DRAG_MIME = 'application/x-universe-item'
-export const WEBVIEW2_FILES_DROPPED_MESSAGE = 'FilesDropped' as const
+export const UB_EXTERNAL_DROP_TYPE = 'ub-external-drop' as const
+
+export type ExternalDropEnvelope = {
+  type: typeof UB_EXTERNAL_DROP_TYPE
+  nonce: string
+  targetId: string
+}
 
 export type CompatibleDropEffect = 'copy' | 'link' | 'move' | 'none'
 
@@ -199,7 +205,10 @@ export async function executeDropClassify(params: {
   }
 }
 
-export type WebView2PostFilesFn = (message: string, additionalObjects: unknown[]) => void
+export type WebView2PostFilesFn = (
+  message: ExternalDropEnvelope,
+  additionalObjects: unknown[],
+) => void
 
 let externalNonceSeq = 0
 const issuedExternalNonces = new Set<string>()
@@ -240,20 +249,20 @@ export type ExternalDropOutcome =
   | { status: 'imported'; workspace: Workspace; targetId: string; nonce: string }
   | {
       status: 'failed'
-      stage: 'arm' | 'post' | 'commit'
+      stage: 'post' | 'commit'
       targetId: string
       nonce: string
       error: unknown
     }
 
 /**
- * Frozen M2 native Windows Explorer / Desktop external drop executor (`nonce + targetId` binding):
+ * Single-event atomic native Windows Explorer / Desktop external drop executor (`ub-external-drop`):
  * - Only drops onto main planets (`'main'`) or satellites (`'satellite'`) create references.
- *   Blank space, Escape cancel, or StagingBay (`'staging'`) NEVER call arm, postMessage, or commit.
- * - Strictly executes in exact order with the same `nonce` and `targetId`:
- *   (1) Sync `armExternalDrop(nonce, targetId)` (aborts on throw without calling step 2 or 3)
- *   (2) Sync `postMessageWithAdditionalObjects('FilesDropped', files)` (aborts on throw without calling step 3)
- *   (3) Async `await commitExternalDrop(nonce, targetId)` (caller wraps in session serial queue)
+ *   Blank space, Escape cancel, or StagingBay (`'staging'`) NEVER call postMessage or commit.
+ * - Strictly executes with a fresh unique `nonce` and exact `targetId`:
+ *   (1) Sync `postMessageWithAdditionalObjects({ type: 'ub-external-drop', nonce, targetId }, files)`
+ *       (zero time window; aborts immediately on throw without calling step 2)
+ *   (2) Async `await commitExternalDrop(nonce, targetId)` (caller wraps in session serial queue)
  * - In preview/mock browsers without `postMessageWithAdditionalObjects`, returns `preview-unsupported`
  *   without mutating any state.
  */
@@ -262,7 +271,6 @@ export async function executeExternalDrop<TFile = File>(params: {
   targetKind: DragTargetKind | null | undefined
   files: readonly TFile[] | null | undefined
   nonce?: string
-  armExternalDrop?: ((nonce: string, targetId: string) => void) | null
   postMessageWithAdditionalObjects?: WebView2PostFilesFn | null
   commitExternalDrop?: ((nonce: string, targetId: string) => Promise<Workspace>) | null
 }): Promise<ExternalDropOutcome> {
@@ -278,7 +286,6 @@ export async function executeExternalDrop<TFile = File>(params: {
 
   if (
     typeof params.postMessageWithAdditionalObjects !== 'function' ||
-    typeof params.armExternalDrop !== 'function' ||
     typeof params.commitExternalDrop !== 'function'
   ) {
     return { status: 'ignored', reason: 'preview-unsupported' }
@@ -289,21 +296,20 @@ export async function executeExternalDrop<TFile = File>(params: {
       ? params.nonce.trim()
       : createExternalDropNonce()
 
-  // (1) Synchronous arm_external_drop(nonce, targetId)
-  try {
-    params.armExternalDrop(nonce, targetId)
-  } catch (error) {
-    return { status: 'failed', stage: 'arm', targetId, nonce, error }
+  const envelope: ExternalDropEnvelope = {
+    type: UB_EXTERNAL_DROP_TYPE,
+    nonce,
+    targetId,
   }
 
-  // (2) Synchronous postMessageWithAdditionalObjects('FilesDropped', files)
+  // (1) Synchronous single-event atomic postMessageWithAdditionalObjects({ type: 'ub-external-drop', nonce, targetId }, files)
   try {
-    params.postMessageWithAdditionalObjects(WEBVIEW2_FILES_DROPPED_MESSAGE, files)
+    params.postMessageWithAdditionalObjects(envelope, files)
   } catch (error) {
     return { status: 'failed', stage: 'post', targetId, nonce, error }
   }
 
-  // (3) Async commit_external_drop(nonce, targetId)
+  // (2) Async commit_external_drop(nonce, targetId)
   try {
     const workspace = await params.commitExternalDrop(nonce, targetId)
     return { status: 'imported', workspace, targetId, nonce }

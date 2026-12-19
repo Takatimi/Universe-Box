@@ -478,10 +478,6 @@ export async function removeExternalItem(itemId: string): Promise<Workspace> {
   return cloneWorkspace()
 }
 
-export function armExternalDrop(_nonce: string, _targetId: string): void {
-  // No-op stub in offline mock/preview mode (native WebView2 FilesDropped is unavailable).
-}
-
 export async function commitExternalDrop(_nonce: string, _targetId: string): Promise<Workspace> {
   throw makeError(
     'UNSUPPORTED_FILE',
