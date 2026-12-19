@@ -12,6 +12,32 @@ from .ui import serve
 from .windows import WindowsShell
 
 
+DOM_GUARD_SCRIPT = """
+(() => {
+    const isExternalDrag = e => {
+        const dt = e.dataTransfer
+        if (!dt) return false
+        if ((dt.files?.length ?? 0) > 0) return true
+        const types = dt.types ? Array.from(dt.types) : []
+        return types.some(t => t === 'Files' || String(t).toLowerCase() === 'text/uri-list')
+    }
+    for (const type of ['dragover', 'drop']) {
+        window.addEventListener(type, e => {
+            if (!isExternalDrag(e)) return
+            e.preventDefault()
+            if (type === 'dragover' && e.dataTransfer) {
+                try { e.dataTransfer.dropEffect = 'none' } catch {}
+            }
+            e.stopImmediatePropagation()
+        }, true)
+    }
+    window.addEventListener('click', e => {
+        if (e.target.closest?.('a[href]')) e.preventDefault()
+    }, true)
+})()
+"""
+
+
 def make_picker(window_getter, webview_mod):
     def pick(mode):
         window = window_getter()
@@ -104,19 +130,7 @@ def main():
         if not trusted():
             window.destroy()
             return
-        window.run_js("""
-            for (const type of ['dragover', 'drop']) {
-                window.addEventListener(type, e => {
-                    e.preventDefault()
-                    if (e.dataTransfer?.types.some(t => ['Files', 'text/uri-list'].includes(t))) {
-                        e.stopImmediatePropagation()
-                    }
-                }, true)
-            }
-            window.addEventListener('click', e => {
-                if (e.target.closest?.('a[href]')) e.preventDefault()
-            }, true)
-        """)
+        window.run_js(DOM_GUARD_SCRIPT)
         loaded.set()
         sync.set()
 

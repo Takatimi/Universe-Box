@@ -1,12 +1,14 @@
 from http.client import HTTPConnection
 from pathlib import Path
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from backend.__main__ import pump_once
+from backend.__main__ import DOM_GUARD_SCRIPT, pump_once
 from backend.bridge import Api, Debounce, dispatch
 from backend.ui import bundle, serve
 from backend.navigation import restrict_navigation, secure_window
@@ -187,4 +189,179 @@ class Bridge(unittest.TestCase):
                     self.assertEqual(response.status, status)
                     self.assertNotIn(b"secret", response.read())
                     conn.close()
+
+    def test_dom_guard_drag_drop_boundaries(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node runtime is required to execute DOM_GUARD_SCRIPT")
+        harness = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const guardSource = fs.readFileSync(0, 'utf8');
+
+function createHarness() {
+  const captureListeners = new Map();
+  const fakeWindow = {
+    addEventListener(type, fn, capture) {
+      assert.equal(capture, true, `guard listener for ${type} must use capture phase`);
+      if (!captureListeners.has(type)) captureListeners.set(type, []);
+      captureListeners.get(type).push(fn);
+    },
+  };
+  const ctx = vm.createContext({ window: fakeWindow });
+  vm.runInContext(guardSource, ctx);
+  return { captureListeners, ctx };
+}
+
+function dispatch(captureListeners, type, { dataTransfer = null, target = null, onTarget = null } = {}) {
+  const event = {
+    type,
+    dataTransfer,
+    target: target || { closest: () => null },
+    defaultPrevented: false,
+    immediatePropagationStopped: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopImmediatePropagation() {
+      this.immediatePropagationStopped = true;
+    },
+  };
+  for (const fn of captureListeners.get(type) || []) {
+    fn(event);
+    if (event.immediatePropagationStopped) break;
+  }
+  let targetCalled = false;
+  if (!event.immediatePropagationStopped && onTarget) {
+    targetCalled = true;
+    onTarget(event);
+  }
+  return { event, targetCalled };
+}
+
+const { captureListeners, ctx } = createHarness();
+
+// Running the IIFE script again in the same context must not throw.
+assert.doesNotThrow(() => vm.runInContext(guardSource, ctx));
+
+// Use a fresh single-registration harness for exact event assertions.
+const fresh = createHarness().captureListeners;
+
+// 1. External Files dragover/drop: blocked in capture phase with dropEffect='none'.
+{
+  const over = dispatch(fresh, 'dragover', {
+    dataTransfer: { types: ['Files'], files: [], dropEffect: 'copy' },
+    onTarget: () => {},
+  });
+  assert.equal(over.event.defaultPrevented, true);
+  assert.equal(over.event.immediatePropagationStopped, true);
+  assert.equal(over.event.dataTransfer.dropEffect, 'none');
+  assert.equal(over.targetCalled, false);
+
+  const drop = dispatch(fresh, 'drop', {
+    dataTransfer: { types: ['Files'], files: [{ name: 'doc.pdf' }], dropEffect: 'copy' },
+    onTarget: () => {},
+  });
+  assert.equal(drop.event.defaultPrevented, true);
+  assert.equal(drop.event.immediatePropagationStopped, true);
+  assert.equal(drop.targetCalled, false);
+}
+
+// 2. External text/uri-list (even combined with internal/plain types): blocked in capture phase.
+for (const types of [['text/uri-list'], ['text/uri-list', 'text/plain'], ['application/x-universe-item', 'TEXT/URI-LIST']]) {
+  const over = dispatch(fresh, 'dragover', {
+    dataTransfer: { types, files: [], dropEffect: 'link' },
+    onTarget: () => {},
+  });
+  assert.equal(over.event.defaultPrevented, true);
+  assert.equal(over.event.immediatePropagationStopped, true);
+  assert.equal(over.event.dataTransfer.dropEffect, 'none');
+  assert.equal(over.targetCalled, false);
+
+  const drop = dispatch(fresh, 'drop', {
+    dataTransfer: { types, files: [], dropEffect: 'link' },
+    onTarget: () => {},
+  });
+  assert.equal(drop.event.defaultPrevented, true);
+  assert.equal(drop.event.immediatePropagationStopped, true);
+  assert.equal(drop.targetCalled, false);
+}
+
+// 3. External drop carrying files even if types is empty: blocked in capture phase.
+{
+  const drop = dispatch(fresh, 'drop', {
+    dataTransfer: { types: [], files: [{ name: 'secret.lnk' }], dropEffect: 'copy' },
+    onTarget: () => {},
+  });
+  assert.equal(drop.event.defaultPrevented, true);
+  assert.equal(drop.event.immediatePropagationStopped, true);
+  assert.equal(drop.targetCalled, false);
+}
+
+// 4. DOMStringList-like types (iterable without .some): handled cleanly and blocked.
+{
+  const domStringList = { 0: 'Files', length: 1, [Symbol.iterator]: function* () { yield 'Files'; } };
+  const over = dispatch(fresh, 'dragover', {
+    dataTransfer: { types: domStringList, files: [], dropEffect: 'copy' },
+    onTarget: () => {},
+  });
+  assert.equal(over.event.defaultPrevented, true);
+  assert.equal(over.event.immediatePropagationStopped, true);
+  assert.equal(over.event.dataTransfer.dropEffect, 'none');
+  assert.equal(over.targetCalled, false);
+}
+
+// 5. Internal drag over blank area: NOT preventDefaulted by backend guard (BUG-M2-QA-04).
+for (const types of [['application/x-universe-item', 'text/plain'], ['text/plain']]) {
+  const blankOver = dispatch(fresh, 'dragover', {
+    dataTransfer: { types, files: [], dropEffect: 'move' },
+  });
+  assert.equal(blankOver.event.defaultPrevented, false);
+  assert.equal(blankOver.event.immediatePropagationStopped, false);
+  assert.equal(blankOver.event.dataTransfer.dropEffect, 'move');
+}
+
+// 6. Internal dragover/drop on valid planet/satellite target: passes through to frontend.
+{
+  const targetOver = dispatch(fresh, 'dragover', {
+    dataTransfer: { types: ['application/x-universe-item', 'text/plain'], files: [], dropEffect: 'none' },
+    onTarget: e => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+    },
+  });
+  assert.equal(targetOver.targetCalled, true);
+  assert.equal(targetOver.event.defaultPrevented, true);
+  assert.equal(targetOver.event.dataTransfer.dropEffect, 'move');
+
+  const targetDrop = dispatch(fresh, 'drop', {
+    dataTransfer: { types: ['application/x-universe-item', 'text/plain'], files: [], dropEffect: 'move' },
+    onTarget: e => {
+      e.preventDefault();
+    },
+  });
+  assert.equal(targetDrop.targetCalled, true);
+  assert.equal(targetDrop.event.defaultPrevented, true);
+}
+
+// 7. Click guard on a[href] preserved.
+{
+  const linkClick = dispatch(fresh, 'click', { target: { closest: sel => sel === 'a[href]' } });
+  assert.equal(linkClick.event.defaultPrevented, true);
+  const btnClick = dispatch(fresh, 'click', { target: { closest: () => null } });
+  assert.equal(btnClick.event.defaultPrevented, false);
+}
+
+process.stdout.write('DOM-GUARD-OK');
+"""
+        proc = subprocess.run(
+            [node, "-e", harness],
+            input=DOM_GUARD_SCRIPT,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"node failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertEqual(proc.stdout.strip(), "DOM-GUARD-OK")
 
