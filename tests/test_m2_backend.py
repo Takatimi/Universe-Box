@@ -677,19 +677,25 @@ class M2BackendTests(unittest.TestCase):
         t = [10.0]
         store = PendingDropStore(ttl=3.0, clock=lambda: t[0])
 
-        # Case 1: arm(A) without FilesDropped -> commit(A) rejects and clears dangling arm
+        # Case 1: arm(A) without FilesDropped -> commit(A) rejects, retires A, and enters 3s quarantine
         self.assertTrue(store.arm("nonce-aaaa-1111", "work"))
         self.assertIsNone(store.consume("nonce-aaaa-1111", "work"))
-        # Late stray FilesDropped after cleared arm is discarded
+        # Late stray FilesDropped and immediate new arm during quarantine are both rejected
         self.assertFalse(store.bind_files([r"C:\stray.txt"]))
-        # Subsequent clean pairing works immediately
+        self.assertFalse(store.arm("nonce-quar-0001", "work"))
+        # After quarantine window expires, fresh drop succeeds; retired nonces remain rejected forever
+        t[0] += 3.1
+        self.assertFalse(store.arm("nonce-aaaa-1111", "work"))
+        self.assertFalse(store.arm("nonce-quar-0001", "work"))
         self.assertTrue(store.arm("nonce-clean-001", "work"))
         self.assertTrue(store.bind_files([r"C:\ok.txt"]))
         self.assertEqual(store.consume("nonce-clean-001", "work"), (r"C:\ok.txt",))
-        # Replay same nonce fails
+        # Replay same nonce fails for both consume AND full re-arm
         self.assertIsNone(store.consume("nonce-clean-001", "work"))
+        t[0] += 3.1
+        self.assertFalse(store.arm("nonce-clean-001", "work"))
 
-        # Case 2: arm(A) -> arm(B) -> FilesDropped(A) -> FilesDropped(B): STRICT fail-closed
+        # Case 2: arm(A) -> arm(B) -> FilesDropped(A) -> FilesDropped(B): STRICT fail-closed quarantine
         self.assertTrue(store.arm("nonce-conf-a001", "work"))
         self.assertFalse(store.arm("nonce-conf-b002", "media"))
         self.assertFalse(store.bind_files([r"C:\fileA.txt"]))
@@ -698,12 +704,15 @@ class M2BackendTests(unittest.TestCase):
         self.assertIsNone(store.consume("nonce-conf-b002", "media"))
         self.assertIsNone(store.consume("nonce-conf-a001", "media"))
         self.assertIsNone(store.consume("nonce-conf-b002", "work"))
-        # After poisoned drops drain, fresh drop succeeds
+        # Still quarantined until TTL elapses
+        self.assertFalse(store.arm("nonce-during-q1", "tools"))
+        t[0] += 3.1
+        # After quarantine expires, fresh drop succeeds
         self.assertTrue(store.arm("nonce-after-003", "tools"))
         self.assertTrue(store.bind_files([r"C:\after.txt"]))
         self.assertEqual(store.consume("nonce-after-003", "tools"), (r"C:\after.txt",))
 
-        # Case 2b: 3-way overlapping conflict while poison not yet drained
+        # Case 2b: 3-way overlapping conflict while quarantined
         self.assertTrue(store.arm("nonce-tri-a0001", "work"))
         self.assertFalse(store.arm("nonce-tri-b0002", "media"))
         self.assertFalse(store.bind_files([r"C:\triA.txt"]))
@@ -714,10 +723,18 @@ class M2BackendTests(unittest.TestCase):
         self.assertIsNone(store.consume("nonce-tri-b0002", "media"))
         self.assertIsNone(store.consume("nonce-tri-c0003", "tools"))
 
-        # Case 3: Unarmed FilesDropped is discarded and never binds
+        # Case 3: Unarmed FilesDropped enters quarantine; after TTL, pending_arm expiry also triggers quarantine
+        t[0] += 3.1
         self.assertFalse(store.bind_files([r"C:\unarmed.txt"]))
-        self.assertTrue(store.arm("nonce-nofile-01", "work"))
+        self.assertFalse(store.arm("nonce-nofile-01", "work"))
         self.assertIsNone(store.consume("nonce-nofile-01", "work"))
+        t[0] += 3.1
+        self.assertTrue(store.arm("nonce-expire-arm", "work"))
+        t[0] += 3.5  # pending_arm expired at +3.0 -> quarantine until +6.0
+        self.assertFalse(store.arm("nonce-after-exp", "work"))
+        self.assertFalse(store.bind_files([r"C:\late_after_exp.txt"]))
+        t[0] += 3.0  # quarantine expired
+        self.assertFalse(store.arm("nonce-expire-arm", "work"))
 
         # Case 4: arm(A)->FilesDropped(A) expires (>3s), then arm(B)->FilesDropped(B), late commit(A) fails, commit(B) succeeds
         self.assertTrue(store.arm("nonce-exp-a0001", "work"))
@@ -728,13 +745,16 @@ class M2BackendTests(unittest.TestCase):
         self.assertIsNone(store.consume("nonce-exp-a0001", "work"))
         self.assertEqual(store.consume("nonce-exp-b0002", "media"), (r"C:\newB.txt",))
 
-        # Case 5: Target mismatch commit(A, targetB) rejects and burns batch
+        # Case 5: Target mismatch commit(A, targetB) rejects, burns batch, and enters quarantine
+        t[0] += 3.1
         self.assertTrue(store.arm("nonce-mis-a0001", "work"))
         self.assertTrue(store.bind_files([r"C:\targetA.txt"]))
         self.assertIsNone(store.consume("nonce-mis-a0001", "media"))
         self.assertIsNone(store.consume("nonce-mis-a0001", "work"))
+        self.assertFalse(store.arm("nonce-mis-after", "work"))
 
         # Case 6: Empty batch placeholder does not steal an earlier valid batch
+        t[0] += 3.1
         self.assertTrue(store.arm("nonce-good-0001", "work"))
         self.assertTrue(store.bind_files([r"C:\good.txt"]))
         self.assertTrue(store.arm("nonce-empty-002", "tools"))
@@ -742,12 +762,130 @@ class M2BackendTests(unittest.TestCase):
         self.assertIsNone(store.consume("nonce-empty-002", "tools"))
         self.assertEqual(store.consume("nonce-good-0001", "work"), (r"C:\good.txt",))
 
-        # Duplicate arm for already-bound nonce does not overwrite batch
+        # Case 7: Duplicate arm for already-bound nonce does not overwrite batch; stray FilesDropped invalidates legacy batch
         self.assertTrue(store.arm("nonce-dup-00001", "work"))
         self.assertTrue(store.bind_files([r"C:\keep.txt"]))
         self.assertFalse(store.arm("nonce-dup-00001", "media"))
-        self.assertFalse(store.bind_files([r"C:\overwrite.txt"]))
         self.assertEqual(store.consume("nonce-dup-00001", "work"), (r"C:\keep.txt",))
+
+        self.assertTrue(store.arm("nonce-dup-00002", "work"))
+        self.assertTrue(store.bind_files([r"C:\keep2.txt"]))
+        self.assertFalse(store.arm("nonce-dup-00002", "media"))
+        self.assertFalse(store.bind_files([r"C:\overwrite.txt"]))
+        self.assertIsNone(store.consume("nonce-dup-00002", "work"))
+
+    def test_qa_repro_late_drop_quarantine_replay_and_consecutive_valid_drops(self):
+        self.assertTrue(self.api.get_workspace()["ok"])
+        sample_txt = self.external_dir / "sample.txt"
+        sample_txt.write_text("late-payload", encoding="utf-8")
+        folder_b = self.external_dir / "folder"
+        folder_b.mkdir()
+        extra_pdf = self.external_dir / "report.pdf"
+        extra_pdf.write_bytes(b"%PDF-1.7")
+
+        sample_id = digest("external", sample_txt)
+        folder_id = digest("external", folder_b)
+        extra_id = digest("external", extra_pdf)
+
+        # QA Repro 1 (within quarantine): arm(A)->commit(A)[fail]->arm(B)->FilesDropped(sample.txt)->FilesDropped(folder)->commit(B)
+        # Must reject with ZERO writes to 'work' (neither sample.txt nor folder written).
+        self.assertTrue(self.drop_store.arm("nonce-qa1-a0001", "main"))
+        self._assert_err(self.api.commit_external_drop("nonce-qa1-a0001", "main"), "UNSUPPORTED_FILE")
+        self.assertFalse(self.drop_store.arm("nonce-qa1-b0002", "work"))
+        self.assertFalse(self.drop_store.bind_files([str(sample_txt)]))
+        self.assertFalse(self.drop_store.bind_files([str(folder_b)]))
+        self._assert_err(self.api.commit_external_drop("nonce-qa1-b0002", "work"), "UNSUPPORTED_FILE")
+        ws_after_qa1 = self.api.get_workspace()["data"]
+        ext_ids_after_qa1 = {i["id"] for i in ws_after_qa1["items"] if i["source"] == "external"}
+        self.assertEqual(ext_ids_after_qa1, set())
+
+        # Lead-requested scenario (>3s after A failed):
+        # Sub-case 1: A fails -> wait >3s -> arm(B) -> late FilesDropped(sample.txt) -> FilesDropped(folder) -> commit(B)
+        # Stray second FilesDropped invalidates unconsumed legacy batch -> rejected, ZERO write to 'work'!
+        self.now[0] += 3.5
+        self.assertTrue(self.drop_store.arm("nonce-qa1b-a001", "main"))
+        self._assert_err(self.api.commit_external_drop("nonce-qa1b-a001", "main"), "UNSUPPORTED_FILE")
+        self.now[0] += 3.5  # > 3.0s quarantine elapsed
+        self.assertTrue(self.drop_store.arm("nonce-qa1b-b002", "work"))
+        self.assertTrue(self.drop_store.bind_files([str(sample_txt)]))   # late A arrives first
+        self.assertFalse(self.drop_store.bind_files([str(folder_b)]))    # B arrives unarmed -> invalidates legacy batch
+        self._assert_err(self.api.commit_external_drop("nonce-qa1b-b002", "work"), "UNSUPPORTED_FILE")
+        ws_after_qa1b = self.api.get_workspace()["data"]
+        self.assertEqual([i for i in ws_after_qa1b["items"] if i["source"] == "external"], [])
+
+        # Sub-case 2 (atomic single-event ub-external-drop via bind_direct):
+        # Even if A fails and arrives >3s (or 10 minutes!) late right between B's steps OR before B's drop arrives,
+        # A is rejected via consumed_nonces, B recovers in 0 seconds, and 'work' receives ONLY folder!
+        self.now[0] += 3.5
+        self._assert_err(self.api.commit_external_drop("nonce-dir-a0001", "main"), "UNSUPPORTED_FILE")
+        # 0-second recovery for a fresh direct drop B (no 3s wait required):
+        self.assertFalse(self.drop_store.bind_direct("nonce-dir-a0001", "main", [str(sample_txt)]))
+        self.assertTrue(self.drop_store.bind_direct("nonce-dir-b0002", "work", [str(folder_b)]))
+        r_dir_b = self.api.commit_external_drop("nonce-dir-b0002", "work")
+        self.assertTrue(r_dir_b["ok"])
+        by_id_dir = {i["id"]: i for i in r_dir_b["data"]["items"]}
+        self.assertNotIn(sample_id, by_id_dir)
+        self.assertEqual(by_id_dir[folder_id]["targetId"], "work")
+
+        # Even 10 minutes (600s) later, late A direct event arriving before B's direct event is rejected,
+        # and if B commits before B's direct event arrives, B is cleanly rejected with ZERO contamination.
+        self.now[0] += 600.0
+        self.assertFalse(self.drop_store.bind_direct("nonce-dir-a0001", "main", [str(sample_txt)]))
+        self._assert_err(self.api.commit_external_drop("nonce-dir-c0003", "tools"), "UNSUPPORTED_FILE")
+        ws_check = self.api.get_workspace()["data"]
+        self.assertNotIn(sample_id, {i["id"] for i in ws_check["items"]})
+
+        # QA Repro 2: Full replay of already-consumed nonce (arm(B)->FilesDropped(folder)->commit(B))
+        # Must reject with ZERO second write (both for same target and different target).
+        self.now[0] += 3.5
+        replay_nonce = "nonce-qa2-b0001"
+        self.assertTrue(self.drop_store.arm(replay_nonce, "tools"))
+        self.assertTrue(self.drop_store.bind_files([str(folder_b)]))
+        r_first = self.api.commit_external_drop(replay_nonce, "tools")
+        self.assertTrue(r_first["ok"])
+        self.assertEqual(
+            next(i for i in r_first["data"]["items"] if i["id"] == folder_id)["targetId"],
+            "tools",
+        )
+        # Attempt full replay with the exact same nonce onto 'media' -> must be rejected, target stays 'tools'!
+        self.assertFalse(self.drop_store.arm(replay_nonce, "media"))
+        self.assertFalse(self.drop_store.bind_files([str(folder_b)]))
+        self._assert_err(self.api.commit_external_drop(replay_nonce, "media"), "UNSUPPORTED_FILE")
+        # Also reject direct replay of the same consumed nonce even after quarantine elapses
+        self.now[0] += 3.5
+        self.assertFalse(self.drop_store.bind_direct(replay_nonce, "media", [str(folder_b)]))
+        self._assert_err(self.api.commit_external_drop(replay_nonce, "media"), "UNSUPPORTED_FILE")
+        ws_after_qa2 = self.api.get_workspace()["data"]
+        self.assertEqual(
+            next(i for i in ws_after_qa2["items"] if i["id"] == folder_id)["targetId"],
+            "tools",
+        )
+
+        # Normal consecutive valid drops (different fresh nonces, 0s gap) NEVER trigger quarantine
+        self.now[0] += 3.5
+        self.assertTrue(self.drop_store.arm("nonce-seq-00001", "media"))
+        self.assertTrue(self.drop_store.bind_files([str(sample_txt)]))
+        r_seq1 = self.api.commit_external_drop("nonce-seq-00001", "media")
+        self.assertTrue(r_seq1["ok"])
+
+        # Immediately (0s later!) execute second legitimate drop onto 'files'
+        self.assertTrue(self.drop_store.arm("nonce-seq-00002", "files"))
+        self.assertTrue(self.drop_store.bind_files([str(extra_pdf)]))
+        r_seq2 = self.api.commit_external_drop("nonce-seq-00002", "files")
+        self.assertTrue(r_seq2["ok"])
+        by_id_seq = {i["id"]: i for i in r_seq2["data"]["items"]}
+        self.assertEqual(by_id_seq[sample_id]["targetId"], "media")
+        self.assertEqual(by_id_seq[extra_id]["targetId"], "files")
+
+        # Bounded consumed_nonces eviction does not leak memory or raise
+        tiny_store = PendingDropStore(ttl=3.0, max_consumed=4, clock=lambda: self.now[0])
+        for idx in range(10):
+            n = f"nonce-cap-000{idx}"
+            self.assertTrue(tiny_store.arm(n, "work"))
+            self.assertTrue(tiny_store.bind_files([str(sample_txt)]))
+            self.assertEqual(tiny_store.consume(n, "work"), (str(sample_txt),))
+        self.assertLessEqual(len(tiny_store._consumed_nonces), 4)
+        self.assertFalse(tiny_store.arm("nonce-cap-0009", "work"))
 
     def test_commit_external_drop_files_folders_dedupe_migration_and_security(self):
         # Pre-scan rejected with NOT_READY

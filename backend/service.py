@@ -29,6 +29,7 @@ NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 CATEGORIES = frozenset({"app", "file", "folder", "other"})
 DROP_TTL_SECONDS = 3.0
 MAX_PENDING_DROPS = 8
+MAX_CONSUMED_NONCES = 1024
 PATCH_KEYS = frozenset({"name", "parentId", "order", "orbitIndex", "orbitRadius", "orbitSpeed", "planetTheme"})
 
 MESSAGES = dict(
@@ -153,34 +154,77 @@ class DropBatch:
     target_id: object
     created_at: float
     poisoned: bool = False
+    direct: bool = False
 
 
 class PendingDropStore:
     """Fail-closed nonce+targetId binding store for WebView2 UI-thread native drops."""
 
-    def __init__(self, ttl=DROP_TTL_SECONDS, maxlen=MAX_PENDING_DROPS, clock=time.monotonic):
+    def __init__(
+        self,
+        ttl=DROP_TTL_SECONDS,
+        maxlen=MAX_PENDING_DROPS,
+        max_consumed=MAX_CONSUMED_NONCES,
+        clock=time.monotonic,
+    ):
         self._ttl = float(ttl)
         self._maxlen = int(maxlen)
+        self._max_consumed = int(max_consumed)
         self._clock = clock
         self._lock = threading.Lock()
         self._pending_arm = None
-        self._poison_remaining = 0
-        self._poison_deadline = None
+        self._quarantine_until = None
         self._batches = collections.OrderedDict()
+        self._consumed_nonces = collections.OrderedDict()
+
+    def _retire_nonce(self, nonce, now):
+        if not _valid_nonce(nonce):
+            return
+        if nonce in self._consumed_nonces:
+            self._consumed_nonces.move_to_end(nonce)
+            self._consumed_nonces[nonce] = now
+            return
+        while len(self._consumed_nonces) >= self._max_consumed:
+            self._consumed_nonces.popitem(last=False)
+        self._consumed_nonces[nonce] = now
+
+    def _is_quarantined(self, now):
+        return self._quarantine_until is not None and now < self._quarantine_until
+
+    def _enter_quarantine(self, now, *, deadline=None, invalidate_legacy_batches=False):
+        target_deadline = (now + self._ttl) if deadline is None else deadline
+        if target_deadline > now and (
+            self._quarantine_until is None or target_deadline > self._quarantine_until
+        ):
+            self._quarantine_until = target_deadline
+        if self._pending_arm is not None:
+            old_nonce = self._pending_arm[0]
+            self._pending_arm = None
+            self._retire_nonce(old_nonce, now)
+        if invalidate_legacy_batches:
+            legacy_keys = [k for k, b in self._batches.items() if not b.direct]
+            for k in legacy_keys:
+                self._batches.pop(k, None)
+                self._retire_nonce(k, now)
 
     def _prune(self, now):
+        if self._quarantine_until is not None and now >= self._quarantine_until:
+            self._quarantine_until = None
         if self._pending_arm is not None and (now - self._pending_arm[2]) > self._ttl:
+            expired_nonce, _, armed_at = self._pending_arm
             self._pending_arm = None
-        if self._poison_deadline is not None and now > self._poison_deadline:
-            self._poison_remaining = 0
-            self._poison_deadline = None
+            self._retire_nonce(expired_nonce, now)
+            expired_at = armed_at + self._ttl
+            self._enter_quarantine(now, deadline=expired_at + self._ttl)
         expired = [k for k, b in self._batches.items() if (now - b.created_at) > self._ttl]
         for k in expired:
             del self._batches[k]
+            self._retire_nonce(k, now)
 
-    def _store_batch(self, nonce, batch):
+    def _store_batch(self, nonce, batch, now):
         while len(self._batches) >= self._maxlen:
-            self._batches.popitem(last=False)
+            evicted_nonce, _ = self._batches.popitem(last=False)
+            self._retire_nonce(evicted_nonce, now)
         self._batches[nonce] = batch
 
     def arm(self, nonce, target_id):
@@ -189,20 +233,16 @@ class PendingDropStore:
         now = self._clock()
         with self._lock:
             self._prune(now)
-            if nonce in self._batches:
-                # Never overwrite an already-bound batch.
+            if nonce in self._consumed_nonces or nonce in self._batches:
+                # Never reuse a retired/consumed nonce or overwrite an already-bound batch.
                 return False
-            if self._pending_arm is not None or self._poison_remaining > 0:
-                # Fail-closed conflict: cannot prove unique adjacency for subsequent FilesDropped.
-                if self._pending_arm is not None:
-                    old_nonce, old_target, _ = self._pending_arm
-                    self._pending_arm = None
-                    if old_nonce not in self._batches:
-                        self._store_batch(old_nonce, DropBatch((), old_target, now, poisoned=True))
-                    self._poison_remaining += 1
-                self._store_batch(nonce, DropBatch((), target_id, now, poisoned=True))
-                self._poison_remaining += 1
-                self._poison_deadline = now + self._ttl
+            if self._is_quarantined(now):
+                self._retire_nonce(nonce, now)
+                return False
+            if self._pending_arm is not None:
+                # Fail-closed conflict: two consecutive arms without receiving FilesDropped.
+                self._enter_quarantine(now)
+                self._retire_nonce(nonce, now)
                 return False
             self._pending_arm = (nonce, target_id, now)
             return True
@@ -212,20 +252,36 @@ class PendingDropStore:
         cleaned = tuple(p for p in (paths or ()) if isinstance(p, str) and p)
         with self._lock:
             self._prune(now)
-            if self._poison_remaining > 0:
-                self._poison_remaining -= 1
-                if self._poison_remaining == 0:
-                    self._poison_deadline = None
-                self._pending_arm = None
+            if self._is_quarantined(now):
+                self._enter_quarantine(now, invalidate_legacy_batches=True)
                 return False
             arm = self._pending_arm
             self._pending_arm = None
             if arm is None:
+                self._enter_quarantine(now, invalidate_legacy_batches=True)
                 return False
             nonce, target_id, armed_at = arm
-            if (now - armed_at) > self._ttl or nonce in self._batches:
+            if (now - armed_at) > self._ttl or nonce in self._batches or nonce in self._consumed_nonces:
+                self._retire_nonce(nonce, now)
+                self._enter_quarantine(now, invalidate_legacy_batches=True)
                 return False
-            self._store_batch(nonce, DropBatch(cleaned, target_id, now, poisoned=False))
+            self._store_batch(nonce, DropBatch(cleaned, target_id, now, poisoned=False, direct=False), now)
+            return True
+
+    def bind_direct(self, nonce, target_id, paths):
+        """Atomically bind (nonce, target_id, paths) from a single WebMessageReceived event."""
+        if not _valid_nonce(nonce) or (target_id is not None and not isinstance(target_id, str)):
+            return False
+        now = self._clock()
+        cleaned = tuple(p for p in (paths or ()) if isinstance(p, str) and p)
+        with self._lock:
+            self._prune(now)
+            if nonce in self._consumed_nonces or nonce in self._batches:
+                return False
+            if self._pending_arm is not None and self._pending_arm[0] == nonce:
+                self._enter_quarantine(now)
+                return False
+            self._store_batch(nonce, DropBatch(cleaned, target_id, now, poisoned=False, direct=True), now)
             return True
 
     def consume(self, nonce, target_id):
@@ -235,15 +291,23 @@ class PendingDropStore:
         with self._lock:
             self._prune(now)
             if self._pending_arm is not None and self._pending_arm[0] == nonce:
-                # Arm never received FilesDropped; clear dangling arm and reject.
-                self._pending_arm = None
+                # Arm never received FilesDropped -> retire nonce, clear pending_arm, enter quarantine.
+                self._enter_quarantine(now)
                 return None
             batch = self._batches.pop(nonce, None)
-            if batch is None or batch.poisoned:
+            if batch is None:
+                self._retire_nonce(nonce, now)
+                self._enter_quarantine(now)
+                return None
+            self._retire_nonce(nonce, now)
+            if batch.poisoned:
+                if not batch.direct:
+                    self._enter_quarantine(now)
                 return None
             if (now - batch.created_at) > self._ttl:
                 return None
             if batch.target_id != target_id:
+                self._enter_quarantine(now)
                 return None
             if not batch.paths:
                 return None

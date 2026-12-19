@@ -8,10 +8,10 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from backend.__main__ import DOM_GUARD_SCRIPT, pump_once
+from backend.__main__ import DOM_GUARD_SCRIPT, make_drop_trusted, pump_once
 from backend.bridge import Api, Debounce, dispatch
 from backend.ui import bundle, serve
-from backend.navigation import attach_native_drop, restrict_navigation, secure_window
+from backend.navigation import UB_EXTERNAL_DROP_TYPE, attach_native_drop, restrict_navigation, secure_window
 from backend.service import PendingDropStore
 
 
@@ -23,16 +23,52 @@ class Bridge(unittest.TestCase):
         icon = Path(__file__).resolve().parents[1] / "assets/icons/universe-box.ico"
         drop_store = PendingDropStore()
         trusted = lambda: True
+        loaded_ready = Event()
         with patch.dict("sys.modules", {"System": Mock(Action=lambda f: f),
                                         "System.Drawing": drawing}), \
                 patch("backend.navigation.restrict_navigation") as restrict, \
                 patch("backend.navigation.attach_native_drop") as attach:
-            secure_window(form, "app", icon, trusted=trusted, drop_store=drop_store)
+            secure_window(
+                form,
+                "app",
+                icon,
+                trusted=trusted,
+                drop_store=drop_store,
+                loaded_ready=loaded_ready,
+            )
         drawing.Icon.assert_called_once_with(str(icon))
         self.assertIs(form.Icon, drawing.Icon.return_value)
         self.assertTrue(control.AllowExternalDrop)
         restrict.assert_called_once_with(control.CoreWebView2, "app")
-        attach.assert_called_once_with(control.CoreWebView2, "app", trusted, drop_store)
+        attach.assert_called_once_with(
+            control.CoreWebView2, "app", trusted, drop_store, loaded_ready=loaded_ready
+        )
+
+        # When form.browser.webview is control and has on_script_notify, secure_window wraps WebMessageReceived
+        orig_notify = Mock()
+        form.browser.webview = control
+        form.browser.on_script_notify = orig_notify
+        with patch.dict("sys.modules", {"System": Mock(Action=lambda f: f),
+                                        "System.Drawing": drawing}), \
+                patch("backend.navigation.restrict_navigation"), \
+                patch("backend.navigation.attach_native_drop") as attach_wrapped:
+            secure_window(
+                form,
+                "app",
+                icon,
+                trusted=trusted,
+                drop_store=drop_store,
+                loaded_ready=loaded_ready,
+            )
+        attach_wrapped.assert_called_once_with(
+            control.CoreWebView2,
+            "app",
+            trusted,
+            drop_store,
+            loaded_ready=loaded_ready,
+            webview_control=control,
+            orig_handler=orig_notify,
+        )
 
     def test_attach_native_drop_filters_source_trusted_and_types(self):
         import json
@@ -57,7 +93,8 @@ class Bridge(unittest.TestCase):
         core = Mock(WebMessageReceived=Hook())
         url = "http://127.0.0.1:8123/token/index.html"
         trusted_flag = [True]
-        store = PendingDropStore()
+        now = [100.0]
+        store = PendingDropStore(ttl=3.0, clock=lambda: now[0])
         attach_native_drop(
             core,
             url,
@@ -79,11 +116,13 @@ class Bridge(unittest.TestCase):
         send_arm("nonce-untrusted-1", "work")
         send_files([FakeWebViewFile(r"C:\a.txt")])
         self.assertIsNone(store.consume("nonce-untrusted-1", "work"))
+        now[0] += 3.5
 
         trusted_flag[0] = True
         send_arm("nonce-bad-src-1", "work", source="https://evil.invalid/")
         send_files([FakeWebViewFile(r"C:\a.txt")], source="https://evil.invalid/")
         self.assertIsNone(store.consume("nonce-bad-src-1", "work"))
+        now[0] += 3.5
 
         # Valid file + folder handle accepted; forged string/object filtered out
         send_arm("nonce-valid-001", "work")
@@ -106,6 +145,216 @@ class Bridge(unittest.TestCase):
         # Unrelated/malformed WebMessage does not raise
         handler(None, Mock(Source=url, WebMessageAsJson="{bad-json", AdditionalObjects=None))
         handler(None, Mock(Source=url, WebMessageAsJson='["other_fn","[]","2"]', AdditionalObjects=None))
+
+    def test_web_message_ui_thread_never_blocks_before_loaded_and_intercepts_atomic_drop(self):
+        import json
+        import time
+
+        class MultiHook:
+            def __init__(self):
+                self.handlers = []
+
+            def __iadd__(self, fn):
+                self.handlers.append(fn)
+                return self
+
+            def __isub__(self, fn):
+                self.handlers.remove(fn)
+                return self
+
+            def fire(self, sender, args):
+                for fn in list(self.handlers):
+                    fn(sender, args)
+
+        class FakeWebViewFile:
+            def __init__(self, path):
+                self.Path = path
+
+        class FakeWebViewHandle:
+            def __init__(self, path):
+                self.Path = path
+
+        class ForgedObject:
+            def __init__(self, path):
+                self.Path = path
+
+        url = "http://127.0.0.1:8123/token/index.html"
+        loaded_ready = Event()  # NOT set yet -> simulates pre-loaded startup phase!
+        blocking_trusted = Mock(side_effect=AssertionError("must never call trusted/get_current_url before loaded"))
+        orig_notify = Mock()
+
+        webview_ctrl = Mock(WebMessageReceived=MultiHook())
+        webview_ctrl.WebMessageReceived += orig_notify
+        core = Mock(WebMessageReceived=MultiHook())
+        now = [200.0]
+        store = PendingDropStore(ttl=3.0, clock=lambda: now[0])
+
+        attach_native_drop(
+            core,
+            url,
+            blocking_trusted,
+            store,
+            file_types=(FakeWebViewFile, FakeWebViewHandle),
+            loaded_ready=loaded_ready,
+            webview_control=webview_ctrl,
+            orig_handler=orig_notify,
+        )
+        # pywebview's original handler was unbound and replaced by our single wrapper
+        self.assertEqual(len(webview_ctrl.WebMessageReceived.handlers), 1)
+        self.assertNotIn(orig_notify, webview_ctrl.WebMessageReceived.handlers)
+
+        # Pre-loaded arrival of FilesDropped, arm_external_drop, ub-external-drop, and get_workspace:
+        # Must return immediately, NEVER invoke blocking_trusted, NEVER enqueue anything, zero exceptions!
+        t0 = time.monotonic()
+        webview_ctrl.WebMessageReceived.fire(
+            None,
+            Mock(Source=url, WebMessageAsJson='"FilesDropped"', AdditionalObjects=[FakeWebViewFile(r"C:\a.txt")]),
+        )
+        webview_ctrl.WebMessageReceived.fire(
+            None,
+            Mock(
+                Source=url,
+                WebMessageAsJson=json.dumps(["arm_external_drop", json.dumps(["nonce-pre-0001", "work"]), "1"]),
+                AdditionalObjects=None,
+            ),
+        )
+        webview_ctrl.WebMessageReceived.fire(
+            None,
+            Mock(
+                Source=url,
+                WebMessageAsJson=json.dumps({"type": UB_EXTERNAL_DROP_TYPE, "nonce": "nonce-pre-0002", "targetId": "work"}),
+                AdditionalObjects=[FakeWebViewFile(r"C:\b.txt")],
+            ),
+        )
+        webview_ctrl.WebMessageReceived.fire(
+            None,
+            Mock(Source=url, WebMessageAsJson='["get_workspace","[]","2"]', AdditionalObjects=None),
+        )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5)
+        blocking_trusted.assert_not_called()
+        self.assertIsNone(store._pending_arm)
+        self.assertEqual(len(store._batches), 0)
+        # ub-external-drop was NOT forwarded to orig_notify; the other 3 messages were forwarded cleanly
+        self.assertEqual(orig_notify.call_count, 3)
+
+        # Now page finishes loaded: switch trusted to non-blocking True and set loaded_ready
+        orig_notify.reset_mock()
+        trusted_ok = Mock(return_value=True)
+        webview_ctrl2 = Mock(WebMessageReceived=MultiHook())
+        webview_ctrl2.WebMessageReceived += orig_notify
+        attach_native_drop(
+            core,
+            url,
+            trusted_ok,
+            store,
+            file_types=(FakeWebViewFile, FakeWebViewHandle),
+            loaded_ready=loaded_ready,
+            webview_control=webview_ctrl2,
+            orig_handler=orig_notify,
+        )
+        loaded_ready.set()
+
+        # Normal pywebview bridge call forwards to orig_notify without calling trusted_ok
+        webview_ctrl2.WebMessageReceived.fire(
+            None,
+            Mock(Source=url, WebMessageAsJson='["get_workspace","[]","3"]', AdditionalObjects=None),
+        )
+        self.assertEqual(orig_notify.call_count, 1)
+        trusted_ok.assert_not_called()
+
+        # Single-event atomic ub-external-drop binds directly, filters forged objects, and NEVER calls orig_notify
+        webview_ctrl2.WebMessageReceived.fire(
+            None,
+            Mock(
+                Source=url,
+                WebMessageAsJson=json.dumps({"type": UB_EXTERNAL_DROP_TYPE, "nonce": "nonce-atom-001", "targetId": "work"}),
+                AdditionalObjects=[
+                    FakeWebViewFile(r"C:\Docs\a.pdf"),
+                    FakeWebViewHandle(r"C:\Docs\Dir"),
+                    ForgedObject(r"C:\evil.exe"),
+                    "plain-str",
+                ],
+            ),
+        )
+        self.assertEqual(orig_notify.call_count, 1)  # NOT incremented!
+        self.assertEqual(
+            store.consume("nonce-atom-001", "work"),
+            (r"C:\Docs\a.pdf", r"C:\Docs\Dir"),
+        )
+
+        # Untrusted source ub-external-drop is still intercepted (never forwarded to orig_notify) and rejected
+        webview_ctrl2.WebMessageReceived.fire(
+            None,
+            Mock(
+                Source="https://evil.invalid/",
+                WebMessageAsJson=json.dumps({"type": UB_EXTERNAL_DROP_TYPE, "nonce": "nonce-atom-evil", "targetId": "work"}),
+                AdditionalObjects=[FakeWebViewFile(r"C:\Docs\evil.pdf")],
+            ),
+        )
+        self.assertEqual(orig_notify.call_count, 1)  # Still NOT forwarded!
+        self.assertIsNone(store.consume("nonce-atom-evil", "work"))
+
+    def test_make_drop_trusted_is_non_blocking_and_checks_events_and_browser_url(self):
+        url = "http://127.0.0.1:8123/token/index.html"
+        guarded, loaded, stop = Event(), Event(), Event()
+        win = Mock()
+        win.get_current_url.side_effect = AssertionError("drop_trusted must never call blocking get_current_url()")
+        win.native.browser.url = url
+
+        drop_trusted = make_drop_trusted(lambda: win, url, guarded, loaded, stop)
+        self.assertFalse(drop_trusted())
+        guarded.set()
+        self.assertFalse(drop_trusted())
+        loaded.set()
+        self.assertTrue(drop_trusted())
+
+        win.native.browser.url = "https://evil.invalid/"
+        self.assertFalse(drop_trusted())
+        win.native.browser.url = None
+        self.assertFalse(drop_trusted())
+        win.native.browser.url = url
+        stop.set()
+        self.assertFalse(drop_trusted())
+        win.get_current_url.assert_not_called()
+
+    def test_pywebview_webview2_delegate_unbind_without_gui(self):
+        import sys
+
+        probe = (
+            "from threading import Event; "
+            "from unittest.mock import Mock; "
+            "import webview.platforms.edgechromium as ec; "
+            "from System.Reflection import BindingFlags; "
+            "from backend.navigation import attach_native_drop; "
+            "from backend.service import PendingDropStore; "
+            "wv = ec.WebView2()\n"
+            "try:\n"
+            "    class FakeBrowser:\n"
+            "        def on_script_notify(self, s, a): pass\n"
+            "    b = FakeBrowser()\n"
+            "    f = wv.GetType().GetField('WebMessageReceived', "
+            "BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)\n"
+            "    assert f is not None\n"
+            "    wv.WebMessageReceived += b.on_script_notify\n"
+            "    assert len(list(f.GetValue(wv).GetInvocationList())) == 1\n"
+            "    attach_native_drop(Mock(), 'http://127.0.0.1:8123/t/index.html', "
+            "lambda: True, PendingDropStore(), file_types=(), loaded_ready=Event(), "
+            "webview_control=wv, orig_handler=b.on_script_notify)\n"
+            "    assert len(list(f.GetValue(wv).GetInvocationList())) == 1\n"
+            "    print('UNBIND-WRAP-OK')\n"
+            "finally:\n"
+            "    wv.Dispose()\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"probe failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertEqual(proc.stdout.strip(), "UNBIND-WRAP-OK")
 
     def test_api(self):
         sync = Event()

@@ -73,6 +73,22 @@ def _is_active(window, win32gui):
                 and win32gui.GetForegroundWindow() == hwnd)
 
 
+def make_drop_trusted(window_getter, url, guarded, loaded, stop):
+    """Non-blocking UI-thread trust check; never calls Window.get_current_url()."""
+
+    def is_trusted():
+        if not guarded.is_set() or not loaded.is_set() or stop.is_set():
+            return False
+        window = window_getter()
+        browser = getattr(getattr(window, "native", None), "browser", None)
+        current = getattr(browser, "url", None)
+        if current is None:
+            return False
+        return str(current) == url
+
+    return is_trusted
+
+
 def pump_once(window, win32gui, trusted, sync, pending, previous, now):
     try:
         active = _is_active(window, win32gui)
@@ -129,7 +145,15 @@ def main():
         if not guarded.is_set() and window.get_current_url() == bootstrap:
             try:
                 icon_path = root / "assets/icons/universe-box.ico"
-                secure_window(window.native, url, icon_path, trusted=trusted, drop_store=drop_store)
+                drop_trusted = make_drop_trusted(lambda: window_holder[0], url, guarded, loaded, stop)
+                secure_window(
+                    window.native,
+                    url,
+                    icon_path,
+                    trusted=drop_trusted,
+                    drop_store=drop_store,
+                    loaded_ready=loaded,
+                )
                 try:
                     tray = TrayController(window.native, icon_path, on_exit=stop.set)
                     tray.install()
