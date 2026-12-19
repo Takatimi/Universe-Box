@@ -1,11 +1,15 @@
 import { NativeAdapterError, normalizeBackendEnvelopeError } from './errors';
 import type {
+  AppearanceSettings,
+  AppearanceTheme,
+  AutostartStatus,
   DesktopItem,
   DesktopItemCategory,
   DesktopItemKind,
   DesktopItemSource,
   PickMode,
   PinKind,
+  SettingsSnapshot,
   Target,
   TargetPatch,
   TargetRole,
@@ -35,6 +39,19 @@ const VALID_CATEGORIES: ReadonlySet<DesktopItemCategory> = new Set<DesktopItemCa
 const VALID_ROLES: ReadonlySet<TargetRole> = new Set<TargetRole>(['main', 'satellite']);
 const VALID_PIN_KINDS: ReadonlySet<PinKind> = new Set<PinKind>(['item', 'target']);
 const VALID_PICK_MODES: ReadonlySet<PickMode> = new Set<PickMode>(['file', 'folder']);
+const VALID_APPEARANCE_THEMES: ReadonlySet<AppearanceTheme> = new Set<AppearanceTheme>([
+  'deep_space',
+  'aurora',
+  'nebula',
+  'amber',
+]);
+const HEX_ACCENT_PATTERN = /^#[0-9a-fA-F]{6}$/;
+const ALLOWED_APPEARANCE_KEYS: ReadonlySet<string> = new Set([
+  'theme',
+  'accent',
+  'stardust_density',
+  'soft_motion',
+]);
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const THEME_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/;
 const MAX_TARGET_NAME_LENGTH = 24;
@@ -532,4 +549,128 @@ export function isWindowVisibilityChangedPayload(
   value: unknown,
 ): value is WindowVisibilityChanged {
   return isRecord(value) && typeof value.visible === 'boolean';
+}
+
+export function assertValidAutostartEnabled(
+  enabled: unknown,
+  operation: string,
+): asserts enabled is boolean {
+  if (typeof enabled !== 'boolean') {
+    invalidArgument(operation, 'enabled must be a strict boolean');
+  }
+}
+
+function parseAppearance(
+  value: unknown,
+  operation: string,
+  fail: (op: string, message: string) => never,
+): AppearanceSettings {
+  if (!isRecord(value)) {
+    fail(operation, 'appearance must be an object');
+  }
+
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_APPEARANCE_KEYS.has(key)) {
+      fail(operation, `appearance contains unsupported field "${key}"`);
+    }
+  }
+
+  if (
+    typeof value.theme !== 'string' ||
+    !VALID_APPEARANCE_THEMES.has(value.theme as AppearanceTheme)
+  ) {
+    fail(
+      operation,
+      'appearance.theme must be one of "deep_space", "aurora", "nebula", or "amber"',
+    );
+  }
+
+  let accent: string | null;
+  if (value.accent === null) {
+    accent = null;
+  } else if (typeof value.accent === 'string' && HEX_ACCENT_PATTERN.test(value.accent)) {
+    accent = value.accent.toLowerCase();
+  } else {
+    fail(operation, 'appearance.accent must be null or a #RRGGBB hex string');
+  }
+
+  if (
+    typeof value.stardust_density !== 'number' ||
+    !Number.isInteger(value.stardust_density) ||
+    value.stardust_density < 0 ||
+    value.stardust_density > 100
+  ) {
+    fail(operation, 'appearance.stardust_density must be an integer between 0 and 100');
+  }
+
+  if (typeof value.soft_motion !== 'boolean') {
+    fail(operation, 'appearance.soft_motion must be a strict boolean');
+  }
+
+  return {
+    theme: value.theme as AppearanceTheme,
+    accent,
+    stardust_density: value.stardust_density,
+    soft_motion: value.soft_motion,
+  };
+}
+
+export function assertValidAppearance(
+  value: unknown,
+  operation: string,
+): AppearanceSettings {
+  return parseAppearance(value, operation, invalidArgument);
+}
+
+export function validateAppearanceSettings(
+  value: unknown,
+  operation: string,
+): AppearanceSettings {
+  return parseAppearance(value, operation, invalidResponse);
+}
+
+export function validateAutostartStatus(
+  value: unknown,
+  operation: string,
+): AutostartStatus {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'autostart payload must be an object');
+  }
+
+  if (typeof value.enabled !== 'boolean') {
+    invalidResponse(operation, 'autostart.enabled must be a boolean');
+  }
+
+  if (typeof value.supported !== 'boolean') {
+    invalidResponse(operation, 'autostart.supported must be a boolean');
+  }
+
+  if (typeof value.conflict !== 'boolean') {
+    invalidResponse(operation, 'autostart.conflict must be a boolean');
+  }
+
+  if (value.error !== null && typeof value.error !== 'string') {
+    invalidResponse(operation, 'autostart.error must be a string or null');
+  }
+
+  return {
+    enabled: value.enabled,
+    supported: value.supported,
+    conflict: value.conflict,
+    error: value.error,
+  };
+}
+
+export function validateSettingsSnapshot(
+  value: unknown,
+  operation: string,
+): SettingsSnapshot {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'settings payload must be an object');
+  }
+
+  return {
+    appearance: validateAppearanceSettings(value.appearance, operation),
+    autostart: validateAutostartStatus(value.autostart, operation),
+  };
 }

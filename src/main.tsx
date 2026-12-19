@@ -12,9 +12,16 @@ import {
   Pin,
   Play,
   Plus,
+  Settings,
   Sparkles,
   Undo2,
 } from 'lucide-react'
+import {
+  createSettingsController,
+  isSameAppearance,
+  resolveAppearance,
+  type SettingsControllerState,
+} from './appearance'
 import { BridgeModal, type BridgeModalMode } from './BridgeModal'
 import {
   encodeSatelliteTheme,
@@ -50,9 +57,11 @@ import {
 import { connectHost } from './host'
 import * as mock from './mock'
 import type {
+  AppearanceSettings,
   DesktopItem,
   PickMode,
   PinKind,
+  SettingsSnapshot,
   Target,
   TargetPatch,
   TargetRole,
@@ -61,6 +70,7 @@ import type {
 import { OrbitDrawer } from './OrbitDrawer'
 import { OrbitStage, type OpenDrawerTarget } from './OrbitStage'
 import { createSession } from './session'
+import { SettingsPanel } from './SettingsPanel'
 import { StagingBay } from './StagingBay'
 import { TelemetrySearchBar } from './TelemetrySearchBar'
 import {
@@ -85,6 +95,10 @@ type Adapter = {
   pickExternalItems?(targetId: string | null, mode?: PickMode): Promise<Workspace>
   removeExternalItem?(itemId: string): Promise<Workspace>
   commitExternalDrop?(nonce: string, targetId: string): Promise<Workspace>
+  getSettings?(): Promise<SettingsSnapshot>
+  setAutostart?(enabled: boolean): Promise<SettingsSnapshot>
+  saveAppearance?(appearance: AppearanceSettings): Promise<SettingsSnapshot>
+  resetAppearance?(): Promise<SettingsSnapshot>
   onDesktopChanged(callback: () => void): Promise<() => void>
   onWindowVisibilityChanged(callback: (visible: boolean) => void): Promise<() => void>
 }
@@ -108,6 +122,7 @@ type State = {
   windowVisible: boolean
   drag: DragClassifyState
   modalMode: BridgeModalMode
+  settings: SettingsControllerState
   rollbackStack: RollbackBatch[]
   shockwaveTick: number
   toast: ToastMessage | null
@@ -208,6 +223,10 @@ function mount(api: Adapter, demo: boolean) {
     })
   }
 
+  const settingsController = createSettingsController(api, nextSettings => {
+    set({ settings: nextSettings })
+  })
+
   const useStore = create<State>(() => ({
     activeMainId: null,
     openDrawerTarget: null,
@@ -218,6 +237,7 @@ function mount(api: Adapter, demo: boolean) {
     windowVisible: demo,
     drag: INITIAL_DRAG_STATE,
     modalMode: null,
+    settings: settingsController.getState(),
     rollbackStack: [],
     shockwaveTick: 0,
     toast: null,
@@ -287,6 +307,9 @@ function mount(api: Adapter, demo: boolean) {
         activeMainId: nextMainId,
         openDrawerTarget: drawerStillValid ? state.openDrawerTarget : null,
       })
+      if (!settingsController.getState().loaded && api.getSettings) {
+        void settingsController.load(true)
+      }
     },
     visible => set({ windowVisible: visible }),
     fail,
@@ -670,6 +693,7 @@ function mount(api: Adapter, demo: boolean) {
       windowVisible,
       drag,
       modalMode,
+      settings,
       rollbackStack,
       shockwaveTick,
       toast,
@@ -679,7 +703,32 @@ function mount(api: Adapter, demo: boolean) {
     const bridgeWrapRef = useRef<HTMLElement>(null)
     const canvasRef = useRef<HTMLCanvasElement>(null)
     const searchInputRef = useRef<HTMLInputElement>(null)
+    const settingsBtnRef = useRef<HTMLButtonElement>(null)
     const [reducedMotion, setReducedMotion] = useState(false)
+
+    const effectiveAppearance = settings.open
+      ? settings.draftAppearance
+      : settings.savedAppearance
+    const settingsDirty = !isSameAppearance(settings.draftAppearance, settings.savedAppearance)
+    const resolvedAppearance = useMemo(
+      () => resolveAppearance(effectiveAppearance),
+      [effectiveAppearance],
+    )
+
+    // Apply active or live-preview appearance CSS tokens onto root element
+    useEffect(() => {
+      const rootEl = document.documentElement
+      rootEl.dataset.appearanceTheme = effectiveAppearance.theme
+      for (const [prop, value] of Object.entries(resolvedAppearance.cssVars)) {
+        rootEl.style.setProperty(prop, value)
+      }
+      return () => {
+        delete rootEl.dataset.appearanceTheme
+        for (const prop of Object.keys(resolvedAppearance.cssVars)) {
+          rootEl.style.removeProperty(prop)
+        }
+      }
+    }, [effectiveAppearance.theme, resolvedAppearance])
 
     // Watch prefers-reduced-motion
     useEffect(() => {
@@ -728,6 +777,14 @@ function mount(api: Adapter, demo: boolean) {
             }
             return
           }
+          if (st.settings.open) {
+            e.preventDefault()
+            if (!st.settings.busyAppearance) {
+              settingsController.cancel()
+              settingsBtnRef.current?.focus()
+            }
+            return
+          }
           if (st.modalMode) {
             e.preventDefault()
             set({ modalMode: null })
@@ -740,6 +797,7 @@ function mount(api: Adapter, demo: boolean) {
           }
         }
         if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          if (useStore.getState().settings.open) return
           const tag = (e.target as HTMLElement | null)?.tagName
           if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
             e.preventDefault()
@@ -906,7 +964,8 @@ function mount(api: Adapter, demo: boolean) {
     return (
       <div
         id="appShell"
-        className={`app-shell${!demo ? ' is-native' : ''}${!motionActive ? ' motion-paused' : ''}${anyDragActive ? ' is-dragging-item' : ''}${drag.externalDragActive ? ' is-external-dragging' : ''}`}
+        data-appearance-theme={effectiveAppearance.theme}
+        className={`app-shell${!demo ? ' is-native' : ''}${!motionActive ? ' motion-paused' : ''}${!effectiveAppearance.soft_motion ? ' soft-motion-off' : ''}${anyDragActive ? ' is-dragging-item' : ''}${drag.externalDragActive ? ' is-external-dragging' : ''}`}
       >
         {/* Main Workspace Body (relies on native OS window titlebar & controls; zero duplicate fake controls) */}
         <div className="workspace-body">
@@ -1095,6 +1154,32 @@ function mount(api: Adapter, demo: boolean) {
                   </button>
                 )}
                 <button
+                  ref={settingsBtnRef}
+                  id="btnOpenSettings"
+                  type="button"
+                  className={`rail-item${settings.open ? ' active' : ''}`}
+                  title="系统设置"
+                  aria-label="打开设置"
+                  aria-haspopup="dialog"
+                  aria-expanded={settings.open}
+                  onClick={() => {
+                    if (settings.open) {
+                      settingsController.cancel()
+                      return
+                    }
+                    set({ modalMode: null })
+                    settingsController.open('general')
+                    if (api.getSettings) {
+                      void settingsController.load(true)
+                    }
+                  }}
+                >
+                  <span className="rail-item-left">
+                    <Settings size={15} className="shrink-0 rail-settings-icon" />
+                    <span className="rail-label truncate">设置</span>
+                  </span>
+                </button>
+                <button
                   id="btnToggleMotion"
                   type="button"
                   className="rail-item"
@@ -1219,6 +1304,7 @@ function mount(api: Adapter, demo: boolean) {
                 counts={counts}
                 openDrawerTarget={openDrawerTarget}
                 motionActive={motionActive}
+                appearance={effectiveAppearance}
                 draggingItemId={drag.draggingItemId}
                 externalDragActive={drag.externalDragActive}
                 dragOverTargetId={drag.dragOverTargetId}
@@ -1439,12 +1525,70 @@ function mount(api: Adapter, demo: boolean) {
           }
           onPickExternal={pickExternal}
         />
+
+        {/* Compact Settings Panel (General: Windows Autostart + Appearance: Live Preview) */}
+        <SettingsPanel
+          state={settings}
+          isDirty={settingsDirty}
+          demo={demo}
+          onSetTab={tab => settingsController.setTab(tab)}
+          onUpdateDraft={patch => settingsController.updateDraft(patch)}
+          onToggleAutostart={nextEnabled => {
+            void settingsController.toggleAutostart(nextEnabled).then(res => {
+              if (res.ok) {
+                showToast(
+                  nextEnabled
+                    ? demo
+                      ? '已在预览中开启开机自启动（未改系统）'
+                      : '已开启当前 Windows 用户登录自启动'
+                    : demo
+                      ? '已在预览中关闭开机自启动（未改系统）'
+                      : '已关闭当前 Windows 用户登录自启动',
+                  'info',
+                )
+              } else {
+                showToast(res.message ?? '切换开机自启动失败，已重读实际状态', 'error')
+              }
+            })
+          }}
+          onRefreshSettings={() => {
+            void settingsController.load(false).then(ok => {
+              if (ok) showToast('已重新读取实际设置状态', 'info')
+            })
+          }}
+          onSaveAppearance={() => {
+            void settingsController.saveDraft().then(res => {
+              if (res.ok) {
+                showToast('外观设置已保存，重启后自动恢复', 'info')
+                settingsBtnRef.current?.focus()
+              } else {
+                showToast(res.message ?? '保存外观失败，已重读实际状态', 'error')
+              }
+            })
+          }}
+          onResetAppearance={() => {
+            void settingsController.resetAppearance().then(res => {
+              if (res.ok) {
+                showToast('已恢复默认深空外观（自启与归类未变更）', 'info')
+              } else {
+                showToast(res.message ?? '重置外观失败，已重读实际状态', 'error')
+              }
+            })
+          }}
+          onCancel={() => {
+            settingsController.cancel()
+            settingsBtnRef.current?.focus()
+          }}
+        />
       </div>
     )
   }
 
   root.render(<App />)
   void session.start()
+  if (api.getSettings) {
+    void settingsController.load(true)
+  }
   window.addEventListener('pagehide', session.stop)
   function restore(event: PageTransitionEvent) {
     if (event.persisted) void session.start()

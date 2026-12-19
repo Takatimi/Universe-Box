@@ -20,7 +20,8 @@ function getReadyApi(
   if (
     typeof api.get_workspace === 'function' ||
     typeof api.assign_item === 'function' ||
-    typeof api.launch_item === 'function'
+    typeof api.launch_item === 'function' ||
+    typeof api.get_settings === 'function'
   ) {
     return api;
   }

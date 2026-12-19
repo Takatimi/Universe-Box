@@ -2,14 +2,18 @@ import { waitForPyWebviewApi } from './bridge';
 import { NativeAdapterError, normalizeNativeError } from './errors';
 import {
   NATIVE_COMMANDS,
+  type AppearanceSettings,
   type PickMode,
   type PinKind,
   type PyWebviewApi,
+  type SettingsSnapshot,
   type TargetPatch,
   type TargetRole,
   type Workspace,
 } from './types';
 import {
+  assertValidAppearance,
+  assertValidAutostartEnabled,
   assertValidItemId,
   assertValidNonEmptyTargetId,
   assertValidOrderedIds,
@@ -22,6 +26,7 @@ import {
   assertValidTargetRole,
   unwrapEnvelope,
   validateLaunchResult,
+  validateSettingsSnapshot,
   validateWorkspace,
 } from './validators';
 
@@ -172,4 +177,34 @@ export async function commitExternalDrop(nonce: string, targetId: string): Promi
 
   const data = await invokePyWebviewMethod(command, nonce, targetId);
   return validateWorkspace(data, command);
+}
+
+export async function getSettings(): Promise<SettingsSnapshot> {
+  const command = NATIVE_COMMANDS.GET_SETTINGS;
+  const data = await invokePyWebviewMethod(command);
+  return validateSettingsSnapshot(data, command);
+}
+
+export async function setAutostart(enabled: boolean): Promise<SettingsSnapshot> {
+  const command = NATIVE_COMMANDS.SET_AUTOSTART;
+  assertValidAutostartEnabled(enabled, command);
+
+  const data = await invokePyWebviewMethod(command, enabled);
+  return validateSettingsSnapshot(data, command);
+}
+
+export async function saveAppearance(
+  appearance: AppearanceSettings,
+): Promise<SettingsSnapshot> {
+  const command = NATIVE_COMMANDS.SAVE_APPEARANCE;
+  const sanitized = assertValidAppearance(appearance, command);
+
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateSettingsSnapshot(data, command);
+}
+
+export async function resetAppearance(): Promise<SettingsSnapshot> {
+  const command = NATIVE_COMMANDS.RESET_APPEARANCE;
+  const data = await invokePyWebviewMethod(command);
+  return validateSettingsSnapshot(data, command);
 }

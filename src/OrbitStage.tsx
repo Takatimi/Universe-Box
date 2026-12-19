@@ -7,7 +7,12 @@ import {
   type MouseEvent,
   type RefObject,
 } from 'react'
-import type { Target } from './native/types'
+import type { AppearanceSettings, Target } from './native/types'
+import {
+  DEFAULT_APPEARANCE,
+  computeStardustCounts,
+  resolveAppearance,
+} from './appearance'
 import {
   BRIDGE_ORBIT_TRACKS,
   computeEllipticalOrbitRadii,
@@ -39,6 +44,7 @@ type Props = {
   counts: Map<string | null, number>
   openDrawerTarget: OpenDrawerTarget
   motionActive: boolean
+  appearance?: AppearanceSettings
   draggingItemId: string | null
   externalDragActive: boolean
   dragOverTargetId: string | null
@@ -79,6 +85,7 @@ export function OrbitStage({
   counts,
   openDrawerTarget,
   motionActive,
+  appearance = DEFAULT_APPEARANCE,
   draggingItemId,
   externalDragActive,
   dragOverTargetId,
@@ -109,6 +116,8 @@ export function OrbitStage({
   draggingRef.current = draggingItemId
   const externalDragRef = useRef(externalDragActive)
   externalDragRef.current = externalDragActive
+  const appearanceRef = useRef<AppearanceSettings>(appearance)
+  appearanceRef.current = appearance
 
   const planetType = useMemo(
     () => getPlanetVisualType(mainStar?.planetTheme, mainStar?.id),
@@ -242,11 +251,19 @@ export function OrbitStage({
       const ch = sf.ch
       ctx.clearRect(0, 0, cw, ch)
       const { cx, cy } = getCoreCenter()
+      const currentAppearance = appearanceRef.current
+      const resolvedApp = resolveAppearance(currentAppearance)
+      const stardust = computeStardustCounts(
+        currentAppearance.stardust_density,
+        sf.deepStars.length,
+        sf.ringParticles.length,
+      )
+      const softMotion = currentAppearance.soft_motion
 
       const glow = ctx.createRadialGradient(cx, cy, 16, cx, cy, Math.max(cw, ch) * 0.52)
-      glow.addColorStop(0, 'rgba(139, 92, 246, 0.13)')
-      glow.addColorStop(0.45, 'rgba(56, 189, 248, 0.06)')
-      glow.addColorStop(1, 'rgba(4, 7, 17, 0)')
+      glow.addColorStop(0, resolvedApp.canvasGlowInner)
+      glow.addColorStop(0.45, resolvedApp.canvasGlowMid)
+      glow.addColorStop(1, resolvedApp.canvasGlowOuter)
       ctx.fillStyle = glow
       ctx.fillRect(0, 0, cw, ch)
 
@@ -256,19 +273,43 @@ export function OrbitStage({
       }
       const pulseTime = move === 1 ? now : frozenTimestamp
 
-      for (let i = 0; i < sf.deepStars.length; i++) {
+      for (let i = 0; i < stardust.deepCount; i++) {
         const st = sf.deepStars[i]
         st.x += 0.12 * st.z * move
         if (st.x > cw) st.x = 0
-        const pulse = st.alpha * (0.65 + 0.35 * Math.sin(pulseTime * 0.002 + st.phase))
+        const pulse = softMotion
+          ? st.alpha * (0.65 + 0.35 * Math.sin(pulseTime * 0.002 + st.phase))
+          : st.alpha * 0.85
+        const color = resolvedApp.isDefaultDeepSpace
+          ? st.color
+          : resolvedApp.deepStarPalette[i % resolvedApp.deepStarPalette.length]
         ctx.beginPath()
         ctx.arc(st.x, st.y, st.size, 0, Math.PI * 2)
-        ctx.fillStyle = `rgba(${st.color}, ${pulse.toFixed(3)})`
+        ctx.fillStyle = `rgba(${color}, ${pulse.toFixed(3)})`
         ctx.fill()
       }
 
+      // Deterministic extra stardust above default density 50 without allocating or resizing canvas
+      if (stardust.extraDeepCount > 0 && sf.deepStars.length > 0) {
+        for (let i = 0; i < stardust.extraDeepCount; i++) {
+          const base = sf.deepStars[i % sf.deepStars.length]
+          const ex = (base.x + ((i * 137.5) % Math.max(1, cw))) % Math.max(1, cw)
+          const ey = (base.y + ((i * 83.2) % Math.max(1, ch))) % Math.max(1, ch)
+          const pulse = softMotion
+            ? base.alpha * 0.78 * (0.65 + 0.35 * Math.sin(pulseTime * 0.0018 + base.phase + i))
+            : base.alpha * 0.68
+          const color = resolvedApp.isDefaultDeepSpace
+            ? base.color
+            : resolvedApp.deepStarPalette[(i + 1) % resolvedApp.deepStarPalette.length]
+          ctx.beginPath()
+          ctx.arc(ex, ey, Math.max(0.4, base.size * 0.88), 0, Math.PI * 2)
+          ctx.fillStyle = `rgba(${color}, ${pulse.toFixed(3)})`
+          ctx.fill()
+        }
+      }
+
       const ringScale = Math.min(1, Math.max(0.42, Math.min(cw, ch) / 560))
-      for (let i = 0; i < sf.ringParticles.length; i++) {
+      for (let i = 0; i < stardust.ringCount; i++) {
         const p = sf.ringParticles[i]
         p.theta += p.speed * move
 
@@ -285,11 +326,42 @@ export function OrbitStage({
         const depthNorm = (z3d / scaledRadius + 1) * 0.5
         const radiusScale = 0.65 + depthNorm * 0.65
         const alpha = 0.18 + depthNorm * 0.74
+        const color = resolvedApp.isDefaultDeepSpace
+          ? p.color
+          : resolvedApp.ringPalette[i % resolvedApp.ringPalette.length]
 
         ctx.beginPath()
         ctx.arc(projX, projY, p.size * radiusScale, 0, Math.PI * 2)
-        ctx.fillStyle = `rgba(${p.color}, ${alpha.toFixed(3)})`
+        ctx.fillStyle = `rgba(${color}, ${alpha.toFixed(3)})`
         ctx.fill()
+      }
+
+      if (stardust.extraRingCount > 0 && sf.ringParticles.length > 0) {
+        for (let i = 0; i < stardust.extraRingCount; i++) {
+          const p = sf.ringParticles[i % sf.ringParticles.length]
+          const theta = p.theta + Math.PI * 0.618 + (i % 7) * 0.25
+          const scaledRadius = (p.radius + ((i % 5) - 2) * 5) * ringScale
+          const x3d = Math.cos(theta) * scaledRadius
+          const z3d = Math.sin(theta) * scaledRadius
+          const y3d = z3d * p.tiltX + (p.yOffset * -0.8) * ringScale
+
+          const cosZ = Math.cos(p.tiltZ)
+          const sinZ = Math.sin(p.tiltZ)
+          const projX = cx + (x3d * cosZ - y3d * sinZ)
+          const projY = cy + (x3d * sinZ + y3d * cosZ)
+
+          const depthNorm = (z3d / scaledRadius + 1) * 0.5
+          const radiusScale = 0.58 + depthNorm * 0.58
+          const alpha = 0.14 + depthNorm * 0.58
+          const color = resolvedApp.isDefaultDeepSpace
+            ? p.color
+            : resolvedApp.ringPalette[(i + 1) % resolvedApp.ringPalette.length]
+
+          ctx.beginPath()
+          ctx.arc(projX, projY, p.size * 0.86 * radiusScale, 0, Math.PI * 2)
+          ctx.fillStyle = `rgba(${color}, ${alpha.toFixed(3)})`
+          ctx.fill()
+        }
       }
 
       // 5 concentric elliptical orbital tracks (brighter on occupied, hovered, or drag-over orbits)
@@ -400,6 +472,14 @@ export function OrbitStage({
     controller.drawNow()
   }, [motionActive, dragOverTargetId, hoveredSatId, draggingItemId, satSpecs])
 
+  // Effect 3: Redraw canvas immediately on appearance live-preview changes without resizing canvas or unpausing rAF.
+  useEffect(() => {
+    controllerRef.current?.drawNow()
+    if (!appearance.soft_motion) {
+      setTiltStyle('perspective(950px) rotateY(0deg) rotateX(0deg)')
+    }
+  }, [appearance])
+
   const mainId = mainStar?.id ?? 'main'
   const mainCount = counts.get(mainId) ?? 0
   const anyDragActive = Boolean(draggingItemId || externalDragActive)
@@ -407,7 +487,7 @@ export function OrbitStage({
   const isMainOpen = openDrawerTarget?.type === 'main' && openDrawerTarget.id === mainId
 
   function handleMainMouseMove(e: MouseEvent<HTMLDivElement>) {
-    if (!motionActive || anyDragActive) return
+    if (!motionActive || anyDragActive || !appearanceRef.current.soft_motion) return
     const rect = e.currentTarget.getBoundingClientRect()
     const nx = (e.clientX - rect.left) / rect.width - 0.5
     const ny = (e.clientY - rect.top) / rect.height - 0.5

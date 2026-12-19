@@ -108,6 +108,27 @@ export type PyWebviewEnvelope<T> =
 
 export type PinKind = 'item' | 'target';
 
+export type AppearanceTheme = 'deep_space' | 'aurora' | 'nebula' | 'amber';
+
+export type AppearanceSettings = {
+  theme: AppearanceTheme;
+  accent: string | null;
+  stardust_density: number;
+  soft_motion: boolean;
+};
+
+export type AutostartStatus = {
+  enabled: boolean;
+  supported: boolean;
+  conflict: boolean;
+  error: string | null;
+};
+
+export type SettingsSnapshot = {
+  appearance: AppearanceSettings;
+  autostart: AutostartStatus;
+};
+
 export type PyWebviewApi = {
   get_workspace: () => Promise<unknown> | unknown;
   assign_item: (itemId: string, targetId: string | null) => Promise<unknown> | unknown;
@@ -130,6 +151,10 @@ export type PyWebviewApi = {
   ) => Promise<unknown> | unknown;
   remove_external_item: (itemId: string) => Promise<unknown> | unknown;
   commit_external_drop: (nonce: string, targetId: string) => Promise<unknown> | unknown;
+  get_settings: () => Promise<unknown> | unknown;
+  set_autostart: (enabled: boolean) => Promise<unknown> | unknown;
+  save_appearance: (appearance: AppearanceSettings) => Promise<unknown> | unknown;
+  reset_appearance: () => Promise<unknown> | unknown;
 };
 
 export type PyWebviewNamespace = {
@@ -148,6 +173,10 @@ export const NATIVE_COMMANDS = {
   PICK_EXTERNAL_ITEMS: 'pick_external_items',
   REMOVE_EXTERNAL_ITEM: 'remove_external_item',
   COMMIT_EXTERNAL_DROP: 'commit_external_drop',
+  GET_SETTINGS: 'get_settings',
+  SET_AUTOSTART: 'set_autostart',
+  SAVE_APPEARANCE: 'save_appearance',
+  RESET_APPEARANCE: 'reset_appearance',
 } as const;
 
 export const NATIVE_EVENTS = {

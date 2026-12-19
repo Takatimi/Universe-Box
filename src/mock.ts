@@ -1,7 +1,11 @@
 ﻿import type {
+  AppearanceSettings,
+  AppearanceTheme,
+  AutostartStatus,
   DesktopItem,
   PickMode,
   PinKind,
+  SettingsSnapshot,
   Target,
   TargetPatch,
   TargetRole,
@@ -10,6 +14,13 @@
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/
 const THEME_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/
+const HEX_ACCENT_PATTERN = /^#[0-9a-fA-F]{6}$/
+const VALID_APPEARANCE_THEMES = new Set<AppearanceTheme>([
+  'deep_space',
+  'aurora',
+  'nebula',
+  'amber',
+])
 const MAX_TARGET_NAME_LENGTH = 24
 const MAX_TARGETS = 64
 
@@ -153,6 +164,34 @@ let nextTargetSeq = 1
 let nextExternalSeq = 1
 let nextPinOrder = 10
 
+function createDefaultAppearance(): AppearanceSettings {
+  return {
+    theme: 'deep_space',
+    accent: null,
+    stardust_density: 50,
+    soft_motion: true,
+  }
+}
+
+function createDefaultAutostart(): AutostartStatus {
+  return {
+    enabled: false,
+    supported: true,
+    conflict: false,
+    error: null,
+  }
+}
+
+let mockAppearance: AppearanceSettings = createDefaultAppearance()
+let mockAutostart: AutostartStatus = createDefaultAutostart()
+
+function cloneSettings(): SettingsSnapshot {
+  return {
+    appearance: { ...mockAppearance },
+    autostart: { ...mockAutostart },
+  }
+}
+
 function cloneWorkspace(): Workspace {
   return {
     schemaVersion: 2,
@@ -190,6 +229,15 @@ export function resetMockWorkspace() {
   nextTargetSeq = 1
   nextExternalSeq = 1
   nextPinOrder = 10
+}
+
+export function resetMockSettings() {
+  mockAppearance = createDefaultAppearance()
+  mockAutostart = createDefaultAutostart()
+}
+
+export function configureMockAutostartForTest(patch: Partial<AutostartStatus>) {
+  mockAutostart = { ...mockAutostart, ...patch }
 }
 
 export async function getWorkspace(): Promise<Workspace> {
@@ -491,4 +539,70 @@ export async function onDesktopChanged() {
 
 export async function onWindowVisibilityChanged() {
   return () => {}
+}
+
+export async function getSettings(): Promise<SettingsSnapshot> {
+  return cloneSettings()
+}
+
+export async function setAutostart(enabled: boolean): Promise<SettingsSnapshot> {
+  if (typeof enabled !== 'boolean') {
+    throw makeError('INVALID_ARGUMENT', '自启动参数必须为布尔值')
+  }
+  if (!mockAutostart.supported) {
+    throw makeError('ACCESS_DENIED', '当前环境不支持 Windows 当前用户登录自启动')
+  }
+  if (mockAutostart.conflict && enabled) {
+    throw makeError(
+      'ACCESS_DENIED',
+      '检测到同名冲突的 Windows 登录启动项，已保护原配置未覆盖',
+    )
+  }
+  mockAutostart = {
+    ...mockAutostart,
+    enabled,
+    error: null,
+  }
+  return cloneSettings()
+}
+
+export async function saveAppearance(
+  appearance: AppearanceSettings,
+): Promise<SettingsSnapshot> {
+  if (!appearance || typeof appearance !== 'object' || Array.isArray(appearance)) {
+    throw makeError('INVALID_ARGUMENT', '外观配置格式无效')
+  }
+  if (!VALID_APPEARANCE_THEMES.has(appearance.theme)) {
+    throw makeError('INVALID_ARGUMENT', '不支持的主题预设')
+  }
+  let accent: string | null = null
+  if (appearance.accent !== null) {
+    if (typeof appearance.accent !== 'string' || !HEX_ACCENT_PATTERN.test(appearance.accent)) {
+      throw makeError('INVALID_ARGUMENT', '强调色需为 null 或 #RRGGBB 十六进制色值')
+    }
+    accent = appearance.accent.toLowerCase()
+  }
+  if (
+    typeof appearance.stardust_density !== 'number' ||
+    !Number.isInteger(appearance.stardust_density) ||
+    appearance.stardust_density < 0 ||
+    appearance.stardust_density > 100
+  ) {
+    throw makeError('INVALID_ARGUMENT', '星尘密度需为 0 到 100 的整数')
+  }
+  if (typeof appearance.soft_motion !== 'boolean') {
+    throw makeError('INVALID_ARGUMENT', '柔和动效参数必须为布尔值')
+  }
+  mockAppearance = {
+    theme: appearance.theme,
+    accent,
+    stardust_density: appearance.stardust_density,
+    soft_motion: appearance.soft_motion,
+  }
+  return cloneSettings()
+}
+
+export async function resetAppearance(): Promise<SettingsSnapshot> {
+  mockAppearance = createDefaultAppearance()
+  return cloneSettings()
 }
