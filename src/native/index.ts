@@ -1,5 +1,4 @@
 export {
-  armExternalDrop,
   assignItem,
   commitExternalDrop,
   createTarget,

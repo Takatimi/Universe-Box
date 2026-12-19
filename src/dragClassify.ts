@@ -86,7 +86,47 @@ export type DataTransferLike = {
 }
 
 export const INTERNAL_DRAG_MIME = 'application/x-universe-item'
-export const WEBVIEW2_FILES_DROPPED_MESSAGE = 'FilesDropped' as const
+export const UB_EXTERNAL_DROP_TYPE = 'ub-external-drop' as const
+
+export type ExternalDropEnvelope = {
+  type: typeof UB_EXTERNAL_DROP_TYPE
+  nonce: string
+  targetId: string
+}
+
+export type CompatibleDropEffect = 'copy' | 'link' | 'move' | 'none'
+
+/**
+ * Selects a Chromium/WebView2-compatible `dataTransfer.dropEffect` for the given `effectAllowed`.
+ * Never returns an effect excluded by `effectAllowed` (e.g. WebView2 rejects drop with 0/6
+ * if `effectAllowed === 'copy'` while handler requests `'link'` or `'move'`).
+ *
+ * - External drops prefer `'copy'` (fallback `'link'`, then `'move'`) — always creating in-app
+ *   shortcut references without copying/moving disk originals.
+ * - Internal drops prefer `'move'` (fallback `'copy'`, then `'link'`).
+ * - `'none'` is strictly respected as `'none'`.
+ */
+export function resolveCompatibleDropEffect(
+  effectAllowed: string | null | undefined,
+  mode: 'external' | 'internal',
+): CompatibleDropEffect {
+  const raw = typeof effectAllowed === 'string' ? effectAllowed.trim().toLowerCase() : ''
+  if (raw === 'none') return 'none'
+
+  if (mode === 'external') {
+    if (!raw || raw === 'all' || raw === 'uninitialized') return 'copy'
+    if (raw === 'copy' || raw === 'copylink' || raw === 'copymove') return 'copy'
+    if (raw === 'link' || raw === 'linkmove') return 'link'
+    if (raw === 'move') return 'move'
+    return 'copy'
+  }
+
+  if (!raw || raw === 'all' || raw === 'uninitialized') return 'move'
+  if (raw === 'move' || raw === 'copymove' || raw === 'linkmove') return 'move'
+  if (raw === 'copy' || raw === 'copylink') return 'copy'
+  if (raw === 'link') return 'link'
+  return 'move'
+}
 
 export function isExternalFileTransfer(dt: DataTransferLike | null | undefined): boolean {
   if (!dt) return false
@@ -165,13 +205,40 @@ export async function executeDropClassify(params: {
   }
 }
 
-export type WebView2PostFilesFn = (message: string, additionalObjects: unknown[]) => void
+export type WebView2PostFilesFn = (
+  message: ExternalDropEnvelope,
+  additionalObjects: unknown[],
+) => void
 
+let externalNonceSeq = 0
+const issuedExternalNonces = new Set<string>()
+const MAX_TRACKED_NONCES = 512
+
+/**
+ * Generates a guaranteed-unique nonce matching backend `^[A-Za-z0-9_-]{8,128}$`.
+ * Never reuses a previously issued nonce across succeeded, failed, or rapid drops.
+ */
 export function createExternalDropNonce(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID()
+  for (let attempt = 0; attempt < 8; attempt++) {
+    externalNonceSeq += 1
+    const suffix = externalNonceSeq.toString(36)
+    const base =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 14)}`
+    const nonce = `${base}-${suffix}`
+    if (!issuedExternalNonces.has(nonce)) {
+      if (issuedExternalNonces.size >= MAX_TRACKED_NONCES) {
+        const oldest = issuedExternalNonces.values().next().value
+        if (oldest !== undefined) issuedExternalNonces.delete(oldest)
+      }
+      issuedExternalNonces.add(nonce)
+      return nonce
+    }
   }
-  return `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  const fallback = `drop-${Date.now().toString(36)}-${(++externalNonceSeq).toString(36)}`
+  issuedExternalNonces.add(fallback)
+  return fallback
 }
 
 export type ExternalDropOutcome =
@@ -182,20 +249,20 @@ export type ExternalDropOutcome =
   | { status: 'imported'; workspace: Workspace; targetId: string; nonce: string }
   | {
       status: 'failed'
-      stage: 'arm' | 'post' | 'commit'
+      stage: 'post' | 'commit'
       targetId: string
       nonce: string
       error: unknown
     }
 
 /**
- * Frozen M2 native Windows Explorer / Desktop external drop executor (`nonce + targetId` binding):
+ * Single-event atomic native Windows Explorer / Desktop external drop executor (`ub-external-drop`):
  * - Only drops onto main planets (`'main'`) or satellites (`'satellite'`) create references.
- *   Blank space, Escape cancel, or StagingBay (`'staging'`) NEVER call arm, postMessage, or commit.
- * - Strictly executes in exact order with the same `nonce` and `targetId`:
- *   (1) Sync `armExternalDrop(nonce, targetId)` (aborts on throw without calling step 2 or 3)
- *   (2) Sync `postMessageWithAdditionalObjects('FilesDropped', files)` (aborts on throw without calling step 3)
- *   (3) Async `await commitExternalDrop(nonce, targetId)` (caller wraps in session serial queue)
+ *   Blank space, Escape cancel, or StagingBay (`'staging'`) NEVER call postMessage or commit.
+ * - Strictly executes with a fresh unique `nonce` and exact `targetId`:
+ *   (1) Sync `postMessageWithAdditionalObjects({ type: 'ub-external-drop', nonce, targetId }, files)`
+ *       (zero time window; aborts immediately on throw without calling step 2)
+ *   (2) Async `await commitExternalDrop(nonce, targetId)` (caller wraps in session serial queue)
  * - In preview/mock browsers without `postMessageWithAdditionalObjects`, returns `preview-unsupported`
  *   without mutating any state.
  */
@@ -204,7 +271,6 @@ export async function executeExternalDrop<TFile = File>(params: {
   targetKind: DragTargetKind | null | undefined
   files: readonly TFile[] | null | undefined
   nonce?: string
-  armExternalDrop?: ((nonce: string, targetId: string) => void) | null
   postMessageWithAdditionalObjects?: WebView2PostFilesFn | null
   commitExternalDrop?: ((nonce: string, targetId: string) => Promise<Workspace>) | null
 }): Promise<ExternalDropOutcome> {
@@ -220,7 +286,6 @@ export async function executeExternalDrop<TFile = File>(params: {
 
   if (
     typeof params.postMessageWithAdditionalObjects !== 'function' ||
-    typeof params.armExternalDrop !== 'function' ||
     typeof params.commitExternalDrop !== 'function'
   ) {
     return { status: 'ignored', reason: 'preview-unsupported' }
@@ -231,21 +296,20 @@ export async function executeExternalDrop<TFile = File>(params: {
       ? params.nonce.trim()
       : createExternalDropNonce()
 
-  // (1) Synchronous arm_external_drop(nonce, targetId)
-  try {
-    params.armExternalDrop(nonce, targetId)
-  } catch (error) {
-    return { status: 'failed', stage: 'arm', targetId, nonce, error }
+  const envelope: ExternalDropEnvelope = {
+    type: UB_EXTERNAL_DROP_TYPE,
+    nonce,
+    targetId,
   }
 
-  // (2) Synchronous postMessageWithAdditionalObjects('FilesDropped', files)
+  // (1) Synchronous single-event atomic postMessageWithAdditionalObjects({ type: 'ub-external-drop', nonce, targetId }, files)
   try {
-    params.postMessageWithAdditionalObjects(WEBVIEW2_FILES_DROPPED_MESSAGE, files)
+    params.postMessageWithAdditionalObjects(envelope, files)
   } catch (error) {
     return { status: 'failed', stage: 'post', targetId, nonce, error }
   }
 
-  // (3) Async commit_external_drop(nonce, targetId)
+  // (2) Async commit_external_drop(nonce, targetId)
   try {
     const workspace = await params.commitExternalDrop(nonce, targetId)
     return { status: 'imported', workspace, targetId, nonce }

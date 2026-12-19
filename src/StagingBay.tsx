@@ -19,6 +19,7 @@ import {
   INTERNAL_DRAG_MIME,
   isExternalFileTransfer,
   isInternalItemTransfer,
+  resolveCompatibleDropEffect,
   resolveItemCategory,
   resolveItemExtension,
   type StagingFilter,
@@ -156,8 +157,10 @@ export function StagingBay({
         // Strictly reject external OS files on StagingBay (only main stars & satellites accept external drop)
         if (isExternalFileTransfer(e.dataTransfer)) return
         if (!isInternalItemTransfer(e.dataTransfer, draggingItemId)) return
+        const effect = resolveCompatibleDropEffect(e.dataTransfer?.effectAllowed, 'internal')
         e.preventDefault()
         e.stopPropagation()
+        if (e.dataTransfer) e.dataTransfer.dropEffect = effect
         onDragEnterStaging()
       }}
       onDragOver={e => {
@@ -167,9 +170,10 @@ export function StagingBay({
           return
         }
         if (!isInternalItemTransfer(e.dataTransfer, draggingItemId)) return
+        const effect = resolveCompatibleDropEffect(e.dataTransfer?.effectAllowed, 'internal')
         e.preventDefault()
         e.stopPropagation()
-        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+        if (e.dataTransfer) e.dataTransfer.dropEffect = effect
         onDragEnterStaging()
       }}
       onDragLeave={e => {

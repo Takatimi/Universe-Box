@@ -20,6 +20,7 @@ import {
   INTERNAL_DRAG_MIME,
   isExternalFileTransfer,
   isInternalItemTransfer,
+  resolveCompatibleDropEffect,
 } from './dragClassify'
 import { StarEmblem } from './StarEmblem'
 import {
@@ -445,17 +446,22 @@ export function OrbitStage({
         onDragEnter={e => {
           const mode = canAcceptDrag(e, draggingItemId, externalDragActive)
           if (!mode) return
+          const effect = resolveCompatibleDropEffect(e.dataTransfer?.effectAllowed, mode)
           e.preventDefault()
           e.stopPropagation()
+          if (e.dataTransfer) {
+            e.dataTransfer.dropEffect = effect
+          }
           onDragEnterTarget(mainId, 'main', mode === 'external')
         }}
         onDragOver={e => {
           const mode = canAcceptDrag(e, draggingItemId, externalDragActive)
           if (!mode) return
+          const effect = resolveCompatibleDropEffect(e.dataTransfer?.effectAllowed, mode)
           e.preventDefault()
           e.stopPropagation()
           if (e.dataTransfer) {
-            e.dataTransfer.dropEffect = mode === 'external' ? 'copy' : 'move'
+            e.dataTransfer.dropEffect = effect
           }
           onDragEnterTarget(mainId, 'main', mode === 'external')
         }}
@@ -617,17 +623,22 @@ export function OrbitStage({
               onDragEnter={e => {
                 const mode = canAcceptDrag(e, draggingItemId, externalDragActive)
                 if (!mode) return
+                const effect = resolveCompatibleDropEffect(e.dataTransfer?.effectAllowed, mode)
                 e.preventDefault()
                 e.stopPropagation()
+                if (e.dataTransfer) {
+                  e.dataTransfer.dropEffect = effect
+                }
                 onDragEnterTarget(satId, 'satellite', mode === 'external')
               }}
               onDragOver={e => {
                 const mode = canAcceptDrag(e, draggingItemId, externalDragActive)
                 if (!mode) return
+                const effect = resolveCompatibleDropEffect(e.dataTransfer?.effectAllowed, mode)
                 e.preventDefault()
                 e.stopPropagation()
                 if (e.dataTransfer) {
-                  e.dataTransfer.dropEffect = mode === 'external' ? 'link' : 'move'
+                  e.dataTransfer.dropEffect = effect
                 }
                 onDragEnterTarget(satId, 'satellite', mode === 'external')
               }}

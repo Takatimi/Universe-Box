@@ -1,5 +1,5 @@
 import { waitForPyWebviewApi } from './bridge';
-import { getBrowserWindow, NativeAdapterError, normalizeNativeError } from './errors';
+import { NativeAdapterError, normalizeNativeError } from './errors';
 import {
   NATIVE_COMMANDS,
   type PickMode,
@@ -163,36 +163,6 @@ export async function removeExternalItem(itemId: string): Promise<Workspace> {
 
   const data = await invokePyWebviewMethod(command, itemId);
   return validateWorkspace(data, command);
-}
-
-export function armExternalDrop(nonce: string, targetId: string): void {
-  const command = NATIVE_COMMANDS.ARM_EXTERNAL_DROP;
-  assertValidItemId(nonce, command);
-  assertValidNonEmptyTargetId(targetId, command);
-
-  const win = getBrowserWindow();
-  const fn = win?.pywebview?.api?.arm_external_drop;
-  if (typeof fn !== 'function') {
-    throw new NativeAdapterError({
-      code: 'BRIDGE_ERROR',
-      message: `window.pywebview.api.${command} is not available`,
-      source: 'adapter',
-      operation: command,
-    });
-  }
-
-  try {
-    const raw = fn(nonce, targetId);
-    if (raw && typeof (raw as PromiseLike<unknown>).then === 'function') {
-      void Promise.resolve(raw).catch(() => {
-        // Fire-and-forget arm call: suppress unhandled rejection; commit_external_drop surfaces errors.
-      });
-    } else if (raw !== undefined && raw !== null) {
-      unwrapEnvelope(raw, command);
-    }
-  } catch (error) {
-    throw normalizeNativeError(error, command);
-  }
 }
 
 export async function commitExternalDrop(nonce: string, targetId: string): Promise<Workspace> {

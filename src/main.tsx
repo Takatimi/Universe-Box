@@ -39,9 +39,11 @@ import {
   planAutoOrganize,
   popRollbackBatch,
   pushRollbackBatch,
+  resolveCompatibleDropEffect,
   startDragItem,
   startExternalDrag,
   type DragClassifyState,
+  type ExternalDropEnvelope,
   type RollbackBatch,
   type StagingFilter,
 } from './dragClassify'
@@ -82,7 +84,6 @@ type Adapter = {
   setPinned?(kind: PinKind, id: string, pinned: boolean): Promise<Workspace>
   pickExternalItems?(targetId: string | null, mode?: PickMode): Promise<Workspace>
   removeExternalItem?(itemId: string): Promise<Workspace>
-  armExternalDrop?(nonce: string, targetId: string): void
   commitExternalDrop?(nonce: string, targetId: string): Promise<Workspace>
   onDesktopChanged(callback: () => void): Promise<() => void>
   onWindowVisibilityChanged(callback: (visible: boolean) => void): Promise<() => void>
@@ -156,7 +157,9 @@ function formatError(reason: unknown): string {
     if (code === 'NOT_READY') return '桌面尚未就绪，请稍后重试'
     if (code === 'INVALID_ARGUMENT') return '拖入或操作参数无效，已保留原状态'
     if (code === 'DUPLICATE_ITEM') return '所选外部项目已存在，未重复添加'
-    if (code === 'UNSUPPORTED_FILE') return '不支持该文件类型或路径（仅限本地常规文件/文件夹）'
+    if (code === 'UNSUPPORTED_FILE') {
+      return '拖入项目不受支持或当前批次已失效/处于安全隔离期，请稍后重新拖入（仅限本地常规文件/文件夹，原件未变动）'
+    }
     if (code === 'TARGET_PROTECTED') return '至少需要保留一个主星球，无法删除'
     if (code === 'TARGET_LIMIT_EXCEEDED') return '星球数量已达上限（64 个）'
     if (code === 'ITEM_NOT_FOUND') return '项目已变更或失效，请刷新后重试'
@@ -173,6 +176,9 @@ function formatError(reason: unknown): string {
 function mount(api: Adapter, demo: boolean) {
   let toastSeq = 0
   let toastTimer: ReturnType<typeof setTimeout> | undefined
+  let coldStartRetryTimer: ReturnType<typeof setTimeout> | undefined
+  let coldStartRetries = 0
+  const COLD_START_RETRY_DELAYS = [200, 400, 600, 800, 1000, 1500]
   // B4: Record draggingItemId synchronously in ref during onDragStart, and defer React visual state
   // to requestAnimationFrame so synchronous re-render never aborts WebView2/Edge native drag initiation.
   let draggingItemIdRef: string | null = null
@@ -234,6 +240,28 @@ function mount(api: Adapter, demo: boolean) {
   }
 
   function fail(reason: unknown) {
+    const code =
+      reason && typeof reason === 'object' && 'code' in reason
+        ? String((reason as { code?: unknown }).code)
+        : ''
+    // Cold-start transient readiness guard: if initial workspace has not loaded yet and host
+    // transiently reports NOT_READY / PYWEBVIEW_UNAVAILABLE, auto-retry with bounded backoff
+    // so users never need to manually refresh.
+    if (
+      !useStore.getState().data &&
+      (code === 'NOT_READY' || code === 'PYWEBVIEW_UNAVAILABLE') &&
+      coldStartRetries < COLD_START_RETRY_DELAYS.length
+    ) {
+      const delay = COLD_START_RETRY_DELAYS[coldStartRetries++]
+      if (coldStartRetryTimer) clearTimeout(coldStartRetryTimer)
+      coldStartRetryTimer = setTimeout(() => {
+        coldStartRetryTimer = undefined
+        if (!useStore.getState().data) {
+          void session.start()
+        }
+      }, delay)
+      return
+    }
     const msg = formatError(reason)
     set({ error: msg })
     showToast(msg, 'error')
@@ -243,6 +271,11 @@ function mount(api: Adapter, demo: boolean) {
     api,
     api.getWorkspace,
     data => {
+      coldStartRetries = 0
+      if (coldStartRetryTimer) {
+        clearTimeout(coldStartRetryTimer)
+        coldStartRetryTimer = undefined
+      }
       const state = useStore.getState()
       const nextMainId = resolveActiveMainId(data.targets, state.activeMainId)
       const drawerStillValid =
@@ -356,7 +389,10 @@ function mount(api: Adapter, demo: boolean) {
       window as Window & {
         chrome?: {
           webview?: {
-            postMessageWithAdditionalObjects?: (message: string, objs: unknown[]) => void
+            postMessageWithAdditionalObjects?: (
+              message: ExternalDropEnvelope,
+              objs: unknown[],
+            ) => void
           }
         }
       }
@@ -366,7 +402,7 @@ function mount(api: Adapter, demo: boolean) {
         ? webview.postMessageWithAdditionalObjects.bind(webview)
         : null
 
-    if (!postFiles || !api.armExternalDrop || !api.commitExternalDrop) {
+    if (!postFiles || !api.commitExternalDrop) {
       showToast('预览模式不支持系统文件原生拖入，请在客户端实机体验', 'info')
       return
     }
@@ -374,15 +410,14 @@ function mount(api: Adapter, demo: boolean) {
     const target = state.data?.targets.find(t => t.id === targetId)
     const targetName = target?.name ?? (kind === 'main' ? '主星球' : '卫星')
 
-    // Frozen M2 external drop protocol:
-    // (1) Sync arm_external_drop(nonce, targetId) -> (2) Sync postMessageWithAdditionalObjects('FilesDropped', objs)
-    // -> (3) Serialized commit_external_drop(nonce, targetId) via session.update.
-    // Any sync failure in (1) or (2) aborts cleanly without invoking (3) or mutating state.
+    // Single-event atomic external drop protocol (`ub-external-drop`):
+    // (1) Sync postMessageWithAdditionalObjects({ type: 'ub-external-drop', nonce, targetId }, objs)
+    // -> (2) Serialized commit_external_drop(nonce, targetId) via session.update.
+    // Any sync failure in (1) aborts cleanly without invoking (2) or mutating state.
     void executeExternalDrop({
       targetId,
       targetKind: kind,
       files,
-      armExternalDrop: api.armExternalDrop,
       postMessageWithAdditionalObjects: postFiles,
       commitExternalDrop: (nonce, tid) =>
         new Promise<Workspace>((resolve, reject) => {
@@ -409,7 +444,7 @@ function mount(api: Adapter, demo: boolean) {
         return
       }
       if (outcome.status === 'failed') {
-        // When arm or post failed, session.update was never called; surface error directly.
+        // When post failed, session.update was never called; surface error directly.
         if (outcome.stage !== 'commit') {
           fail(outcome.error)
         }
@@ -781,7 +816,7 @@ function mount(api: Adapter, demo: boolean) {
           return
         }
         // Blank-area or StagingBay external drop: prevent browser/WebView2 from opening the file,
-        // clear drag/highlight cleanly, and NEVER call arm/commitExternalDrop or mutate assignments.
+        // clear drag/highlight cleanly, and NEVER call postMessageWithAdditionalObjects or commitExternalDrop.
         e.preventDefault()
         externalDepth = 0
         clearDragState()
@@ -930,8 +965,15 @@ function mount(api: Adapter, demo: boolean) {
                             draggingItemIdRef || drag.draggingItemId,
                           )
                         if (!isExt && !isInt) return
+                        const effect = resolveCompatibleDropEffect(
+                          e.dataTransfer?.effectAllowed,
+                          isExt ? 'external' : 'internal',
+                        )
                         e.preventDefault()
                         e.stopPropagation()
+                        if (e.dataTransfer) {
+                          e.dataTransfer.dropEffect = effect
+                        }
                         set(s => {
                           const base = isExt
                             ? s.drag.externalDragActive
@@ -954,10 +996,14 @@ function mount(api: Adapter, demo: boolean) {
                             draggingItemIdRef || drag.draggingItemId,
                           )
                         if (!isExt && !isInt) return
+                        const effect = resolveCompatibleDropEffect(
+                          e.dataTransfer?.effectAllowed,
+                          isExt ? 'external' : 'internal',
+                        )
                         e.preventDefault()
                         e.stopPropagation()
                         if (e.dataTransfer) {
-                          e.dataTransfer.dropEffect = isExt ? 'copy' : 'move'
+                          e.dataTransfer.dropEffect = effect
                         }
                         set(s => {
                           const base = isExt
@@ -1406,6 +1452,7 @@ function mount(api: Adapter, demo: boolean) {
   window.addEventListener('pageshow', restore)
   return () => {
     if (toastTimer) clearTimeout(toastTimer)
+    if (coldStartRetryTimer) clearTimeout(coldStartRetryTimer)
     if (dragStartRafId !== null) cancelAnimationFrame(dragStartRafId)
     session.stop()
     window.removeEventListener('pagehide', session.stop)
