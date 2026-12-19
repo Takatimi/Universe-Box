@@ -14,6 +14,8 @@ class Scripts(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
         shutil.copytree(ROOT / "scripts", self.base / "scripts")
+        (self.base / "backend").mkdir()
+        shutil.copy(ROOT / "backend/appearance.py", self.base / "backend")
 
     def run_script(self, name, *args, ok=True):
         result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive",
@@ -25,7 +27,8 @@ class Scripts(unittest.TestCase):
         app = self.base / "Universe Box"
         icon = app / "assets/icons/universe-box.ico"
         icon.parent.mkdir(parents=True)
-        args = ("shortcut", "-Desktop", self.base, "-Root", app, "-Pythonw", sys.executable)
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        args = ("shortcut", "-Desktop", self.base, "-Root", app, "-Pythonw", pythonw)
         link = self.base / "Universe Box.lnk"
         neighbor = self.base / "Other.lnk"
         neighbor.write_bytes(b"keep")
@@ -44,9 +47,11 @@ class Scripts(unittest.TestCase):
                  r"if (($link.IconLocation -replace ',\s*0$', '') -ne $icon) { throw 'Bad icon' }")
         self.run_script(*args)
         inspect(check)
+        self.check_identity(link, pythonw, app)
         inspect("$link.IconLocation=$link.TargetPath+',0'; $link.Save()")
         self.run_script(*args)
         inspect(check)
+        self.check_identity(link, pythonw, app)
         inspect("$link.TargetPath=Join-Path $PWD 'another.exe'; $link.Save()")
         before = link.read_bytes()
         self.run_script(*args, ok=False)
@@ -56,6 +61,18 @@ class Scripts(unittest.TestCase):
         self.run_script(*args, ok=False)
         self.assertEqual(link.read_bytes(), b"unrelated")
 
+    def check_identity(self, link, pythonw, app):
+        from backend.appearance import APP_ID
+        from win32com.propsys import propsys, pscon
+        from win32com.client import Dispatch
+
+        shortcut = Dispatch("WScript.Shell").CreateShortcut(str(link))
+        self.assertEqual(Path(shortcut.TargetPath), pythonw)
+        self.assertEqual(shortcut.Arguments, "-m backend")
+        self.assertEqual(Path(shortcut.WorkingDirectory), app)
+        store = propsys.SHGetPropertyStoreFromParsingName(str(link))
+        self.assertEqual(store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue(), APP_ID)
+
     def test_shortcut_prefers_venv(self):
         app = self.base / "Universe Box"
         icon = app / "assets/icons/universe-box.ico"
@@ -64,7 +81,7 @@ class Scripts(unittest.TestCase):
         venv_pythonw = app / ".venv/Scripts/pythonw.exe"
         venv_pythonw.parent.mkdir(parents=True)
         venv_pythonw.write_bytes(b"stub")
-        self.run_script("shortcut", "-Desktop", self.base, "-Root", app)
+        self.run_script("shortcut", "-Desktop", self.base, "-Root", app, "-Python", sys.executable)
         subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                         "$ErrorActionPreference='Stop'; "
                         "$link=(New-Object -ComObject WScript.Shell).CreateShortcut("

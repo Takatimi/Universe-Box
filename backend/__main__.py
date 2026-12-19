@@ -4,6 +4,7 @@ from pathlib import Path
 from threading import Event
 from time import monotonic
 
+from .appearance import install_caption, set_process_identity
 from .bridge import Api, Debounce, dispatch, watch
 from .navigation import secure_window
 from .service import Desktop, PendingDropStore
@@ -113,6 +114,7 @@ def main():
     missing = [p for m, p in packages.items() if not importlib.util.find_spec(m)]
     if missing:
         raise SystemExit("缺少运行依赖，请使用离线兼容 wheel: " + ", ".join(missing))
+    set_process_identity()
     import webview
     import win32gui
 
@@ -144,7 +146,6 @@ def main():
     def on_load():
         if not guarded.is_set() and window.get_current_url() == bootstrap:
             try:
-                icon_path = root / "assets/icons/universe-box.ico"
                 drop_trusted = make_drop_trusted(lambda: window_holder[0], url, guarded, loaded, stop)
                 secure_window(
                     window.native,
@@ -182,6 +183,7 @@ def main():
             previous = pump_once(window, win32gui, trusted, sync, pending, previous, monotonic())
 
     root = Path(__file__).resolve().parents[1]
+    icon_path = root / "assets/icons/universe-box.ico"
     dist = root / "dist"
     if not (dist / "index.html").is_file():
         raise SystemExit("缺少正式前端产物 dist/index.html，请先执行 npm run build")
@@ -194,11 +196,12 @@ def main():
         window = webview.create_window("Universe Box", url=bootstrap, js_api=api,
                                        width=1100, height=740)
         window_holder[0] = window
+        window.events.before_show += lambda: install_caption(window.native)
         window.events.loaded += on_load
         window.events.closed += stop.set
         observer = watch(desktop.shell.roots(), changed)
         try:
-            webview.start(pump, gui="edgechromium", debug=False)
+            webview.start(pump, gui="edgechromium", debug=False, icon=str(icon_path))
         finally:
             stop.set()
             if tray_holder[0] is not None:

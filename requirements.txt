@@ -1,6 +1,6 @@
 ﻿# Enforce binary wheels for core/native packages while allowing pure-Python sdist transitive deps (e.g. pywebview -> proxy_tools).
 --only-binary=pywebview,pythonnet,pywin32,Pillow,watchdog,clr-loader,cffi
-pywebview>=5.4
+pywebview>=6.2.1
 pythonnet>=3.0.3
 pywin32>=306
 Pillow>=10.2
