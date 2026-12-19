@@ -12,9 +12,16 @@ from unittest.mock import Mock, patch
 
 from backend.__main__ import make_picker
 from backend.bridge import Api
-from backend.service import Desktop, Failure, MAX_TARGETS, _check_no_cycle, digest
+from backend.service import (
+    Desktop,
+    Failure,
+    MAX_TARGETS,
+    PendingDropStore,
+    _check_no_cycle,
+    digest,
+)
 from backend.tray import TrayController
-from backend.windows import LNK_MAGIC, WindowsShell, check_aumid
+from backend.windows import LNK_MAGIC, WindowsShell, check_aumid, inspect_lnk
 
 
 class _FakeShell:
@@ -23,12 +30,20 @@ class _FakeShell:
         self.opened = []
         self.check_hook = None
         self.open_hook = None
+        self.lnk_map = {}
+        self.inspect_calls = 0
 
     def roots(self):
         return dict(self._roots)
 
     def icon(self, path):
         return f"data:image/png;base64,{path.name}"
+
+    def inspect_lnk(self, path):
+        self.inspect_calls += 1
+        if path in self.lnk_map:
+            return self.lnk_map[path]
+        return inspect_lnk(path)
 
     def check(self, path):
         if self.check_hook:
@@ -60,7 +75,14 @@ class M2BackendTests(unittest.TestCase):
 
         self.shell = _FakeShell(self.user_dir, self.public_dir)
         self.picker_mock = Mock(return_value=None)
-        self.desktop = Desktop(self.shell, self.data_dir, picker=self.picker_mock)
+        self.now = [100.0]
+        self.drop_store = PendingDropStore(ttl=3.0, clock=lambda: self.now[0])
+        self.desktop = Desktop(
+            self.shell,
+            self.data_dir,
+            picker=self.picker_mock,
+            drop_store=self.drop_store,
+        )
         self.trusted = True
         self.changes = 0
         self.sync = Event()
@@ -646,6 +668,365 @@ class M2BackendTests(unittest.TestCase):
             closing2 = SimpleNamespace(Cancel=False)
             form.FormClosing.handlers[0](None, closing2)
             self.assertFalse(closing2.Cancel)
+
+    # ------------------------------------------------------------------
+    # 6. PendingDropStore fail-closed pairing & native external drop
+    # ------------------------------------------------------------------
+
+    def test_pending_drop_store_fail_closed_pairing_regressions(self):
+        t = [10.0]
+        store = PendingDropStore(ttl=3.0, clock=lambda: t[0])
+
+        # Case 1: arm(A) without FilesDropped -> commit(A) rejects and clears dangling arm
+        self.assertTrue(store.arm("nonce-aaaa-1111", "work"))
+        self.assertIsNone(store.consume("nonce-aaaa-1111", "work"))
+        # Late stray FilesDropped after cleared arm is discarded
+        self.assertFalse(store.bind_files([r"C:\stray.txt"]))
+        # Subsequent clean pairing works immediately
+        self.assertTrue(store.arm("nonce-clean-001", "work"))
+        self.assertTrue(store.bind_files([r"C:\ok.txt"]))
+        self.assertEqual(store.consume("nonce-clean-001", "work"), (r"C:\ok.txt",))
+        # Replay same nonce fails
+        self.assertIsNone(store.consume("nonce-clean-001", "work"))
+
+        # Case 2: arm(A) -> arm(B) -> FilesDropped(A) -> FilesDropped(B): STRICT fail-closed
+        self.assertTrue(store.arm("nonce-conf-a001", "work"))
+        self.assertFalse(store.arm("nonce-conf-b002", "media"))
+        self.assertFalse(store.bind_files([r"C:\fileA.txt"]))
+        self.assertFalse(store.bind_files([r"C:\fileB.txt"]))
+        self.assertIsNone(store.consume("nonce-conf-a001", "work"))
+        self.assertIsNone(store.consume("nonce-conf-b002", "media"))
+        self.assertIsNone(store.consume("nonce-conf-a001", "media"))
+        self.assertIsNone(store.consume("nonce-conf-b002", "work"))
+        # After poisoned drops drain, fresh drop succeeds
+        self.assertTrue(store.arm("nonce-after-003", "tools"))
+        self.assertTrue(store.bind_files([r"C:\after.txt"]))
+        self.assertEqual(store.consume("nonce-after-003", "tools"), (r"C:\after.txt",))
+
+        # Case 2b: 3-way overlapping conflict while poison not yet drained
+        self.assertTrue(store.arm("nonce-tri-a0001", "work"))
+        self.assertFalse(store.arm("nonce-tri-b0002", "media"))
+        self.assertFalse(store.bind_files([r"C:\triA.txt"]))
+        self.assertFalse(store.arm("nonce-tri-c0003", "tools"))
+        self.assertFalse(store.bind_files([r"C:\triB.txt"]))
+        self.assertFalse(store.bind_files([r"C:\triC.txt"]))
+        self.assertIsNone(store.consume("nonce-tri-a0001", "work"))
+        self.assertIsNone(store.consume("nonce-tri-b0002", "media"))
+        self.assertIsNone(store.consume("nonce-tri-c0003", "tools"))
+
+        # Case 3: Unarmed FilesDropped is discarded and never binds
+        self.assertFalse(store.bind_files([r"C:\unarmed.txt"]))
+        self.assertTrue(store.arm("nonce-nofile-01", "work"))
+        self.assertIsNone(store.consume("nonce-nofile-01", "work"))
+
+        # Case 4: arm(A)->FilesDropped(A) expires (>3s), then arm(B)->FilesDropped(B), late commit(A) fails, commit(B) succeeds
+        self.assertTrue(store.arm("nonce-exp-a0001", "work"))
+        self.assertTrue(store.bind_files([r"C:\oldA.txt"]))
+        t[0] += 3.5
+        self.assertTrue(store.arm("nonce-exp-b0002", "media"))
+        self.assertTrue(store.bind_files([r"C:\newB.txt"]))
+        self.assertIsNone(store.consume("nonce-exp-a0001", "work"))
+        self.assertEqual(store.consume("nonce-exp-b0002", "media"), (r"C:\newB.txt",))
+
+        # Case 5: Target mismatch commit(A, targetB) rejects and burns batch
+        self.assertTrue(store.arm("nonce-mis-a0001", "work"))
+        self.assertTrue(store.bind_files([r"C:\targetA.txt"]))
+        self.assertIsNone(store.consume("nonce-mis-a0001", "media"))
+        self.assertIsNone(store.consume("nonce-mis-a0001", "work"))
+
+        # Case 6: Empty batch placeholder does not steal an earlier valid batch
+        self.assertTrue(store.arm("nonce-good-0001", "work"))
+        self.assertTrue(store.bind_files([r"C:\good.txt"]))
+        self.assertTrue(store.arm("nonce-empty-002", "tools"))
+        self.assertTrue(store.bind_files([]))
+        self.assertIsNone(store.consume("nonce-empty-002", "tools"))
+        self.assertEqual(store.consume("nonce-good-0001", "work"), (r"C:\good.txt",))
+
+        # Duplicate arm for already-bound nonce does not overwrite batch
+        self.assertTrue(store.arm("nonce-dup-00001", "work"))
+        self.assertTrue(store.bind_files([r"C:\keep.txt"]))
+        self.assertFalse(store.arm("nonce-dup-00001", "media"))
+        self.assertFalse(store.bind_files([r"C:\overwrite.txt"]))
+        self.assertEqual(store.consume("nonce-dup-00001", "work"), (r"C:\keep.txt",))
+
+    def test_commit_external_drop_files_folders_dedupe_migration_and_security(self):
+        # Pre-scan rejected with NOT_READY
+        self._assert_err(self.api.arm_external_drop("nonce-pre-00001", "work"), "NOT_READY")
+        self._assert_err(self.api.commit_external_drop("nonce-pre-00001", "work"), "NOT_READY")
+        self.assertTrue(self.api.get_workspace()["ok"])
+
+        ext_pdf = self.external_dir / "Manual.PDF"
+        ext_pdf.write_bytes(b"%PDF-1.7")
+        ext_exe = self.external_dir / "Launcher.EXE"
+        ext_exe.write_bytes(b"MZ")
+        ext_dir = self.external_dir / "Project.v1"
+        ext_dir.mkdir()
+        pdf_stat_before = ext_pdf.lstat()
+        dir_stat_before = ext_dir.lstat()
+
+        # Drop real file + real exe + real folder onto 'work'
+        nonce1 = "nonce-drop-0001"
+        self.assertTrue(self.drop_store.arm(nonce1, "work"))
+        self.assertTrue(self.api.arm_external_drop(nonce1, "work")["ok"])
+        self.assertTrue(self.drop_store.bind_files([str(ext_pdf), str(ext_exe), str(ext_dir)]))
+        r1 = self.api.commit_external_drop(nonce1, "work")
+        self.assertTrue(r1["ok"])
+        by_id = {i["id"]: i for i in r1["data"]["items"]}
+
+        pdf_id = digest("external", ext_pdf)
+        exe_id = digest("external", ext_exe)
+        dir_id = digest("external", ext_dir)
+        self.assertEqual(by_id[pdf_id]["targetId"], "work")
+        self.assertEqual(by_id[pdf_id]["category"], "file")
+        self.assertEqual(by_id[pdf_id]["targetExt"], ".pdf")
+        self.assertEqual(by_id[exe_id]["category"], "app")
+        self.assertEqual(by_id[exe_id]["targetExt"], ".exe")
+        self.assertEqual(by_id[dir_id]["category"], "folder")
+        self.assertIsNone(by_id[dir_id]["targetExt"])
+
+        # Disk originals untouched & never executed
+        self.assertEqual(ext_pdf.lstat().st_ino, pdf_stat_before.st_ino)
+        self.assertEqual(ext_pdf.lstat().st_mtime_ns, pdf_stat_before.st_mtime_ns)
+        self.assertEqual(ext_dir.lstat().st_ino, dir_stat_before.st_ino)
+        self.assertEqual(self.shell.opened, [])
+
+        # Re-dropping same external item onto SAME target -> DUPLICATE_ITEM
+        nonce_dup = "nonce-drop-dup1"
+        self.drop_store.arm(nonce_dup, "work")
+        self.drop_store.bind_files([str(ext_pdf)])
+        self._assert_err(self.api.commit_external_drop(nonce_dup, "work"), "DUPLICATE_ITEM")
+
+        # Re-dropping existing external item onto DIFFERENT target -> migrates without duplicate
+        nonce_mig = "nonce-drop-mig1"
+        self.drop_store.arm(nonce_mig, "tools")
+        self.drop_store.bind_files([str(ext_pdf)])
+        r_mig = self.api.commit_external_drop(nonce_mig, "tools")
+        self.assertTrue(r_mig["ok"])
+        matching = [i for i in r_mig["data"]["items"] if i["id"] == pdf_id]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0]["targetId"], "tools")
+
+        # Dropping a real Desktop direct-child reuses desktop itemId (no duplicate external item!)
+        nonce_desk = "nonce-drop-dsk1"
+        self.drop_store.arm(nonce_desk, "media")
+        self.drop_store.bind_files([str(self.a_file)])
+        r_desk = self.api.commit_external_drop(nonce_desk, "media")
+        self.assertTrue(r_desk["ok"])
+        alpha_items = [i for i in r_desk["data"]["items"] if i["name"] == "Alpha.txt"]
+        self.assertEqual(len(alpha_items), 1)
+        self.assertEqual(alpha_items[0]["id"], self.a_id)
+        self.assertEqual(alpha_items[0]["source"], "user")
+        self.assertEqual(alpha_items[0]["targetId"], "media")
+
+        # Re-dropping same desktop item onto same target -> DUPLICATE_ITEM
+        nonce_desk2 = "nonce-drop-dsk2"
+        self.drop_store.arm(nonce_desk2, "media")
+        self.drop_store.bind_files([str(self.a_file)])
+        self._assert_err(self.api.commit_external_drop(nonce_desk2, "media"), "DUPLICATE_ITEM")
+
+        # Security: reject UNC, relative, nonexistent, and NTFS junction
+        junc = self.external_dir / "drop_junc"
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(junc), str(self.base)], check=True, capture_output=True)
+        self.addCleanup(os.rmdir, junc)
+
+        for idx, bad_paths in enumerate([
+            [r"\\server\share\evil.exe"],
+            [r"\\?\UNC\server\share\evil.exe"],
+            ["relative\\file.txt"],
+            [str(self.external_dir / "missing.txt")],
+            [str(junc)],
+        ]):
+            nonce_bad = f"nonce-bad-000{idx}"
+            self.drop_store.arm(nonce_bad, "work")
+            self.drop_store.bind_files(bad_paths)
+            self._assert_err(self.api.commit_external_drop(nonce_bad, "work"), "UNSUPPORTED_FILE")
+
+        # Partial valid + partial invalid/duplicate keeps valid item and skips invalid
+        extra_txt = self.external_dir / "Notes.txt"
+        extra_txt.write_text("hi", encoding="utf-8")
+        nonce_mix = "nonce-mix-00001"
+        self.drop_store.arm(nonce_mix, "files")
+        self.drop_store.bind_files([r"\\server\share\no.exe", str(extra_txt), str(junc)])
+        r_mix = self.api.commit_external_drop(nonce_mix, "files")
+        self.assertTrue(r_mix["ok"])
+        notes_id = digest("external", extra_txt)
+        self.assertEqual(
+            next(i for i in r_mix["data"]["items"] if i["id"] == notes_id)["targetId"],
+            "files",
+        )
+
+        # Invalid nonce / nonexistent target rejected cleanly
+        self._assert_err(self.api.commit_external_drop("bad", "work"), "INVALID_ARGUMENT")
+        self._assert_err(self.api.commit_external_drop("nonce-ghost-001", "nonexistent"), "TARGET_NOT_FOUND")
+
+    # ------------------------------------------------------------------
+    # 7. Four-category filter & real .lnk inspection matrix
+    # ------------------------------------------------------------------
+
+    def test_four_category_classification_and_real_lnk_matrix(self):
+        import pythoncom
+        from win32com.shell import shell as win_shell
+
+        def create_real_lnk(lnk_path, target_path):
+            pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
+            try:
+                link = pythoncom.CoCreateInstance(
+                    win_shell.CLSID_ShellLink,
+                    None,
+                    pythoncom.CLSCTX_INPROC_SERVER,
+                    win_shell.IID_IShellLink,
+                )
+                link.SetPath(str(target_path))
+                link.QueryInterface(pythoncom.IID_IPersistFile).Save(str(lnk_path), 0)
+            finally:
+                pythoncom.CoUninitialize()
+
+        # Real target files/folders in external_dir (never touching real desktop)
+        tgt_exe = self.external_dir / "App.EXE"
+        tgt_exe.write_bytes(b"MZ")
+        tgt_pdf = self.external_dir / "Spec.PDF"
+        tgt_pdf.write_bytes(b"%PDF")
+        tgt_docx = self.external_dir / "Plan.DOCX"
+        tgt_docx.write_bytes(b"PK")
+        tgt_noext = self.external_dir / "Makefile"
+        tgt_noext.write_text("all:", encoding="utf-8")
+        tgt_dir = self.external_dir / "WorkDir.v2"
+        tgt_dir.mkdir()
+        tgt_del_exe = self.external_dir / "OldApp.exe"
+        tgt_del_exe.write_bytes(b"MZ")
+        tgt_del_dir = self.external_dir / "OldFolder"
+        tgt_del_dir.mkdir()
+        tgt_del_pdf = self.external_dir / "OldDoc.pdf"
+        tgt_del_pdf.write_bytes(b"%PDF")
+
+        # Direct desktop items
+        (self.user_dir / "DirectFolder.exe").mkdir()  # Folder named .exe must still be folder/null!
+        (self.user_dir / "DirectApp.EXE").write_bytes(b"MZ")
+        (self.user_dir / "DirectScript.bat").write_text("@echo off", encoding="utf-8")
+        (self.user_dir / "README").write_text("no ext", encoding="utf-8")
+        (self.user_dir / "Site.url").write_text("[InternetShortcut]\nURL=https://example.invalid\n", encoding="utf-8")
+
+        # Real .lnk files on mock desktop
+        lnk_exe = self.user_dir / "ToExe.lnk"
+        lnk_dir = self.user_dir / "ToDir.lnk"
+        lnk_pdf = self.user_dir / "ToPdf.lnk"
+        lnk_docx = self.user_dir / "ToDocx.lnk"
+        lnk_noext = self.user_dir / "ToNoExt.lnk"
+        lnk_chain = self.user_dir / "ToChain.lnk"
+        lnk_broken_exe = self.user_dir / "BrokenExe.lnk"
+        lnk_broken_dir = self.user_dir / "BrokenDir.lnk"
+        lnk_broken_pdf = self.user_dir / "BrokenPdf.lnk"
+        lnk_corrupt = self.user_dir / "Corrupt.lnk"
+        lnk_uwp = self.user_dir / "StoreUwp.lnk"
+        lnk_unc = self.user_dir / "UncTarget.lnk"
+
+        create_real_lnk(lnk_exe, tgt_exe)
+        create_real_lnk(lnk_dir, tgt_dir)
+        create_real_lnk(lnk_pdf, tgt_pdf)
+        create_real_lnk(lnk_docx, tgt_docx)
+        create_real_lnk(lnk_noext, tgt_noext)
+        create_real_lnk(lnk_broken_exe, tgt_del_exe)
+        create_real_lnk(lnk_broken_dir, tgt_del_dir)
+        create_real_lnk(lnk_broken_pdf, tgt_del_pdf)
+        lnk_chain.write_bytes(LNK_MAGIC + b"\x00" * 56)
+        lnk_corrupt.write_bytes(b"NOT_A_LNK")
+        lnk_uwp.write_bytes(LNK_MAGIC + b"\x00" * 56)
+        lnk_unc.write_bytes(LNK_MAGIC + b"\x00" * 56)
+
+        # Delete targets of broken shortcuts AFTER creating real .lnk files
+        tgt_del_exe.unlink()
+        tgt_del_dir.rmdir()
+        tgt_del_pdf.unlink()
+
+        # Override synthetic UWP, UNC, and crafted 1-hop chained .lnk (Windows SetPath auto-dereferences .lnk)
+        self.shell.lnk_map[lnk_chain] = (str(lnk_exe), False, False, True)
+        self.shell.lnk_map[lnk_uwp] = (None, False, True, True)
+        self.shell.lnk_map[lnk_unc] = (r"\\nonexistent-host.invalid\share\secret.exe", False, False, True)
+
+        # Guard that Path.lstat is NEVER invoked on UNC paths during scan
+        real_lstat = Path.lstat
+
+        def guarded_lstat(p):
+            if str(p).startswith("\\\\") and not str(p).lower().startswith("\\\\?\\"):
+                raise AssertionError(f"UNC path must never be lstat'd: {p}")
+            return real_lstat(p)
+
+        with patch.object(Path, "lstat", guarded_lstat):
+            res = self.api.get_workspace()
+        self.assertTrue(res["ok"])
+        by_name = {i["name"]: i for i in res["data"]["items"]}
+
+        expected = {
+            "DirectFolder.exe": ("folder", "folder", None, None),
+            "DirectApp.EXE": ("file", "app", ".exe", None),
+            "DirectScript.bat": ("file", "file", ".bat", None),
+            "README": ("file", "file", None, None),
+            "Site.url": ("shortcut", "file", ".url", None),
+            "ToExe.lnk": ("shortcut", "app", ".exe", None),
+            "ToDir.lnk": ("shortcut", "folder", None, None),
+            "ToPdf.lnk": ("shortcut", "file", ".pdf", None),
+            "ToDocx.lnk": ("shortcut", "file", ".docx", None),
+            "ToNoExt.lnk": ("shortcut", "file", None, None),
+            "ToChain.lnk": ("shortcut", "file", ".lnk", None),
+            "BrokenExe.lnk": ("shortcut", "app", ".exe", True),
+            "BrokenDir.lnk": ("shortcut", "folder", None, True),
+            "BrokenPdf.lnk": ("shortcut", "file", ".pdf", True),
+            "Corrupt.lnk": ("shortcut", "file", None, True),
+            "StoreUwp.lnk": ("shortcut", "other", None, None),
+            "UncTarget.lnk": ("shortcut", "file", None, True),
+        }
+        for name, (kind, cat, ext, missing) in expected.items():
+            item = by_name[name]
+            self.assertEqual(item["kind"], kind, f"{name} kind mismatch")
+            self.assertEqual(item["category"], cat, f"{name} category mismatch")
+            self.assertEqual(item["targetExt"], ext, f"{name} targetExt mismatch")
+            self.assertEqual(item.get("missing"), missing, f"{name} missing mismatch")
+
+        # Zero path leakage anywhere in serialized items payload
+        serialized_items = json.dumps(res["data"]["items"], ensure_ascii=False)
+        for forbidden in (str(self.base), "nonexistent-host.invalid", ":\\", "\\\\"):
+            self.assertNotIn(forbidden, serialized_items)
+
+        # .lnk inspection cache: second scan with unchanged .lnk files makes 0 additional inspect_lnk calls
+        calls_after_first = self.shell.inspect_calls
+        self.assertGreater(calls_after_first, 0)
+        res2 = self.api.get_workspace()
+        self.assertTrue(res2["ok"])
+        self.assertEqual(self.shell.inspect_calls, calls_after_first)
+
+    def test_legacy_v2_workspace_json_without_category_and_target_ext_loads_cleanly(self):
+        legacy_ext_live = self.external_dir / "LegacyApp.exe"
+        legacy_ext_live.write_bytes(b"MZ")
+        legacy_ext_gone = self.external_dir / "GoneReport.pdf"
+        live_id = digest("external", legacy_ext_live)
+        gone_id = digest("external", legacy_ext_gone)
+
+        # Old M2 schemaVersion: 2 workspace.json with NO category / targetExt fields in externalItems
+        ws_payload = {
+            "schemaVersion": 2,
+            "targets": [
+                {"id": "main", "name": "主星球", "role": "main", "parentId": None, "order": 0, "pinned": False},
+                {"id": "work", "name": "办公", "role": "satellite", "parentId": "main", "order": 0, "pinned": False},
+            ],
+            "assignments": {live_id: "work", gone_id: "work"},
+            "pinnedItems": {},
+            "nextPinOrder": 0,
+            "externalItems": {
+                live_id: {"path": str(legacy_ext_live), "name": "LegacyApp.exe", "kind": "file"},
+                gone_id: {"path": str(legacy_ext_gone), "name": "GoneReport.pdf", "kind": "file"},
+            },
+        }
+        (self.data_dir / "workspace.json").write_text(json.dumps(ws_payload), encoding="utf-8")
+
+        res = self.api.get_workspace()
+        self.assertTrue(res["ok"])
+        by_id = {i["id"]: i for i in res["data"]["items"]}
+        self.assertEqual(by_id[live_id]["category"], "app")
+        self.assertEqual(by_id[live_id]["targetExt"], ".exe")
+        self.assertIs(by_id[live_id]["missing"], False)
+        self.assertEqual(by_id[gone_id]["category"], "file")
+        self.assertEqual(by_id[gone_id]["targetExt"], ".pdf")
+        self.assertIs(by_id[gone_id]["missing"], True)
 
 
 if __name__ == "__main__":

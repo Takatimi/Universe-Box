@@ -3,6 +3,7 @@ import base64
 import configparser
 import io
 import re
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -47,6 +48,44 @@ def extract_lnk_aumid(link):
     prop = store.GetValue(key)
     value = prop.GetValue() if prop is not None else None
     return value if isinstance(value, str) else None
+
+
+def inspect_lnk(path):
+    """Read-only 1-hop .lnk inspection without calling Resolve() or touching network paths.
+
+    Returns (raw_target_path, is_dir_attr, is_uwp, valid_lnk).
+    """
+    try:
+        check_lnk_header(path)
+    except (OSError, ValueError):
+        return None, False, False, False
+
+    import pythoncom
+    from win32com.shell import shell
+
+    with com():
+        try:
+            link = pythoncom.CoCreateInstance(
+                shell.CLSID_ShellLink,
+                None,
+                pythoncom.CLSCTX_INPROC_SERVER,
+                shell.IID_IShellLink,
+            )
+            # STGM_READ = 0: strictly read-only, never modifies .lnk or triggers Resolve().
+            link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path), 0)
+            target, find_data = link.GetPath(0)
+            attrs = int(find_data[0]) if find_data and len(find_data) > 0 else 0
+            is_dir_attr = bool(attrs & stat.FILE_ATTRIBUTE_DIRECTORY)
+            if isinstance(target, str) and target.strip():
+                return target.strip(), is_dir_attr, False, True
+            aumid = extract_lnk_aumid(link)
+            try:
+                check_aumid(aumid)
+                return None, False, True, True
+            except ValueError:
+                return None, False, False, False
+        except Exception:
+            return None, False, False, False
 
 
 def _decode_url(raw):
@@ -99,6 +138,9 @@ class WindowsShell:
             return {name: Path(shell.SHGetFolderPath(0, folder, 0, 0))
                     for name, folder in (("user", shellcon.CSIDL_DESKTOPDIRECTORY),
                                          ("public", shellcon.CSIDL_COMMON_DESKTOPDIRECTORY))}
+
+    def inspect_lnk(self, path):
+        return inspect_lnk(path)
 
     def check(self, path):
         if path.is_dir():

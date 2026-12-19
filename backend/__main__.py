@@ -6,7 +6,7 @@ from time import monotonic
 
 from .bridge import Api, Debounce, dispatch, watch
 from .navigation import secure_window
-from .service import Desktop
+from .service import Desktop, PendingDropStore
 from .tray import TrayController
 from .ui import serve
 from .windows import WindowsShell
@@ -14,22 +14,36 @@ from .windows import WindowsShell
 
 DOM_GUARD_SCRIPT = """
 (() => {
-    const isExternalDrag = e => {
+    const hasFiles = e => {
         const dt = e.dataTransfer
         if (!dt) return false
         if ((dt.files?.length ?? 0) > 0) return true
         const types = dt.types ? Array.from(dt.types) : []
-        return types.some(t => t === 'Files' || String(t).toLowerCase() === 'text/uri-list')
+        return types.some(t => t === 'Files')
+    }
+    const hasUriList = e => {
+        const dt = e.dataTransfer
+        if (!dt) return false
+        const types = dt.types ? Array.from(dt.types) : []
+        return types.some(t => String(t).toLowerCase() === 'text/uri-list')
     }
     for (const type of ['dragover', 'drop']) {
         window.addEventListener(type, e => {
-            if (!isExternalDrag(e)) return
+            if (hasUriList(e) && !hasFiles(e)) {
+                e.preventDefault()
+                if (type === 'dragover' && e.dataTransfer) {
+                    try { e.dataTransfer.dropEffect = 'none' } catch {}
+                }
+                e.stopImmediatePropagation()
+            }
+        }, true)
+        window.addEventListener(type, e => {
+            if (!hasFiles(e) || e.defaultPrevented) return
             e.preventDefault()
             if (type === 'dragover' && e.dataTransfer) {
                 try { e.dataTransfer.dropEffect = 'none' } catch {}
             }
-            e.stopImmediatePropagation()
-        }, true)
+        }, false)
     }
     window.addEventListener('click', e => {
         if (e.target.closest?.('a[href]')) e.preventDefault()
@@ -88,10 +102,12 @@ def main():
 
     window_holder = [None]
     tray_holder = [None]
+    drop_store = PendingDropStore()
     desktop = Desktop(
         WindowsShell(),
         Path(os.environ["LOCALAPPDATA"]) / "Universe Box",
         picker=make_picker(lambda: window_holder[0], webview),
+        drop_store=drop_store,
     )
     sync, stop, loaded = Event(), Event(), Event()
     pending = Debounce()
@@ -113,7 +129,7 @@ def main():
         if not guarded.is_set() and window.get_current_url() == bootstrap:
             try:
                 icon_path = root / "assets/icons/universe-box.ico"
-                secure_window(window.native, url, icon_path)
+                secure_window(window.native, url, icon_path, trusted=trusted, drop_store=drop_store)
                 try:
                     tray = TrayController(window.native, icon_path, on_exit=stop.set)
                     tray.install()

@@ -11,21 +11,101 @@ from urllib.parse import urlsplit
 from backend.__main__ import DOM_GUARD_SCRIPT, pump_once
 from backend.bridge import Api, Debounce, dispatch
 from backend.ui import bundle, serve
-from backend.navigation import restrict_navigation, secure_window
+from backend.navigation import attach_native_drop, restrict_navigation, secure_window
+from backend.service import PendingDropStore
 
 
 class Bridge(unittest.TestCase):
     def test_form_icon(self):
         drawing = Mock()
-        form = Mock(Controls=[Mock()], Invoke=lambda install: install())
+        control = Mock(AllowExternalDrop=False)
+        form = Mock(Controls=[control], Invoke=lambda install: install())
         icon = Path(__file__).resolve().parents[1] / "assets/icons/universe-box.ico"
+        drop_store = PendingDropStore()
+        trusted = lambda: True
         with patch.dict("sys.modules", {"System": Mock(Action=lambda f: f),
                                         "System.Drawing": drawing}), \
-                patch("backend.navigation.restrict_navigation") as restrict:
-            secure_window(form, "app", icon)
+                patch("backend.navigation.restrict_navigation") as restrict, \
+                patch("backend.navigation.attach_native_drop") as attach:
+            secure_window(form, "app", icon, trusted=trusted, drop_store=drop_store)
         drawing.Icon.assert_called_once_with(str(icon))
         self.assertIs(form.Icon, drawing.Icon.return_value)
-        restrict.assert_called_once_with(form.Controls[0].CoreWebView2, "app")
+        self.assertTrue(control.AllowExternalDrop)
+        restrict.assert_called_once_with(control.CoreWebView2, "app")
+        attach.assert_called_once_with(control.CoreWebView2, "app", trusted, drop_store)
+
+    def test_attach_native_drop_filters_source_trusted_and_types(self):
+        import json
+
+        class Hook:
+            def __iadd__(self, handler):
+                self.handler = handler
+                return self
+
+        class FakeWebViewFile:
+            def __init__(self, path):
+                self.Path = path
+
+        class FakeWebViewHandle:
+            def __init__(self, path):
+                self.Path = path
+
+        class ForgedObject:
+            def __init__(self, path):
+                self.Path = path
+
+        core = Mock(WebMessageReceived=Hook())
+        url = "http://127.0.0.1:8123/token/index.html"
+        trusted_flag = [True]
+        store = PendingDropStore()
+        attach_native_drop(
+            core,
+            url,
+            lambda: trusted_flag[0],
+            store,
+            file_types=(FakeWebViewFile, FakeWebViewHandle),
+        )
+        handler = core.WebMessageReceived.handler
+
+        def send_arm(nonce, target_id, source=url):
+            msg = json.dumps(["arm_external_drop", json.dumps([nonce, target_id]), "1"])
+            handler(None, Mock(Source=source, WebMessageAsJson=msg, AdditionalObjects=None))
+
+        def send_files(objs, source=url):
+            handler(None, Mock(Source=source, WebMessageAsJson='"FilesDropped"', AdditionalObjects=objs))
+
+        # Untrusted or wrong source ignored
+        trusted_flag[0] = False
+        send_arm("nonce-untrusted-1", "work")
+        send_files([FakeWebViewFile(r"C:\a.txt")])
+        self.assertIsNone(store.consume("nonce-untrusted-1", "work"))
+
+        trusted_flag[0] = True
+        send_arm("nonce-bad-src-1", "work", source="https://evil.invalid/")
+        send_files([FakeWebViewFile(r"C:\a.txt")], source="https://evil.invalid/")
+        self.assertIsNone(store.consume("nonce-bad-src-1", "work"))
+
+        # Valid file + folder handle accepted; forged string/object filtered out
+        send_arm("nonce-valid-001", "work")
+        send_files([
+            FakeWebViewFile(r"C:\Docs\report.pdf"),
+            FakeWebViewHandle(r"C:\Docs\Folder"),
+            ForgedObject(r"C:\Windows\System32\cmd.exe"),
+            r"C:\Windows\win.ini",
+        ])
+        self.assertEqual(
+            store.consume("nonce-valid-001", "work"),
+            (r"C:\Docs\report.pdf", r"C:\Docs\Folder"),
+        )
+
+        # Forged-only AdditionalObjects binds empty placeholder -> consume returns None
+        send_arm("nonce-forged-002", "work")
+        send_files([ForgedObject(r"C:\Windows\System32\cmd.exe"), "plain-string"])
+        self.assertIsNone(store.consume("nonce-forged-002", "work"))
+
+        # Unrelated/malformed WebMessage does not raise
+        handler(None, Mock(Source=url, WebMessageAsJson="{bad-json", AdditionalObjects=None))
+        handler(None, Mock(Source=url, WebMessageAsJson='["other_fn","[]","2"]', AdditionalObjects=None))
 
     def test_api(self):
         sync = Event()
@@ -60,6 +140,8 @@ class Bridge(unittest.TestCase):
                 "reorder_targets",
                 "set_pinned",
                 "pick_external_items",
+                "arm_external_drop",
+                "commit_external_drop",
                 "remove_external_item",
             },
         )
@@ -83,6 +165,14 @@ class Bridge(unittest.TestCase):
                              (api.pick_external_items, ()), (api.pick_external_items, (123,)),
                              (api.pick_external_items, (None, 123)),
                              (api.pick_external_items, (None, "file", "extra")),
+                             (api.arm_external_drop, ()), (api.arm_external_drop, ("nonce-1234",)),
+                             (api.arm_external_drop, (123, "work")),
+                             (api.arm_external_drop, ("nonce-1234", 123)),
+                             (api.arm_external_drop, ("nonce-1234", "work", r"C:\evil.exe")),
+                             (api.commit_external_drop, ()), (api.commit_external_drop, ("nonce-1234",)),
+                             (api.commit_external_drop, (123, "work")),
+                             (api.commit_external_drop, ("nonce-1234", 123)),
+                             (api.commit_external_drop, ("nonce-1234", "work", r"C:\evil.exe")),
                              (api.remove_external_item, ()), (api.remove_external_item, (123,)),
                              (api.remove_external_item, ("id", "extra"))]:
             result = method(*args)
@@ -202,73 +292,63 @@ const guardSource = fs.readFileSync(0, 'utf8');
 
 function createHarness() {
   const captureListeners = new Map();
+  const bubbleListeners = new Map();
   const fakeWindow = {
     addEventListener(type, fn, capture) {
-      assert.equal(capture, true, `guard listener for ${type} must use capture phase`);
-      if (!captureListeners.has(type)) captureListeners.set(type, []);
-      captureListeners.get(type).push(fn);
+      const bucket = capture ? captureListeners : bubbleListeners;
+      if (!bucket.has(type)) bucket.set(type, []);
+      bucket.get(type).push(fn);
     },
   };
   const ctx = vm.createContext({ window: fakeWindow });
   vm.runInContext(guardSource, ctx);
-  return { captureListeners, ctx };
+  return { captureListeners, bubbleListeners, ctx };
 }
 
-function dispatch(captureListeners, type, { dataTransfer = null, target = null, onTarget = null } = {}) {
+function dispatch(harness, type, { dataTransfer = null, target = null, onTarget = null } = {}) {
   const event = {
     type,
     dataTransfer,
     target: target || { closest: () => null },
     defaultPrevented: false,
     immediatePropagationStopped: false,
+    propagationStopped: false,
     preventDefault() {
       this.defaultPrevented = true;
     },
+    stopPropagation() {
+      this.propagationStopped = true;
+    },
     stopImmediatePropagation() {
       this.immediatePropagationStopped = true;
+      this.propagationStopped = true;
     },
   };
-  for (const fn of captureListeners.get(type) || []) {
+  for (const fn of harness.captureListeners.get(type) || []) {
     fn(event);
     if (event.immediatePropagationStopped) break;
   }
   let targetCalled = false;
-  if (!event.immediatePropagationStopped && onTarget) {
+  if (!event.propagationStopped && onTarget) {
     targetCalled = true;
     onTarget(event);
+  }
+  if (!event.propagationStopped) {
+    for (const fn of harness.bubbleListeners.get(type) || []) {
+      fn(event);
+      if (event.immediatePropagationStopped) break;
+    }
   }
   return { event, targetCalled };
 }
 
-const { captureListeners, ctx } = createHarness();
-
+const first = createHarness();
 // Running the IIFE script again in the same context must not throw.
-assert.doesNotThrow(() => vm.runInContext(guardSource, ctx));
+assert.doesNotThrow(() => vm.runInContext(guardSource, first.ctx));
 
-// Use a fresh single-registration harness for exact event assertions.
-const fresh = createHarness().captureListeners;
+const fresh = createHarness();
 
-// 1. External Files dragover/drop: blocked in capture phase with dropEffect='none'.
-{
-  const over = dispatch(fresh, 'dragover', {
-    dataTransfer: { types: ['Files'], files: [], dropEffect: 'copy' },
-    onTarget: () => {},
-  });
-  assert.equal(over.event.defaultPrevented, true);
-  assert.equal(over.event.immediatePropagationStopped, true);
-  assert.equal(over.event.dataTransfer.dropEffect, 'none');
-  assert.equal(over.targetCalled, false);
-
-  const drop = dispatch(fresh, 'drop', {
-    dataTransfer: { types: ['Files'], files: [{ name: 'doc.pdf' }], dropEffect: 'copy' },
-    onTarget: () => {},
-  });
-  assert.equal(drop.event.defaultPrevented, true);
-  assert.equal(drop.event.immediatePropagationStopped, true);
-  assert.equal(drop.targetCalled, false);
-}
-
-// 2. External text/uri-list (even combined with internal/plain types): blocked in capture phase.
+// 1. Pure text/uri-list (without Files): strictly blocked in capture phase with dropEffect='none'.
 for (const types of [['text/uri-list'], ['text/uri-list', 'text/plain'], ['application/x-universe-item', 'TEXT/URI-LIST']]) {
   const over = dispatch(fresh, 'dragover', {
     dataTransfer: { types, files: [], dropEffect: 'link' },
@@ -288,31 +368,45 @@ for (const types of [['text/uri-list'], ['text/uri-list', 'text/plain'], ['appli
   assert.equal(drop.targetCalled, false);
 }
 
-// 3. External drop carrying files even if types is empty: blocked in capture phase.
+// 2. OS Files drag over valid drop target: passes capture phase so target handles & sets dropEffect='copy'.
 {
-  const drop = dispatch(fresh, 'drop', {
-    dataTransfer: { types: [], files: [{ name: 'secret.lnk' }], dropEffect: 'copy' },
-    onTarget: () => {},
-  });
-  assert.equal(drop.event.defaultPrevented, true);
-  assert.equal(drop.event.immediatePropagationStopped, true);
-  assert.equal(drop.targetCalled, false);
-}
-
-// 4. DOMStringList-like types (iterable without .some): handled cleanly and blocked.
-{
-  const domStringList = { 0: 'Files', length: 1, [Symbol.iterator]: function* () { yield 'Files'; } };
   const over = dispatch(fresh, 'dragover', {
-    dataTransfer: { types: domStringList, files: [], dropEffect: 'copy' },
-    onTarget: () => {},
+    dataTransfer: { types: ['Files'], files: [], dropEffect: 'none' },
+    onTarget: e => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    },
   });
+  assert.equal(over.targetCalled, true);
   assert.equal(over.event.defaultPrevented, true);
-  assert.equal(over.event.immediatePropagationStopped, true);
-  assert.equal(over.event.dataTransfer.dropEffect, 'none');
-  assert.equal(over.targetCalled, false);
+  assert.equal(over.event.dataTransfer.dropEffect, 'copy');
+
+  const drop = dispatch(fresh, 'drop', {
+    dataTransfer: { types: ['Files', 'text/uri-list'], files: [{ name: 'doc.pdf' }], dropEffect: 'copy' },
+    onTarget: e => {
+      e.preventDefault();
+      e.stopPropagation();
+    },
+  });
+  assert.equal(drop.targetCalled, true);
+  assert.equal(drop.event.defaultPrevented, true);
 }
 
-// 5. Internal drag over blank area: NOT preventDefaulted by backend guard (BUG-M2-QA-04).
+// 3. OS Files drag over blank area (no target prevents default): bubble fallback prevents navigation & sets dropEffect='none'.
+for (const dt of [
+  { types: ['Files'], files: [], dropEffect: 'copy' },
+  { types: [], files: [{ name: 'secret.lnk' }], dropEffect: 'copy' },
+  { types: { 0: 'Files', length: 1, [Symbol.iterator]: function* () { yield 'Files'; } }, files: [], dropEffect: 'copy' },
+]) {
+  const over = dispatch(fresh, 'dragover', { dataTransfer: { ...dt } });
+  assert.equal(over.event.defaultPrevented, true);
+  assert.equal(over.event.dataTransfer.dropEffect, 'none');
+
+  const drop = dispatch(fresh, 'drop', { dataTransfer: { ...dt } });
+  assert.equal(drop.event.defaultPrevented, true);
+}
+
+// 4. Internal drag over blank area: NOT preventDefaulted by backend guard (BUG-M2-QA-04).
 for (const types of [['application/x-universe-item', 'text/plain'], ['text/plain']]) {
   const blankOver = dispatch(fresh, 'dragover', {
     dataTransfer: { types, files: [], dropEffect: 'move' },
@@ -322,7 +416,7 @@ for (const types of [['application/x-universe-item', 'text/plain'], ['text/plain
   assert.equal(blankOver.event.dataTransfer.dropEffect, 'move');
 }
 
-// 6. Internal dragover/drop on valid planet/satellite target: passes through to frontend.
+// 5. Internal dragover/drop on valid planet/satellite target: passes through to frontend.
 {
   const targetOver = dispatch(fresh, 'dragover', {
     dataTransfer: { types: ['application/x-universe-item', 'text/plain'], files: [], dropEffect: 'none' },
@@ -345,7 +439,7 @@ for (const types of [['application/x-universe-item', 'text/plain'], ['text/plain
   assert.equal(targetDrop.event.defaultPrevented, true);
 }
 
-// 7. Click guard on a[href] preserved.
+// 6. Click guard on a[href] preserved.
 {
   const linkClick = dispatch(fresh, 'click', { target: { closest: sel => sel === 'a[href]' } });
   assert.equal(linkClick.event.defaultPrevented, true);

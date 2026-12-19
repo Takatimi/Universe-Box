@@ -1,4 +1,5 @@
-﻿import hashlib
+﻿import collections
+import hashlib
 import json
 import math
 import ntpath
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 TARGETS = dict(main="主星球", work="办公", tools="工具", media="影音", files="文件")
@@ -23,6 +25,10 @@ MAX_TARGETS = 64
 SCHEMA_VERSION = 2
 TARGET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 THEME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+CATEGORIES = frozenset({"app", "file", "folder", "other"})
+DROP_TTL_SECONDS = 3.0
+MAX_PENDING_DROPS = 8
 PATCH_KEYS = frozenset({"name", "parentId", "order", "orbitIndex", "orbitRadius", "orbitSpeed", "planetTheme"})
 
 MESSAGES = dict(
@@ -46,15 +52,202 @@ class Failure(Exception):
     pass
 
 
-def digest(source, path):
+def _norm_path_key(path):
     raw = str(path)
     lower = raw.lower()
     if lower.startswith("\\\\?\\unc\\"):
         raw = "\\\\" + raw[8:]
     elif lower.startswith("\\\\?\\"):
         raw = raw[4:]
-    name = ntpath.normcase(ntpath.normpath(raw))
+    return ntpath.normcase(ntpath.normpath(raw))
+
+
+def digest(source, path):
+    name = _norm_path_key(path)
     return hashlib.sha256((source + "\0" + name).encode("utf-16le", "surrogatepass")).hexdigest()
+
+
+def _sanitize_ext(suffix):
+    if not isinstance(suffix, str):
+        return None
+    ext = suffix.lower()
+    if not (2 <= len(ext) <= 32) or not ext.startswith("."):
+        return None
+    if any(ch in "\\/:" or ord(ch) < 32 or ord(ch) == 127 for ch in ext):
+        return None
+    return ext
+
+
+def _try_local_target_path(raw):
+    try:
+        return _normalize_external_path(raw)
+    except ValueError:
+        return None
+
+
+def _evaluate_lnk_meta(lnk_info):
+    """Compute (category, target_ext, missing) from 1-hop .lnk inspection without network I/O."""
+    raw_target, is_dir_attr, is_uwp, valid_lnk = lnk_info
+    if not valid_lnk:
+        return "file", None, True
+    if is_uwp:
+        return "other", None, False
+    target_path = _try_local_target_path(raw_target)
+    if target_path is None:
+        # UNC, relative, or malformed target: never stat/exists; classify safely as file/null/missing.
+        return "file", None, True
+
+    target_exists = False
+    target_is_dir = False
+    try:
+        st = target_path.lstat()
+        if not (st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            if stat.S_ISDIR(st.st_mode):
+                target_exists = True
+                target_is_dir = True
+            elif stat.S_ISREG(st.st_mode):
+                target_exists = True
+                target_is_dir = False
+        else:
+            # Local reparse point (e.g. Windows App Execution Alias): safe local check.
+            if target_path.exists():
+                target_exists = True
+                target_is_dir = target_path.is_dir()
+    except OSError:
+        target_exists = False
+
+    if target_exists:
+        if target_is_dir:
+            return "folder", None, False
+        ext = _sanitize_ext(target_path.suffix)
+        if ext == ".exe":
+            return "app", ".exe", False
+        return "file", ext, False
+
+    if is_dir_attr:
+        return "folder", None, True
+    ext = _sanitize_ext(target_path.suffix)
+    if ext == ".exe":
+        return "app", ".exe", True
+    return "file", ext, True
+
+
+def _fallback_category_and_ext(name, kind):
+    if kind == "folder":
+        return "folder", None
+    ext = _sanitize_ext(Path(name).suffix)
+    if ext == ".exe":
+        return "app", ".exe"
+    if kind == "shortcut" and ext == ".lnk":
+        return "file", None
+    return "file", ext
+
+
+def _valid_nonce(value):
+    return isinstance(value, str) and bool(NONCE_RE.fullmatch(value))
+
+
+@dataclass(frozen=True)
+class DropBatch:
+    paths: tuple
+    target_id: object
+    created_at: float
+    poisoned: bool = False
+
+
+class PendingDropStore:
+    """Fail-closed nonce+targetId binding store for WebView2 UI-thread native drops."""
+
+    def __init__(self, ttl=DROP_TTL_SECONDS, maxlen=MAX_PENDING_DROPS, clock=time.monotonic):
+        self._ttl = float(ttl)
+        self._maxlen = int(maxlen)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._pending_arm = None
+        self._poison_remaining = 0
+        self._poison_deadline = None
+        self._batches = collections.OrderedDict()
+
+    def _prune(self, now):
+        if self._pending_arm is not None and (now - self._pending_arm[2]) > self._ttl:
+            self._pending_arm = None
+        if self._poison_deadline is not None and now > self._poison_deadline:
+            self._poison_remaining = 0
+            self._poison_deadline = None
+        expired = [k for k, b in self._batches.items() if (now - b.created_at) > self._ttl]
+        for k in expired:
+            del self._batches[k]
+
+    def _store_batch(self, nonce, batch):
+        while len(self._batches) >= self._maxlen:
+            self._batches.popitem(last=False)
+        self._batches[nonce] = batch
+
+    def arm(self, nonce, target_id):
+        if not _valid_nonce(nonce) or (target_id is not None and not isinstance(target_id, str)):
+            return False
+        now = self._clock()
+        with self._lock:
+            self._prune(now)
+            if nonce in self._batches:
+                # Never overwrite an already-bound batch.
+                return False
+            if self._pending_arm is not None or self._poison_remaining > 0:
+                # Fail-closed conflict: cannot prove unique adjacency for subsequent FilesDropped.
+                if self._pending_arm is not None:
+                    old_nonce, old_target, _ = self._pending_arm
+                    self._pending_arm = None
+                    if old_nonce not in self._batches:
+                        self._store_batch(old_nonce, DropBatch((), old_target, now, poisoned=True))
+                    self._poison_remaining += 1
+                self._store_batch(nonce, DropBatch((), target_id, now, poisoned=True))
+                self._poison_remaining += 1
+                self._poison_deadline = now + self._ttl
+                return False
+            self._pending_arm = (nonce, target_id, now)
+            return True
+
+    def bind_files(self, paths):
+        now = self._clock()
+        cleaned = tuple(p for p in (paths or ()) if isinstance(p, str) and p)
+        with self._lock:
+            self._prune(now)
+            if self._poison_remaining > 0:
+                self._poison_remaining -= 1
+                if self._poison_remaining == 0:
+                    self._poison_deadline = None
+                self._pending_arm = None
+                return False
+            arm = self._pending_arm
+            self._pending_arm = None
+            if arm is None:
+                return False
+            nonce, target_id, armed_at = arm
+            if (now - armed_at) > self._ttl or nonce in self._batches:
+                return False
+            self._store_batch(nonce, DropBatch(cleaned, target_id, now, poisoned=False))
+            return True
+
+    def consume(self, nonce, target_id):
+        if not _valid_nonce(nonce) or (target_id is not None and not isinstance(target_id, str)):
+            return None
+        now = self._clock()
+        with self._lock:
+            self._prune(now)
+            if self._pending_arm is not None and self._pending_arm[0] == nonce:
+                # Arm never received FilesDropped; clear dangling arm and reject.
+                self._pending_arm = None
+                return None
+            batch = self._batches.pop(nonce, None)
+            if batch is None or batch.poisoned:
+                return None
+            if (now - batch.created_at) > self._ttl:
+                return None
+            if batch.target_id != target_id:
+                return None
+            if not batch.paths:
+                return None
+            return batch.paths
 
 
 def identity(path):
@@ -224,12 +417,13 @@ def _check_regular_not_reparse(path):
 
 
 class Desktop:
-    def __init__(self, shell, data, picker=None):
+    def __init__(self, shell, data, picker=None, drop_store=None):
         self.shell = shell
         self.data_dir = Path(data)
         self.file = self.data_dir / "workspace.json"
         self.legacy_file = self.data_dir / "assignments.json"
         self.picker = picker
+        self.drop_store = drop_store
         self.index = None
         self.lock = threading.RLock()
 
@@ -278,7 +472,17 @@ class Desktop:
             ekind = meta.get("kind")
             if not isinstance(ename, str) or not ename or ekind not in ("file", "folder", "shortcut"):
                 raise ValueError("invalid external item meta")
-            external_items[k] = dict(path=str(epath), name=ename, kind=ekind)
+            entry = dict(path=str(epath), name=ename, kind=ekind)
+            if "category" in meta and meta["category"] is not None:
+                if meta["category"] not in CATEGORIES:
+                    raise ValueError("invalid external item category")
+                entry["category"] = meta["category"]
+            if "targetExt" in meta:
+                tex = meta["targetExt"]
+                if tex is not None and _sanitize_ext(tex) != tex:
+                    raise ValueError("invalid external item targetExt")
+                entry["targetExt"] = tex
+            external_items[k] = entry
 
         return dict(
             schemaVersion=SCHEMA_VERSION,
@@ -368,6 +572,39 @@ class Desktop:
         if self.index is None:
             raise Failure("NOT_READY")
 
+    def _inspect_lnk(self, path):
+        fn = getattr(self.shell, "inspect_lnk", None)
+        if not callable(fn):
+            return None, False, False, False
+        try:
+            res = fn(path)
+        except Exception:
+            return None, False, False, False
+        if (
+            isinstance(res, tuple)
+            and len(res) == 4
+            and (res[0] is None or isinstance(res[0], str))
+            and isinstance(res[1], bool)
+            and isinstance(res[2], bool)
+            and isinstance(res[3], bool)
+        ):
+            return res
+        return None, False, False, False
+
+    def _classify_path(self, path, is_dir, cached_lnk_info=None):
+        if is_dir:
+            return "folder", "folder", None, False, None
+        suffix_lower = path.suffix.lower()
+        if suffix_lower == ".url":
+            return "shortcut", "file", ".url", False, None
+        if suffix_lower == ".lnk":
+            lnk_info = cached_lnk_info if cached_lnk_info is not None else self._inspect_lnk(path)
+            category, target_ext, lnk_missing = _evaluate_lnk_meta(lnk_info)
+            return "shortcut", category, target_ext, lnk_missing, lnk_info
+        ext = _sanitize_ext(path.suffix)
+        category = "app" if ext == ".exe" else "file"
+        return "file", category, ext, False, None
+
     def scan(self):
         with self.lock:
             state = self._load()
@@ -395,24 +632,30 @@ class Desktop:
                     old = (self.index or {}).get(key)
                     if old and old[2] == stamp:
                         icon = old[3]
+                        cached_lnk = old[4] if len(old) > 4 else None
                     else:
                         try:
                             icon = self.shell.icon(path)
                         except Exception:
                             icon = None
-                    kind = "folder" if stamp[-1] else (
-                        "shortcut" if path.suffix.lower() in (".lnk", ".url") else "file"
+                        cached_lnk = None
+                    kind, category, target_ext, lnk_missing, lnk_info = self._classify_path(
+                        path, is_dir=stamp[-1], cached_lnk_info=cached_lnk
                     )
-                    entries[key] = source, path, stamp, icon
+                    entries[key] = source, path, stamp, icon, lnk_info
                     item = dict(
                         id=key,
                         name=path.name,
                         source=source,
                         kind=kind,
+                        category=category,
+                        targetExt=target_ext,
                         iconUrl=icon,
                         targetId=assignments.get(key),
                         pinned=key in pinned_items,
                     )
+                    if lnk_missing:
+                        item["missing"] = True
                     if key in pinned_items:
                         item["pinOrder"] = pinned_items[key]
                     items.append(item)
@@ -426,11 +669,14 @@ class Desktop:
                     if digest("external", epath) != key:
                         raise Failure("ITEM_NOT_FOUND")
                 except (Failure, OSError):
+                    fb_cat, fb_ext = _fallback_category_and_ext(meta["name"], meta["kind"])
                     item = dict(
                         id=key,
                         name=meta["name"],
                         source="external",
                         kind=meta["kind"],
+                        category=meta.get("category", fb_cat),
+                        targetExt=meta["targetExt"] if "targetExt" in meta else fb_ext,
                         iconUrl=None,
                         targetId=assignments.get(key),
                         pinned=key in pinned_items,
@@ -444,24 +690,28 @@ class Desktop:
                 old = (self.index or {}).get(key)
                 if old and old[2] == stamp:
                     icon = old[3]
+                    cached_lnk = old[4] if len(old) > 4 else None
                 else:
                     try:
                         icon = self.shell.icon(epath)
                     except Exception:
                         icon = None
-                kind = "folder" if stamp[-1] else (
-                    "shortcut" if epath.suffix.lower() in (".lnk", ".url") else "file"
+                    cached_lnk = None
+                kind, category, target_ext, lnk_missing, lnk_info = self._classify_path(
+                    epath, is_dir=stamp[-1], cached_lnk_info=cached_lnk
                 )
-                entries[key] = ("external", epath, stamp, icon)
+                entries[key] = ("external", epath, stamp, icon, lnk_info)
                 item = dict(
                     id=key,
                     name=epath.name,
                     source="external",
                     kind=kind,
+                    category=category,
+                    targetExt=target_ext,
                     iconUrl=icon,
                     targetId=assignments.get(key),
                     pinned=key in pinned_items,
-                    missing=False,
+                    missing=bool(lnk_missing),
                 )
                 if key in pinned_items:
                     item["pinOrder"] = pinned_items[key]
@@ -488,7 +738,7 @@ class Desktop:
             raise Failure("INVALID_ARGUMENT")
         self._require_ready()
         if key in self.index:
-            source, path, stamp, _ = self.index[key]
+            source, path, stamp, _, _ = self.index[key]
             try:
                 if source == "external":
                     if digest("external", path) == key and external_identity(path) == stamp:
@@ -802,14 +1052,118 @@ class Desktop:
                 if key in state["externalItems"]:
                     duplicates += 1
                     continue
-                kind = "folder" if stamp[-1] else (
-                    "shortcut" if path.suffix.lower() in (".lnk", ".url") else "file"
+                kind, category, target_ext, _, _ = self._classify_path(path, is_dir=stamp[-1])
+                state["externalItems"][key] = dict(
+                    path=str(path),
+                    name=path.name,
+                    kind=kind,
+                    category=category,
+                    targetExt=target_ext,
                 )
-                state["externalItems"][key] = dict(path=str(path), name=path.name, kind=kind)
                 if target_id is not None:
                     state["assignments"][key] = target_id
                 added += 1
             if added == 0:
+                if duplicates > 0 and unsupported == 0:
+                    raise Failure("DUPLICATE_ITEM")
+                raise Failure("UNSUPPORTED_FILE")
+            self._save(state)
+            return self.scan()
+
+    def arm_external_drop(self, nonce, target_id):
+        with self.lock:
+            self._require_ready()
+            if not _valid_nonce(nonce) or (target_id is not None and not isinstance(target_id, str)):
+                raise Failure("INVALID_ARGUMENT")
+            state = self._load()
+            if target_id is not None and not any(t["id"] == target_id for t in state["targets"]):
+                raise Failure("TARGET_NOT_FOUND")
+            return None
+
+    def commit_external_drop(self, nonce, target_id):
+        with self.lock:
+            self._require_ready()
+            if not _valid_nonce(nonce) or (target_id is not None and not isinstance(target_id, str)):
+                raise Failure("INVALID_ARGUMENT")
+            state = self._load()
+            if target_id is not None and not any(t["id"] == target_id for t in state["targets"]):
+                if self.drop_store is not None:
+                    self.drop_store.consume(nonce, target_id)
+                raise Failure("TARGET_NOT_FOUND")
+            if self.drop_store is None:
+                raise Failure("IO_ERROR")
+            selected = self.drop_store.consume(nonce, target_id)
+            if not selected:
+                raise Failure("UNSUPPORTED_FILE")
+
+            desktop_roots = {}
+            for src_name, root_path in self.shell.roots().items():
+                try:
+                    desktop_roots[_norm_path_key(root_path)] = src_name
+                except Exception:
+                    pass
+
+            changed_count = 0
+            duplicates = 0
+            unsupported = 0
+            for raw in selected:
+                try:
+                    path = _normalize_external_path(raw)
+                except ValueError:
+                    unsupported += 1
+                    continue
+
+                parent_key = _norm_path_key(path.parent)
+                if parent_key in desktop_roots:
+                    src_name = desktop_roots[parent_key]
+                    try:
+                        identity(path)
+                    except (Failure, OSError):
+                        unsupported += 1
+                        continue
+                    desk_key = digest(src_name, path)
+                    if state["assignments"].get(desk_key) == target_id:
+                        duplicates += 1
+                        continue
+                    if target_id is None:
+                        state["assignments"].pop(desk_key, None)
+                    else:
+                        state["assignments"][desk_key] = target_id
+                    changed_count += 1
+                    continue
+
+                try:
+                    stamp = external_identity(path)
+                except (Failure, OSError):
+                    unsupported += 1
+                    continue
+                ext_key = digest("external", path)
+                kind, category, target_ext, _, _ = self._classify_path(path, is_dir=stamp[-1])
+                meta = dict(
+                    path=str(path),
+                    name=path.name,
+                    kind=kind,
+                    category=category,
+                    targetExt=target_ext,
+                )
+                if ext_key in state["externalItems"]:
+                    if state["assignments"].get(ext_key) == target_id:
+                        duplicates += 1
+                        continue
+                    state["externalItems"][ext_key] = meta
+                    if target_id is None:
+                        state["assignments"].pop(ext_key, None)
+                    else:
+                        state["assignments"][ext_key] = target_id
+                    changed_count += 1
+                    continue
+
+                state["externalItems"][ext_key] = meta
+                if target_id is not None:
+                    state["assignments"][ext_key] = target_id
+                changed_count += 1
+
+            if changed_count == 0:
                 if duplicates > 0 and unsupported == 0:
                     raise Failure("DUPLICATE_ITEM")
                 raise Failure("UNSUPPORTED_FILE")

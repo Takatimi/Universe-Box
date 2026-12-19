@@ -66,6 +66,8 @@ type Target = {
   planetTheme?: PlanetTheme | string // 前端视觉主题标识（1..32 字符，[a-zA-Z0-9_-]；前端白名单渲染，未知值回退默认主题）
 }
 
+type DesktopItemCategory = "app" | "file" | "folder" | "other"
+
 type DesktopItem = {
   id: string
   name: string
@@ -76,8 +78,11 @@ type DesktopItem = {
   // M2 扩展字段
   pinned?: boolean               // 项目置顶标志，默认 false
   pinOrder?: number              // 置顶顺序（非负整数，越小越靠前）
-  missing?: boolean              // 仅 external 项：磁盘原件失联时为 true，保留条目不自动删除，供前端灰显与手动移除
+  missing?: boolean              // 外部原件失联或 .lnk 目标失联/无效时为 true，保留条目不自动删除
   pinyinKeys?: string[]          // 可选：后端兼容透传的拼音检索键（离线拼音检索以前端为主）
+  // M2 返工扩展（schemaVersion 保持 2，无路径泄露，向后兼容）：
+  category?: DesktopItemCategory // 四类筛选依据：app(.exe软件) | file(普通文件/.url/非.exe快捷方式) | folder(目录及目录快捷方式) | other(非.exe合法UWP应用)
+  targetExt?: string | null      // 解析 .lnk 后的真实目标小写带点后缀（如 ".exe"、".pdf"、".docx"）；目录/UWP/无后缀/损坏/UNC 为 null
 }
 
 type Workspace = {
@@ -140,8 +145,10 @@ type ApiM2 = Api & {
   // 置顶（星球或项目）
   set_pinned(kind: "item" | "target", id: string, pinned: boolean): Promise<Result<Workspace>>
 
-  // 外部引用（文件/文件夹原生选择器基线，严禁前端传入本地路径字符串）
+  // 外部引用（原生选择器与可信 OS 原生拖放；严禁前端传入本地路径或文件名）
   pick_external_items(targetId: string | null, mode?: PickMode): Promise<Result<Workspace>>
+  arm_external_drop(nonce: string, targetId: string | null): Promise<Result<null>>
+  commit_external_drop(nonce: string, targetId: string | null): Promise<Result<Workspace>>
   remove_external_item(itemId: string): Promise<Result<Workspace>>
 }
 ```
@@ -181,16 +188,29 @@ type ApiM2 = Api & {
   * 条目列表按 `pinned desc`、`pinOrder asc`、`name.casefold()`、`source`、`id` 稳定排序。
   * 目标列表按层级组织：主星球按 `pinned desc`、`order asc`、`id` 排序，各主星球下的卫星按 `pinned desc`、`order asc`、`id` 排序。
 
-### 2.3 外部引用基线（`pick_external_items` 与失联保留）
+### 2.3 外部引用基线（`pick_external_items`、可信原生拖放与失联保留）
 
-* **选择入口**：在禁止 WebView2 外部文件拖放导航的安全前提下，统一以 `pick_external_items(targetId, mode?)` 作为文件/文件夹选择基线（`mode` 可选 `"file"` 或 `"folder"`，缺省 `"file"`）。严禁前端通过任何桥接参数传入本地路径或 URL；所有路径仅由宿主调用原生 `webview.FileDialog`（文件多选或文件夹单选）获取。
-* **安全校验**：对选取的每一项执行与桌面项同等的安全校验：
+* **选择入口**：提供原生文件/文件夹选择器 `pick_external_items(targetId, mode?)`（`mode` 可选 `"file"` 或 `"folder"`，缺省 `"file"`）及**可信 OS 原生拖放** `arm_external_drop(nonce, targetId)` + `commit_external_drop(nonce, targetId)`。严禁前端通过任何桥接参数传入本地路径、文件名或 URL；所有路径仅由宿主从原生 `webview.FileDialog` 或 WebView2 `CoreWebView2.WebMessageReceived` 的 `AdditionalObjects`（真类型 `CoreWebView2File` / `CoreWebView2FileSystemHandle`）获取。
+* **可信原生拖放协议（Fail-Closed `nonce + targetId` 精确绑定）**：
+  * 宿主启用 `AllowExternalDrop = True`，同时保留三层防跳转/防注入红线：`restrict_navigation`（`NavigationStarting`、`FrameNavigationStarting`、`NewWindowRequested`、`AreDefaultContextMenusEnabled=False`）、`ALLOW_FILE_URLS=False`/`ALLOW_DOWNLOADS=False`/`OPEN_EXTERNAL_LINKS_IN_BROWSER=False`，以及双阶段 `DOM_GUARD_SCRIPT`（捕获阶段强拦纯 `text/uri-list` 链接拖入与 `a[href]` 点击；冒泡兜底对未被目标处理的 `Files` 拖放执行 `preventDefault()` 并在 `dragover` 设 `dropEffect='none'`）。
+  * 仅在命中合法目标（主星/卫星/待整理区）的 `onDrop` 内同步按序执行：生成一次性 `nonce`（`[A-Za-z0-9_-]{8,128}`）→ 不 `await` 调用 `arm_external_drop(nonce, targetId)` → `chrome.webview.postMessageWithAdditionalObjects('FilesDropped', Array.from(e.dataTransfer.files))` → `await commit_external_drop(nonce, targetId)`。空白处松手或 `Esc` 取消绝不调用，后端零落盘。
+  * 宿主在 WinForms UI 线程 `CoreWebView2.WebMessageReceived` 强校验 `trusted()` 且 `args.Source == url`：采用 **Fail-Closed 单一 `pending_arm` 配对**——若前次 `pending_arm` 未配对又收到新 `arm`（冲突）则同时作废并丢弃后续无法证明归属的 `FilesDropped`；无 `arm`/已过期/已作废的 `FilesDropped` 直接丢弃；合法配对后按 `batches[nonce] = DropBatch(paths, target_id, created_at)` 精确绑定（空批次也写入空元组占位防窃取旧批次），TTL 为 `3.0s`。
+  * `commit_external_drop(nonce, targetId)` 仅按精确 `nonce` 单次弹出消费（绝不使用纯 FIFO `popleft`），强校验未过期、未作废、`batch.target_id === targetId` 且路径非空；发现未配对或悬挂同 `nonce` 的 `pending_arm` 时立即清理并拒绝返回 `UNSUPPORTED_FILE`。
+* **安全校验与去重**：对选取或拖入的每一项执行同等安全校验：
   * 仅限本地盘符绝对路径（`C:\...`），拒绝 UNC（`\\server\share`）、相对路径、控制字符路径。
-  * 拒绝重解析点（Symlink / NTFS Junction / Mount Point），拒绝不存在的路径。
-  * 标识计算沿用 `sha256_utf16le("external\0" + normcase(normpath(strip_extended_prefix(path))))`，支持与桌面项完全隔离且去重；单次选择全部为已存在项时返回 `DUPLICATE_ITEM`，部分重复则保留新增项并跳过重复项；全部不符合安全策略时返回 `UNSUPPORTED_FILE`；用户取消对话框时视为幂等空操作返回最新 `Workspace`。
+  * 拒绝重解析点（Symlink / NTFS Junction / Mount Point），拒绝不存在的路径，绝不打开/复制/移动/删除磁盘原件。
+  * **桌面直属项拖入去重**：若拖入路径的规范化父目录为当前用户桌面或公共桌面且通过 `identity()` 校验，则**直接复用已有桌面项 ID** 更新其 `assignments` 归属，绝不重复创建 `external` 项；已归属同一目标则计重复。
+  * **非桌面外部项去重**：标识计算沿用 `sha256_utf16le("external\0" + normcase(normpath(strip_extended_prefix(path))))`。`pick_external_items` 对已存在外部项计重复；`commit_external_drop` 若拖到**不同** `targetId` 则直接迁移该已有外部引用归属（不重复建项），拖到同一 `targetId` 计重复；单次操作全部重复返回 `DUPLICATE_ITEM`，部分有效则保留有效项并跳过无效/重复项，全部无效返回 `UNSUPPORTED_FILE`；取消对话框返回最新 `Workspace`。
+* **四类筛选与 `.lnk` 目标解析（`category` 与 `targetExt`）**：
+  * 前端四类筛选顺序固定为：**全部 (`all`) / 软件 (`app`) / 文件 (`file`) / 文件夹 (`folder`)**；「文件」支持按小写后缀筛选（`.*` 表示全部 `category === "file"` 项含无后缀，以及 `.txt`/`.pdf`/`.doc`/`.docs`/`.docx` 与自定义扩展名，忽略大小写）。
+  * 后端扫描期以只读 `STGM_READ` 方式解析 1 跳 `.lnk`（绝不调 `IShellLink.Resolve()`、绝不对 UNC 路径执行 `stat`/`exists`），按 `(id, stamp)` 缓存结果，不暴露任何目标路径，仅输出：
+    * `category: "app"`（`targetExt: ".exe"`）：仅限真实目标后缀为 `.exe` 的普通文件及指向 `.exe` 的 `.lnk`（含失联 `.exe` `.lnk`）。
+    * `category: "other"`（`targetExt: null`）：无 `.exe` 路径的合法 UWP/Store AUMID 快捷方式，在「全部」展示并可启动，不归入「软件」或「文件」。
+    * `category: "folder"`（`targetExt: null`）：普通目录及指向目录的 `.lnk`（含目标已删但带 `FILE_ATTRIBUTE_DIRECTORY` 属性位的目录 `.lnk`）。
+    * `category: "file"`（`targetExt` 为真实目标小写带点后缀长度 `2..32`，无后缀/损坏/UNC 为 `null`）：其余所有普通文件、`.url`、指向非 `.exe` 文件的 `.lnk`（含链式 `.lnk`）、损坏或 UNC `.lnk`。
 * **失联保留策略**：
-  * 外部引用原件被外部移动、重命名、删除或替换为重解析点时，`get_workspace` **保留该条目不自动删除**，标记 `missing: true`、`iconUrl: null`，保留其 `name`、`kind`、`targetId`、`pinned` 信息，由前端灰显展示并提示用户手动移除。
-  * 对 `missing: true` 的外部引用调用 `launch_item` 返回 `ITEM_NOT_FOUND`，但允许对其调用 `assign_item`、`set_pinned` 与 `remove_external_item`。
+  * 外部引用磁盘原件失联（被外部移动、重命名、删除或替换为重解析点）时，`get_workspace` **保留该条目不自动删除**，标记 `missing: true`、`iconUrl: null`，保留其 `name`、`kind`、`category`、`targetExt`、`targetId`、`pinned` 信息，供前端灰显展示并提示手动移除；桌面或外部 `.lnk` 指向目标失联、损坏或为 UNC 时同样标记 `missing: true`。
+  * 对外部失联引用调用 `launch_item` 返回 `ITEM_NOT_FOUND`（桌面损坏/失联 `.lnk` 返回 `LAUNCH_FAILED`），但允许对其调用 `assign_item`、`set_pinned` 与（仅 `external`）`remove_external_item`。
   * `remove_external_item(itemId)` 仅从 `workspace.json` 移除外部引用记录及其归属/置顶，**绝不移动、复制或删除磁盘原件**；对非 `external` 条目调用返回 `INVALID_ARGUMENT` 或 `ITEM_NOT_FOUND`。
 
 ### 2.4 离线拼音检索
@@ -201,7 +221,7 @@ type ApiM2 = Api & {
 ## 3. 事件语义
 
 沿用 M1 `window` `CustomEvent`：
-* `desktop-changed`：载荷保持 `null`，在桌面目录防抖变动或任意写操作（`assign_item`、`create_target`、`update_target`、`delete_target`、`reorder_targets`、`set_pinned`、`pick_external_items`、`remove_external_item`）成功后派发。
+* `desktop-changed`：载荷保持 `null`，在桌面目录防抖变动或任意写操作（`assign_item`、`create_target`、`update_target`、`delete_target`、`reorder_targets`、`set_pinned`、`pick_external_items`、`commit_external_drop`、`remove_external_item`）成功后派发。
 * `window-visibility-changed`：载荷 `{ visible: boolean }` 不变；窗口隐藏、最小化、失焦或收纳至系统托盘时均为 `false`，恢复前台可见时为 `true`。
 
 ## 4. 单一 `workspace.json` 原子持久化与 M1 自动迁移
