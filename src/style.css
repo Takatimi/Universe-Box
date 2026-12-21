@@ -148,8 +148,6 @@ input {
 .nav-rail {
   width: 212px;
   background: var(--ub-rail-bg);
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
   border-right: 1px solid rgba(148, 163, 184, 0.1);
   display: flex;
   flex-direction: column;
@@ -157,6 +155,7 @@ input {
   padding: 12px 12px 12px;
   z-index: 25;
   flex-shrink: 0;
+  contain: layout style paint;
 }
 
 .nav-rail-top {
@@ -439,8 +438,8 @@ input {
   padding: 8px 18px;
   border-radius: 9999px;
   background: var(--ub-pill-bg);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border: 1px solid rgba(var(--ub-accent-rgb), 0.3);
   box-shadow:
     0 12px 34px rgba(0, 0, 0, 0.55),
@@ -509,18 +508,19 @@ input {
   content: "";
   position: absolute;
   top: -1px;
-  left: -30%;
+  left: 0;
   width: 30%;
   height: 3px;
   background: #7dd3fc;
   box-shadow: 0 0 8px #38bdf8;
+  will-change: transform, opacity;
   animation: laserScan 2.8s ease-in-out infinite;
 }
 
 @keyframes laserScan {
-  0% { left: -30%; opacity: 0; }
+  0% { transform: translate3d(-100%, 0, 0); opacity: 0; }
   40% { opacity: 1; }
-  100% { left: 100%; opacity: 0; }
+  100% { transform: translate3d(340%, 0, 0); opacity: 0; }
 }
 
 .telemetry-search-box {
@@ -575,8 +575,8 @@ input {
   max-width: 560px;
   border-radius: 16px;
   background: rgba(2, 6, 23, 0.96);
-  backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid rgba(56, 189, 248, 0.35);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.85);
   overflow: hidden;
@@ -784,12 +784,13 @@ input {
   transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
   z-index: 12;
   border-radius: 9999px;
+  contain: layout style;
 }
 
 .singularity-halo {
   position: absolute;
-  width: 240px;
-  height: 240px;
+  width: 264px;
+  height: 264px;
   border-radius: 9999px;
   background: radial-gradient(
     circle,
@@ -797,8 +798,8 @@ input {
     rgba(168, 85, 247, 0.24) 48%,
     transparent 74%
   );
-  filter: blur(20px);
-  transition: all 0.35s ease;
+  filter: blur(10px);
+  transition: transform 0.35s ease, opacity 0.35s ease;
   pointer-events: none;
 }
 
@@ -910,8 +911,30 @@ input {
 .motion-paused .astro-cw,
 .motion-paused .astro-ccw,
 .motion-paused .laser-bridge-line::after,
-.motion-paused .star-emblem {
+.motion-paused .star-emblem,
+.motion-paused .resource-dot.is-running,
+.motion-paused .sat-drop-ring,
+.motion-paused .burst-shockwave,
+.is-idle .plasma-swirl-a,
+.is-idle .plasma-swirl-b,
+.is-idle .astro-cw,
+.is-idle .astro-ccw,
+.is-idle .laser-bridge-line::after,
+.is-idle .star-emblem,
+.is-idle .resource-dot.is-running {
   animation-play-state: paused !important;
+}
+
+.is-window-hidden *,
+.is-window-hidden *::before,
+.is-window-hidden *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0ms !important;
+}
+
+.motion-paused .resource-dot,
+.is-window-hidden .resource-dot {
+  animation: none !important;
 }
 
 .soft-motion-off .plasma-swirl-a,
@@ -1013,7 +1036,7 @@ input {
   background: transparent;
   border: none;
   border-radius: 14px;
-  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), filter 0.25s ease;
+  transition: filter 0.25s ease;
 }
 
 .satellite-orb.drop-active {
@@ -1093,8 +1116,8 @@ input {
   width: min(640px, calc(100% - 36px));
   border-radius: 18px;
   background: var(--ub-drawer-bg);
-  backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid rgba(var(--ub-accent-rgb), 0.35);
   box-shadow:
     0 24px 64px rgba(0, 0, 0, 0.82),
@@ -1243,7 +1266,8 @@ input {
   align-items: center;
   gap: 8px;
   cursor: grab;
-  transition: all 0.16s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, opacity 0.16s ease;
+  contain: layout style;
   min-width: 0;
   user-select: none;
   -webkit-user-select: none;
@@ -1381,14 +1405,15 @@ input {
   padding: 10px 14px;
   border-radius: 20px;
   background: var(--ub-dock-bg);
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border: 1px solid rgba(var(--ub-accent-rgb), 0.32);
   box-shadow:
     0 22px 55px rgba(0, 0, 0, 0.7),
     inset 0 1px 0 rgba(255, 255, 255, 0.14),
     0 0 36px rgba(var(--ub-accent-rgb), 0.1);
   z-index: 30;
+  contain: layout style;
 }
 
 .dock-pinned-zone {
@@ -1505,8 +1530,8 @@ input {
   margin: 14px 14px 14px 0;
   border-radius: 16px;
   background: var(--ub-staging-bg);
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border: 1px solid rgba(var(--ub-accent-rgb), 0.24);
   box-shadow:
     0 18px 46px rgba(0, 0, 0, 0.6),
@@ -1516,6 +1541,7 @@ input {
   z-index: 25;
   flex-shrink: 0;
   overflow: hidden;
+  contain: layout style paint;
   transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }
 
@@ -1802,6 +1828,17 @@ input {
   color: #64748b;
 }
 
+.drawer-virtual-spacer {
+  grid-column: 1 / -1;
+  pointer-events: none;
+  flex-shrink: 0;
+}
+
+.staging-virtual-spacer {
+  pointer-events: none;
+  flex-shrink: 0;
+}
+
 .staging-item-row {
   border-radius: 12px;
   padding: 10px;
@@ -1812,7 +1849,8 @@ input {
   justify-content: space-between;
   gap: 8px;
   cursor: grab;
-  transition: all 0.16s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, opacity 0.16s ease;
+  contain: layout style;
   user-select: none;
   -webkit-user-select: none;
   -webkit-user-drag: element;

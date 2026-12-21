@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useRef, useState } from 'react'
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { create } from 'zustand'
 import {
@@ -67,6 +67,7 @@ import type {
   TargetRole,
   Workspace,
 } from './native/types'
+import type { MotionPhase } from './motionScheduler'
 import { OrbitDrawer } from './OrbitDrawer'
 import { OrbitStage, type OpenDrawerTarget } from './OrbitStage'
 import { createSession } from './session'
@@ -244,11 +245,19 @@ function mount(api: Adapter, demo: boolean) {
   }))
   const set = useStore.setState
 
+  function clearToastTimer() {
+    if (toastTimer) {
+      clearTimeout(toastTimer)
+      toastTimer = undefined
+    }
+  }
+
   function showToast(text: string, tone: 'info' | 'error' = 'info') {
     const id = ++toastSeq
     set({ toast: { id, text, tone } })
-    if (toastTimer) clearTimeout(toastTimer)
+    clearToastTimer()
     toastTimer = setTimeout(() => {
+      toastTimer = undefined
       if (useStore.getState().toast?.id === id) {
         set({ toast: null })
       }
@@ -311,7 +320,16 @@ function mount(api: Adapter, demo: boolean) {
         void settingsController.load(true)
       }
     },
-    visible => set({ windowVisible: visible }),
+    visible => {
+      if (!visible) {
+        clearToastTimer()
+        if (useStore.getState().toast !== null) {
+          set({ windowVisible: false, toast: null })
+          return
+        }
+      }
+      set({ windowVisible: visible })
+    },
     fail,
   )
 
@@ -681,30 +699,49 @@ function mount(api: Adapter, demo: boolean) {
     })
   }
 
-  function App() {
-    const {
-      data,
-      activeMainId,
-      openDrawerTarget,
-      desktopFilter,
-      fileExtQuery,
-      fileExtExact,
-      userMotionEnabled,
-      windowVisible,
-      drag,
-      modalMode,
-      settings,
-      rollbackStack,
-      shockwaveTick,
-      toast,
-      error,
-    } = useStore()
+  function BridgeToast() {
+    const toast = useStore(s => s.toast)
+    return (
+      <div
+        id="bridgeToast"
+        role="status"
+        aria-live="polite"
+        className={`bridge-toast${toast ? ' is-visible' : ''}${toast?.tone === 'error' ? ' is-error' : ''}`}
+      >
+        {toast?.text ?? ''}
+      </div>
+    )
+  }
 
+  function App() {
+    const data = useStore(s => s.data)
+    const activeMainId = useStore(s => s.activeMainId)
+    const openDrawerTarget = useStore(s => s.openDrawerTarget)
+    const desktopFilter = useStore(s => s.desktopFilter)
+    const fileExtQuery = useStore(s => s.fileExtQuery)
+    const fileExtExact = useStore(s => s.fileExtExact)
+    const userMotionEnabled = useStore(s => s.userMotionEnabled)
+    const windowVisible = useStore(s => s.windowVisible)
+    const drag = useStore(s => s.drag)
+    const modalMode = useStore(s => s.modalMode)
+    const settings = useStore(s => s.settings)
+    const rollbackStack = useStore(s => s.rollbackStack)
+    const shockwaveTick = useStore(s => s.shockwaveTick)
+    const error = useStore(s => s.error)
+
+    const appShellRef = useRef<HTMLDivElement>(null)
     const bridgeWrapRef = useRef<HTMLElement>(null)
     const canvasRef = useRef<HTMLCanvasElement>(null)
     const searchInputRef = useRef<HTMLInputElement>(null)
     const settingsBtnRef = useRef<HTMLButtonElement>(null)
     const [reducedMotion, setReducedMotion] = useState(false)
+    const [docVisible, setDocVisible] = useState(() =>
+      typeof document !== 'undefined' ? !document.hidden : true,
+    )
+
+    const handleMotionPhaseChange = useCallback((phase: MotionPhase) => {
+      appShellRef.current?.classList.toggle('is-idle', phase === 'idle')
+    }, [])
 
     const effectiveAppearance = settings.open
       ? settings.draftAppearance
@@ -746,14 +783,40 @@ function mount(api: Adapter, demo: boolean) {
       return () => document.body.classList.remove('is-native-host')
     }, [])
 
-    // Watch browser visibilitychange / blur / focus for low-CPU pausing
+    // Watch browser visibilitychange & pagehide/pageshow in BOTH demo and native modes
+    // so minimized/occluded/tray windows immediately stop frames & timers.
     useEffect(() => {
-      if (!demo) return
       const syncVis = () => {
-        set({ windowVisible: !document.hidden })
+        const vis = !document.hidden
+        setDocVisible(vis)
+        if (!vis) {
+          clearToastTimer()
+          if (useStore.getState().toast !== null) {
+            set({ toast: null })
+          }
+        }
+        if (demo) {
+          set({ windowVisible: vis })
+        }
+      }
+      const onPageHide = () => {
+        setDocVisible(false)
+        clearToastTimer()
+        if (demo) set({ windowVisible: false })
+      }
+      const onPageShow = () => {
+        const vis = !document.hidden
+        setDocVisible(vis)
+        if (demo) set({ windowVisible: vis })
       }
       document.addEventListener('visibilitychange', syncVis)
-      return () => document.removeEventListener('visibilitychange', syncVis)
+      window.addEventListener('pagehide', onPageHide)
+      window.addEventListener('pageshow', onPageShow)
+      return () => {
+        document.removeEventListener('visibilitychange', syncVis)
+        window.removeEventListener('pagehide', onPageHide)
+        window.removeEventListener('pageshow', onPageShow)
+      }
     }, [])
 
     // Global keyboard shortcuts: Ctrl+K / '/' focuses telemetry search; Escape cancels drag or closes modal/drawer
@@ -913,6 +976,13 @@ function mount(api: Adapter, demo: boolean) {
       () => (activeMain ? getSatellitesForMain(targets, activeMain.id) : []),
       [targets, activeMain],
     )
+    const satellitesByMain = useMemo(() => {
+      const map = new Map<string, Target[]>()
+      for (const star of mainStars) {
+        map.set(star.id, getSatellitesForMain(targets, star.id))
+      }
+      return map
+    }, [targets, mainStars])
 
     const counts = useMemo(() => {
       const map = new Map<string | null, number>()
@@ -943,15 +1013,134 @@ function mount(api: Adapter, demo: boolean) {
       return sortItems(items.filter(i => i.targetId === openDrawerTarget.id))
     }, [items, openDrawerTarget])
 
-    // Motion is active only when user enabled it, window visible, no reduced-motion, AND NOT dragging
+    // Motion is active only when user enabled it, BOTH host & document visible, no reduced-motion, AND NOT dragging
+    const effectiveVisible = windowVisible && docVisible
     const motionActive = isOrbitMotionActive({
       userMotionEnabled,
       windowVisible,
+      docVisible,
       draggingItemId: drag.draggingItemId,
       externalDragActive: drag.externalDragActive,
       reducedMotion,
     })
     const anyDragActive = isAnyDragActive(drag)
+
+    // Stabilize hot callbacks so memoized OrbitStage / StagingBay / OrbitDrawer skip unrelated re-renders
+    const handleSelectMain = useCallback((mainId: string) => {
+      set(s => ({
+        openDrawerTarget:
+          s.openDrawerTarget?.type === 'main' && s.openDrawerTarget.id === mainId
+            ? null
+            : { type: 'main', id: mainId },
+      }))
+    }, [])
+
+    const handleSelectSatellite = useCallback((satId: string) => {
+      set(s => ({
+        openDrawerTarget:
+          s.openDrawerTarget?.type === 'sat' && s.openDrawerTarget.id === satId
+            ? null
+            : { type: 'sat', id: satId },
+      }))
+    }, [])
+
+    const handleDragEnterStageTarget = useCallback(
+      (targetId: string, kind: 'main' | 'satellite', isExternal?: boolean) => {
+        const cur = useStore.getState().drag
+        if (
+          cur.dragOverTargetId === targetId &&
+          cur.dragOverKind === kind &&
+          (isExternal ? cur.externalDragActive : Boolean(cur.draggingItemId))
+        ) {
+          return
+        }
+        set(s => {
+          const base = isExternal
+            ? s.drag.externalDragActive
+              ? s.drag
+              : startExternalDrag(s.drag.externalFileCount)
+            : s.drag.draggingItemId
+              ? s.drag
+              : draggingItemIdRef
+                ? startDragItem(draggingItemIdRef)
+                : s.drag
+          const next = enterDragTarget(base, targetId, kind)
+          return next === s.drag ? s : { drag: next }
+        })
+      },
+      [],
+    )
+
+    const handleDragLeaveStageTarget = useCallback((targetId: string) => {
+      if (useStore.getState().drag.dragOverTargetId !== targetId) return
+      set(s => {
+        const next = leaveDragTarget(s.drag, targetId)
+        return next === s.drag ? s : { drag: next }
+      })
+    }, [])
+
+    const handleChangeFilter = useCallback((filter: StagingFilter) => {
+      set({ desktopFilter: filter })
+    }, [])
+
+    const handleChangeFileExt = useCallback((query: string, exact: boolean) => {
+      set({ fileExtQuery: query, fileExtExact: exact })
+    }, [])
+
+    const handleRefreshStaging = useCallback(() => {
+      if (useStore.getState().data) void session.update(api.getWorkspace)
+      else void session.start()
+    }, [])
+
+    const handleDragEnterStaging = useCallback(() => {
+      const st = useStore.getState()
+      const activeId = draggingItemIdRef || st.drag.draggingItemId
+      if (!activeId) return
+      const draggedItem = st.data?.items.find(i => i.id === activeId)
+      // Only highlight StagingBay when dragging an assigned item back to unbind
+      if (!draggedItem || draggedItem.targetId === null) return
+      if (st.drag.dragOverTargetId === '__staging__' && st.drag.dragOverKind === 'staging') return
+      set(s => {
+        const base = s.drag.draggingItemId ? s.drag : startDragItem(activeId)
+        const next = enterDragTarget(base, '__staging__', 'staging')
+        return next === s.drag ? s : { drag: next }
+      })
+    }, [])
+
+    const handleDragLeaveStaging = useCallback(() => {
+      if (useStore.getState().drag.dragOverTargetId !== '__staging__') return
+      set(s => {
+        const next = leaveDragTarget(s.drag, '__staging__')
+        return next === s.drag ? s : { drag: next }
+      })
+    }, [])
+
+    const handleQuickAssign = useCallback((itemId: string, targetId: string) => {
+      assign(itemId, targetId)
+    }, [])
+
+    const handleCloseDrawer = useCallback(() => set({ openDrawerTarget: null }), [])
+    const handleAssignFromDrawer = useCallback(
+      (itemId: string, targetId: string | null) => assign(itemId, targetId),
+      [],
+    )
+    const handleTogglePinItem = useCallback(
+      (item: DesktopItem) => togglePin('item', item.id, !item.pinned, item.name),
+      [],
+    )
+    const handleTogglePinTarget = useCallback(
+      (target: Target) => togglePin('target', target.id, !target.pinned, target.name),
+      [],
+    )
+    const handleCustomizeSat = useCallback(
+      (satId: string) => set({ modalMode: { type: 'edit-sat', targetId: satId } }),
+      [],
+    )
+    const handleOpenAddExternal = useCallback(
+      (targetId: string) =>
+        set({ modalMode: { type: 'add-external', defaultTargetId: targetId } }),
+      [],
+    )
 
     // Quick-put destination: open drawer target if any, else active main planet
     const quickAssignTarget = useMemo(() => {
@@ -963,9 +1152,10 @@ function mount(api: Adapter, demo: boolean) {
 
     return (
       <div
+        ref={appShellRef}
         id="appShell"
         data-appearance-theme={effectiveAppearance.theme}
-        className={`app-shell${!demo ? ' is-native' : ''}${!motionActive ? ' motion-paused' : ''}${!effectiveAppearance.soft_motion ? ' soft-motion-off' : ''}${anyDragActive ? ' is-dragging-item' : ''}${drag.externalDragActive ? ' is-external-dragging' : ''}`}
+        className={`app-shell${!demo ? ' is-native' : ''}${!effectiveVisible ? ' is-window-hidden' : ''}${!motionActive ? ' motion-paused' : ''}${!effectiveAppearance.soft_motion ? ' soft-motion-off' : ''}${anyDragActive ? ' is-dragging-item' : ''}${drag.externalDragActive ? ' is-external-dragging' : ''}`}
       >
         {/* Main Workspace Body (relies on native OS window titlebar & controls; zero duplicate fake controls) */}
         <div className="workspace-body">
@@ -994,7 +1184,7 @@ function mount(api: Adapter, demo: boolean) {
               <nav id="planetRailList" className="planet-rail-list custom-scroll" aria-label="主星球列表">
                 {mainStars.map(star => {
                   const active = star.id === activeMain?.id
-                  const starSats = getSatellitesForMain(targets, star.id)
+                  const starSats = satellitesByMain.get(star.id) ?? []
                   const total =
                     (counts.get(star.id) ?? 0) +
                     starSats.reduce((sum, s) => sum + (counts.get(s.id) ?? 0), 0)
@@ -1064,6 +1254,14 @@ function mount(api: Adapter, demo: boolean) {
                         if (e.dataTransfer) {
                           e.dataTransfer.dropEffect = effect
                         }
+                        const cur = useStore.getState().drag
+                        if (
+                          cur.dragOverTargetId === star.id &&
+                          cur.dragOverKind === 'main' &&
+                          (isExt ? cur.externalDragActive : Boolean(cur.draggingItemId))
+                        ) {
+                          return
+                        }
                         set(s => {
                           const base = isExt
                             ? s.drag.externalDragActive
@@ -1074,7 +1272,8 @@ function mount(api: Adapter, demo: boolean) {
                               : draggingItemIdRef
                                 ? startDragItem(draggingItemIdRef)
                                 : s.drag
-                          return { drag: enterDragTarget(base, star.id, 'main') }
+                          const next = enterDragTarget(base, star.id, 'main')
+                          return next === s.drag ? s : { drag: next }
                         })
                       }}
                       onDragLeave={e => {
@@ -1206,7 +1405,7 @@ function mount(api: Adapter, demo: boolean) {
             <div className="nav-rail-footer">
               <div className={`resource-pill${userMotionEnabled ? '' : ' is-paused'}`}>
                 <span
-                  className={`resource-dot${userMotionEnabled ? ' is-running' : ''}`}
+                  className={`resource-dot${motionActive ? ' is-running' : ''}`}
                   aria-hidden="true"
                 />
                 <span id="resourceBadge" className="backend-copy resource-text">
@@ -1309,39 +1508,11 @@ function mount(api: Adapter, demo: boolean) {
                 externalDragActive={drag.externalDragActive}
                 dragOverTargetId={drag.dragOverTargetId}
                 shockwaveTick={shockwaveTick}
-                onSelectMain={mainId =>
-                  set(s => ({
-                    openDrawerTarget:
-                      s.openDrawerTarget?.type === 'main' && s.openDrawerTarget.id === mainId
-                        ? null
-                        : { type: 'main', id: mainId },
-                  }))
-                }
-                onSelectSatellite={satId =>
-                  set(s => ({
-                    openDrawerTarget:
-                      s.openDrawerTarget?.type === 'sat' && s.openDrawerTarget.id === satId
-                        ? null
-                        : { type: 'sat', id: satId },
-                  }))
-                }
-                onDragEnterTarget={(targetId, kind, isExternal) =>
-                  set(s => {
-                    const base = isExternal
-                      ? s.drag.externalDragActive
-                        ? s.drag
-                        : startExternalDrag(s.drag.externalFileCount)
-                      : s.drag.draggingItemId
-                        ? s.drag
-                        : draggingItemIdRef
-                          ? startDragItem(draggingItemIdRef)
-                          : s.drag
-                    return { drag: enterDragTarget(base, targetId, kind) }
-                  })
-                }
-                onDragLeaveTarget={targetId =>
-                  set(s => ({ drag: leaveDragTarget(s.drag, targetId) }))
-                }
+                onMotionPhaseChange={handleMotionPhaseChange}
+                onSelectMain={handleSelectMain}
+                onSelectSatellite={handleSelectSatellite}
+                onDragEnterTarget={handleDragEnterStageTarget}
+                onDragLeaveTarget={handleDragLeaveStageTarget}
                 onDropOnTarget={handleDropOnTarget}
                 onExternalDropOnTarget={handleExternalDropOnTarget}
               />
@@ -1358,13 +1529,11 @@ function mount(api: Adapter, demo: boolean) {
                 canUpdateTarget={Boolean(api.updateTarget)}
                 canPickExternal={Boolean(api.pickExternalItems)}
                 canRemoveExternal={Boolean(api.removeExternalItem)}
-                onClose={() => set({ openDrawerTarget: null })}
+                onClose={handleCloseDrawer}
                 onLaunchItem={launch}
-                onTogglePinItem={item => togglePin('item', item.id, !item.pinned, item.name)}
-                onTogglePinTarget={target =>
-                  togglePin('target', target.id, !target.pinned, target.name)
-                }
-                onAssignItem={(itemId, targetId) => assign(itemId, targetId)}
+                onTogglePinItem={handleTogglePinItem}
+                onTogglePinTarget={handleTogglePinTarget}
+                onAssignItem={handleAssignFromDrawer}
                 onRemoveExternal={removeExternal}
                 onDragStartItem={beginInternalDrag}
                 onDragEndItem={clearDragState}
@@ -1373,10 +1542,8 @@ function mount(api: Adapter, demo: boolean) {
                     set({ modalMode: { type: 'edit-planet', targetId: activeMain.id } })
                   }
                 }}
-                onCustomizeSat={satId => set({ modalMode: { type: 'edit-sat', targetId: satId } })}
-                onOpenAddExternal={targetId =>
-                  set({ modalMode: { type: 'add-external', defaultTargetId: targetId } })
-                }
+                onCustomizeSat={handleCustomizeSat}
+                onOpenAddExternal={handleOpenAddExternal}
               />
 
               {/* Bottom Floating Obsidian Glass Command Dock */}
@@ -1409,6 +1576,10 @@ function mount(api: Adapter, demo: boolean) {
                               <img
                                 src={item.iconUrl}
                                 alt=""
+                                width={15}
+                                height={15}
+                                loading="lazy"
+                                decoding="async"
                                 draggable={false}
                                 className="dock-item-img"
                               />
@@ -1471,39 +1642,20 @@ function mount(api: Adapter, demo: boolean) {
               quickAssignTargetId={quickAssignTarget?.id ?? null}
               quickAssignLabel={quickAssignTarget?.name ?? '主星球'}
               hasData={Boolean(data)}
-              onChangeFilter={filter => set({ desktopFilter: filter })}
-              onChangeFileExt={(query, exact) => set({ fileExtQuery: query, fileExtExact: exact })}
-              onRefresh={() => (data ? void session.update(api.getWorkspace) : void session.start())}
+              onChangeFilter={handleChangeFilter}
+              onChangeFileExt={handleChangeFileExt}
+              onRefresh={handleRefreshStaging}
               onDragStartItem={beginInternalDrag}
               onDragEndItem={clearDragState}
-              onDragEnterStaging={() => {
-                const activeId = draggingItemIdRef || useStore.getState().drag.draggingItemId
-                if (!activeId) return
-                const draggedItem = useStore.getState().data?.items.find(i => i.id === activeId)
-                // Only highlight StagingBay when dragging an assigned item back to unbind
-                if (!draggedItem || draggedItem.targetId === null) return
-                set(s => {
-                  const base = s.drag.draggingItemId ? s.drag : startDragItem(activeId)
-                  return { drag: enterDragTarget(base, '__staging__', 'staging') }
-                })
-              }}
-              onDragLeaveStaging={() =>
-                set(s => ({ drag: leaveDragTarget(s.drag, '__staging__') }))
-              }
+              onDragEnterStaging={handleDragEnterStaging}
+              onDragLeaveStaging={handleDragLeaveStaging}
               onDropToStaging={handleDropToStaging}
-              onQuickAssign={(itemId, targetId) => assign(itemId, targetId)}
+              onQuickAssign={handleQuickAssign}
               onLaunchItem={launch}
             />
 
-            {/* Floating Toast Feedback */}
-            <div
-              id="bridgeToast"
-              role="status"
-              aria-live="polite"
-              className={`bridge-toast${toast ? ' is-visible' : ''}${toast?.tone === 'error' ? ' is-error' : ''}`}
-            >
-              {toast?.text ?? ''}
-            </div>
+            {/* Floating Toast Feedback (isolated store subscription to avoid full-App re-renders) */}
+            <BridgeToast />
           </main>
         </div>
 

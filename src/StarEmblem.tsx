@@ -1,4 +1,4 @@
-import { useId } from 'react'
+import { memo, useId } from 'react'
 import { getSatPalette, type SatColorId, type SatEmblemTypeId } from './bridgeTheme'
 
 type Props = {
@@ -11,7 +11,7 @@ type Props = {
   pinned?: boolean
 }
 
-export function StarEmblem({
+export const StarEmblem = memo(function StarEmblem({
   satType,
   color,
   sizePx = 34,
@@ -151,4 +151,4 @@ export function StarEmblem({
       )}
     </div>
   )
-}
+})

@@ -5,6 +5,7 @@ type Events = {
 }
 
 // Mutations and event-driven reads share one queue. Failed operations keep the last snapshot.
+// Rapid desktop-changed bursts coalesce into a single queued read without dropping non-foreground updates.
 export function createSession<T>(
   events: Events,
   read: () => Promise<T>,
@@ -15,6 +16,9 @@ export function createSession<T>(
   let pending = Promise.resolve()
   let generation = 0
   const stops = new Set<Stop>()
+  let lastReportedVisible: boolean | undefined
+  let readQueued = false
+
   function update(load: () => Promise<T>) {
     const token = generation
     pending = pending.then(async () => {
@@ -27,8 +31,19 @@ export function createSession<T>(
     return pending
   }
 
+  function scheduleRead(token: number) {
+    if (readQueued || token !== generation) return
+    readQueued = true
+    void update(async () => {
+      readQueued = false
+      return read()
+    })
+  }
+
   function stop() {
     generation++
+    readQueued = false
+    lastReportedVisible = undefined
     for (const off of stops) off()
     stops.clear()
   }
@@ -45,10 +60,15 @@ export function createSession<T>(
     }
     return Promise.all([
       subscribe(events.onDesktopChanged(() => {
-        if (current() && ready) void update(read)
+        if (!current() || !ready) return
+        scheduleRead(token)
       })),
       subscribe(events.onWindowVisibilityChanged(value => {
-        if (current()) visibility(value)
+        if (!current()) return
+        if (lastReportedVisible !== value) {
+          lastReportedVisible = value
+          visibility(value)
+        }
       })),
     ]).then(() => {
       if (!current()) return

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -24,6 +24,7 @@ import {
   resolveItemExtension,
   type StagingFilter,
 } from './dragClassify'
+import { computeVirtualWindow } from './virtualList'
 import { getSatellitesForMain } from './workspaceModel'
 
 type Props = {
@@ -70,7 +71,10 @@ function stagingSubtitle(item: DesktopItem): string {
   return ext ? `${prefix} (${ext})` : prefix
 }
 
-export function StagingBay({
+const STAGING_VIRTUAL_THRESHOLD = 80
+const STAGING_ROW_HEIGHT_PX = 62
+
+export const StagingBay = memo(function StagingBay({
   items,
   filter,
   fileExtQuery,
@@ -95,8 +99,21 @@ export function StagingBay({
 }: Props) {
   const [extMenuOpen, setExtMenuOpen] = useState(false)
   const [extActiveIdx, setExtActiveIdx] = useState(0)
+  const [activePickerItemId, setActivePickerItemId] = useState<string | null>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [listViewportH, setListViewportH] = useState(520)
   const extComboRef = useRef<HTMLDivElement>(null)
   const extInputRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  const scrollRafRef = useRef<number | null>(null)
+
+  const satellitesByMain = useMemo(() => {
+    const map = new Map<string, Target[]>()
+    for (const star of mainStars) {
+      map.set(star.id, getSatellitesForMain(allTargets, star.id))
+    }
+    return map
+  }, [allTargets, mainStars])
 
   const allUnassigned = useMemo(() => filterStagingItems(items, 'all'), [items])
   const filtered = useMemo(
@@ -126,6 +143,52 @@ export function StagingBay({
       setExtMenuOpen(false)
     }
   }, [filter])
+
+  useEffect(() => {
+    setScrollTop(0)
+    if (listRef.current) {
+      listRef.current.scrollTop = 0
+    }
+  }, [filter, fileExtQuery, fileExtExact])
+
+  useEffect(() => {
+    const el = listRef.current
+    if (!el) return
+    const updateH = () => {
+      const h = el.clientHeight
+      if (h > 0) setListViewportH(prev => (Math.abs(prev - h) < 2 ? prev : h))
+    }
+    updateH()
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(updateH)
+      ro.observe(el)
+      return () => {
+        ro.disconnect()
+        if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
+      }
+    }
+    return () => {
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
+    }
+  }, [])
+
+  const virtualWin = useMemo(
+    () =>
+      computeVirtualWindow({
+        totalCount: filtered.length,
+        scrollTop,
+        viewportHeight: listViewportH,
+        rowHeight: STAGING_ROW_HEIGHT_PX,
+        overscanRows: 5,
+        threshold: STAGING_VIRTUAL_THRESHOLD,
+      }),
+    [filtered.length, scrollTop, listViewportH],
+  )
+
+  const visibleItems = useMemo(
+    () => (virtualWin.virtualized ? filtered.slice(virtualWin.startIndex, virtualWin.endIndex) : filtered),
+    [filtered, virtualWin.virtualized, virtualWin.startIndex, virtualWin.endIndex],
+  )
 
   useEffect(() => {
     if (!extMenuOpen) return
@@ -375,7 +438,20 @@ export function StagingBay({
       )}
 
       {/* Draggable Desktop Staging List */}
-      <div id="desktopList" className="staging-list custom-scroll">
+      <div
+        id="desktopList"
+        ref={listRef}
+        className="staging-list custom-scroll"
+        onScroll={e => {
+          if (filtered.length <= STAGING_VIRTUAL_THRESHOLD) return
+          const nextTop = e.currentTarget.scrollTop
+          if (scrollRafRef.current !== null) return
+          scrollRafRef.current = requestAnimationFrame(() => {
+            scrollRafRef.current = null
+            setScrollTop(nextTop)
+          })
+        }}
+      >
         {!hasData ? (
           <div className="staging-empty">
             <div>正在扫描桌面项目…</div>
@@ -393,115 +469,148 @@ export function StagingBay({
             </div>
           </div>
         ) : (
-          filtered.map(item => {
-            const category = resolveItemCategory(item)
-            const Icon =
-              category === 'folder'
-                ? Folder
-                : category === 'app' || category === 'other'
-                  ? ArrowUpRight
-                  : File
-            const iconClass =
-              category === 'folder'
-                ? 'folder'
-                : category === 'app' || category === 'other'
-                  ? 'shortcut'
-                  : 'file'
-            const isDragging = draggingItemId === item.id
-            const isMissing = Boolean(item.missing)
-
-            return (
+          <>
+            {virtualWin.topSpacerPx > 0 && (
               <div
-                key={item.id}
-                draggable={true}
-                data-staging-item-id={item.id}
-                data-item-category={category}
-                data-dragging={isDragging ? 'true' : 'false'}
-                title={`${item.name} — 按住左键拖到主星或卫星归类，双击启动`}
-                className={`staging-item-row${isDragging ? ' is-dragging' : ''}${isMissing ? ' is-missing' : ''}`}
-                onDragStart={e => {
-                  const sourceEl = e.target as HTMLElement | null
-                  if (sourceEl?.closest('.staging-item-controls')) {
-                    e.preventDefault()
-                    return
-                  }
-                  // WebView2 constraint: strictly use custom MIME & text/plain (never Files/text/uri-list)
-                  e.dataTransfer.effectAllowed = 'move'
-                  e.dataTransfer.setData(INTERNAL_DRAG_MIME, item.id)
-                  e.dataTransfer.setData('text/plain', item.id)
-                  try {
-                    e.dataTransfer.setDragImage?.(e.currentTarget, 24, 20)
-                  } catch {
-                    // Ignore synthetic DataTransfer environments without setDragImage
-                  }
-                  onDragStartItem(item.id)
-                }}
-                onDragEnd={() => onDragEndItem()}
-                onDoubleClick={() => onLaunchItem(item)}
-              >
-                <div className="staging-item-main">
-                  <div className={`staging-item-icon ${iconClass}`}>
-                    {item.iconUrl ? (
-                      <img src={item.iconUrl} alt="" draggable={false} />
-                    ) : isMissing ? (
-                      <AlertTriangle size={15} className="text-amber-300" />
-                    ) : (
-                      <Icon size={15} />
-                    )}
-                  </div>
-                  <div className="staging-item-text">
-                    <div className="staging-item-name truncate">{item.name}</div>
-                    <div className="staging-item-sub truncate">{stagingSubtitle(item)}</div>
-                  </div>
-                </div>
+                className="staging-virtual-spacer"
+                style={{ height: `${virtualWin.topSpacerPx}px` }}
+                aria-hidden="true"
+              />
+            )}
+            {visibleItems.map(item => {
+              const category = resolveItemCategory(item)
+              const Icon =
+                category === 'folder'
+                  ? Folder
+                  : category === 'app' || category === 'other'
+                    ? ArrowUpRight
+                    : File
+              const iconClass =
+                category === 'folder'
+                  ? 'folder'
+                  : category === 'app' || category === 'other'
+                    ? 'shortcut'
+                    : 'file'
+              const isDragging = draggingItemId === item.id
+              const isMissing = Boolean(item.missing)
+              const pickerExpanded = activePickerItemId === item.id
 
+              return (
                 <div
-                  className="staging-item-controls"
-                  draggable={false}
-                  onClick={e => e.stopPropagation()}
+                  key={item.id}
+                  draggable={true}
+                  data-staging-item-id={item.id}
+                  data-item-category={category}
+                  data-dragging={isDragging ? 'true' : 'false'}
+                  title={`${item.name} — 按住左键拖到主星或卫星归类，双击启动`}
+                  className={`staging-item-row${isDragging ? ' is-dragging' : ''}${isMissing ? ' is-missing' : ''}`}
                   onDragStart={e => {
-                    e.preventDefault()
-                    e.stopPropagation()
+                    const sourceEl = e.target as HTMLElement | null
+                    if (sourceEl?.closest('.staging-item-controls')) {
+                      e.preventDefault()
+                      return
+                    }
+                    // WebView2 constraint: strictly use custom MIME & text/plain (never Files/text/uri-list)
+                    e.dataTransfer.effectAllowed = 'move'
+                    e.dataTransfer.setData(INTERNAL_DRAG_MIME, item.id)
+                    e.dataTransfer.setData('text/plain', item.id)
+                    try {
+                      e.dataTransfer.setDragImage?.(e.currentTarget, 24, 20)
+                    } catch {
+                      // Ignore synthetic DataTransfer environments without setDragImage
+                    }
+                    onDragStartItem(item.id)
                   }}
+                  onDragEnd={() => onDragEndItem()}
+                  onDoubleClick={() => onLaunchItem(item)}
                 >
-                  {quickAssignTargetId && (
-                    <button
-                      type="button"
-                      className="quick-put"
-                      title={`快捷归入「${quickAssignLabel}」`}
-                      onClick={() => onQuickAssign(item.id, quickAssignTargetId)}
+                  <div className="staging-item-main">
+                    <div className={`staging-item-icon ${iconClass}`}>
+                      {item.iconUrl ? (
+                        <img
+                          src={item.iconUrl}
+                          alt=""
+                          width={20}
+                          height={20}
+                          loading="lazy"
+                          decoding="async"
+                          draggable={false}
+                        />
+                      ) : isMissing ? (
+                        <AlertTriangle size={15} className="text-amber-300" />
+                      ) : (
+                        <Icon size={15} />
+                      )}
+                    </div>
+                    <div className="staging-item-text">
+                      <div className="staging-item-name truncate">{item.name}</div>
+                      <div className="staging-item-sub truncate">{stagingSubtitle(item)}</div>
+                    </div>
+                  </div>
+
+                  <div
+                    className="staging-item-controls"
+                    draggable={false}
+                    onClick={e => e.stopPropagation()}
+                    onDragStart={e => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                    }}
+                  >
+                    {quickAssignTargetId && (
+                      <button
+                        type="button"
+                        className="quick-put"
+                        title={`快捷归入「${quickAssignLabel}」`}
+                        onClick={() => onQuickAssign(item.id, quickAssignTargetId)}
+                      >
+                        归入
+                      </button>
+                    )}
+                    <label
+                      className="staging-picker"
+                      title="选择任意星球或卫星归类"
+                      onMouseEnter={() => setActivePickerItemId(item.id)}
+                      onPointerDown={() => setActivePickerItemId(item.id)}
                     >
-                      归入
-                    </button>
-                  )}
-                  <label className="staging-picker" title="选择任意星球或卫星归类">
-                    <ChevronDown size={13} />
-                    <select
-                      aria-label={`归类 ${item.name}`}
-                      value=""
-                      onChange={e => {
-                        if (e.target.value) onQuickAssign(item.id, e.target.value)
-                      }}
-                    >
-                      <option value="">选择目标…</option>
-                      {mainStars.map(star => (
-                        <optgroup key={star.id} label={star.name}>
-                          <option value={star.id}>{star.name}（主星球）</option>
-                          {getSatellitesForMain(allTargets, star.id).map(sat => (
-                            <option key={sat.id} value={sat.id}>
-                              └ {sat.name}
-                            </option>
+                      <ChevronDown size={13} />
+                      <select
+                        aria-label={`归类 ${item.name}`}
+                        value=""
+                        onFocus={() => setActivePickerItemId(item.id)}
+                        onBlur={() => setActivePickerItemId(prev => (prev === item.id ? null : prev))}
+                        onChange={e => {
+                          if (e.target.value) onQuickAssign(item.id, e.target.value)
+                        }}
+                      >
+                        <option value="">选择目标…</option>
+                        {pickerExpanded &&
+                          mainStars.map(star => (
+                            <optgroup key={star.id} label={star.name}>
+                              <option value={star.id}>{star.name}（主星球）</option>
+                              {(satellitesByMain.get(star.id) ?? []).map(sat => (
+                                <option key={sat.id} value={sat.id}>
+                                  └ {sat.name}
+                                </option>
+                              ))}
+                            </optgroup>
                           ))}
-                        </optgroup>
-                      ))}
-                    </select>
-                  </label>
+                      </select>
+                    </label>
+                  </div>
                 </div>
-              </div>
-            )
-          })
+              )
+            })}
+            {virtualWin.bottomSpacerPx > 0 && (
+              <div
+                className="staging-virtual-spacer"
+                style={{ height: `${virtualWin.bottomSpacerPx}px` }}
+                aria-hidden="true"
+              />
+            )}
+          </>
         )}
       </div>
     </aside>
   )
-}
+})

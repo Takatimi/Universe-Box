@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { memo, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -34,7 +34,7 @@ type Props = {
   onCancel: () => void
 }
 
-export function SettingsPanel({
+export const SettingsPanel = memo(function SettingsPanel({
   state,
   isDirty,
   demo,
@@ -586,4 +586,4 @@ export function SettingsPanel({
       </div>
     </div>
   )
-}
+})

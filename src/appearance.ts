@@ -440,8 +440,15 @@ export type ResolvedAppearance = {
   cssVars: Record<string, string>
 }
 
+const resolvedAppearanceCache = new Map<string, ResolvedAppearance>()
+const MAX_APPEARANCE_CACHE = 32
+
 export function resolveAppearance(appearance: AppearanceSettings): ResolvedAppearance {
   const normalized = normalizeAppearance(appearance)
+  const cacheKey = `${normalized.theme}|${normalized.accent ?? ''}`
+  const cached = resolvedAppearanceCache.get(cacheKey)
+  if (cached) return cached
+
   const preset = getThemePreset(normalized.theme)
   const isDefaultDeepSpace = normalized.theme === 'deep_space' && normalized.accent === null
   const effectiveAccent = normalized.accent ?? preset.defaultAccent
@@ -501,7 +508,7 @@ export function resolveAppearance(appearance: AppearanceSettings): ResolvedAppea
     '--ub-modal-bg': preset.modalBg,
   }
 
-  return {
+  const resolved: ResolvedAppearance = {
     preset,
     isDefaultDeepSpace,
     effectiveAccent,
@@ -517,6 +524,13 @@ export function resolveAppearance(appearance: AppearanceSettings): ResolvedAppea
     ringPalette,
     cssVars,
   }
+
+  if (resolvedAppearanceCache.size >= MAX_APPEARANCE_CACHE) {
+    const oldestKey = resolvedAppearanceCache.keys().next().value
+    if (oldestKey !== undefined) resolvedAppearanceCache.delete(oldestKey)
+  }
+  resolvedAppearanceCache.set(cacheKey, resolved)
+  return resolved
 }
 
 export type SettingsApiAdapter = {
@@ -620,32 +634,41 @@ export function createSettingsController(
     return snapshot
   }
 
+  let inFlightLoad: Promise<boolean> | null = null
+
   async function load(silentNotReady = false): Promise<boolean> {
     if (!api.getSettings) return false
-    try {
-      await syncFromBackend(true)
-      emit({
-        ...state,
-        autostartError: null,
-        appearanceError: null,
-      })
-      return true
-    } catch (err) {
-      const code =
-        err && typeof err === 'object' && 'code' in err
-          ? String((err as { code?: unknown }).code)
-          : ''
-      if (silentNotReady && (code === 'NOT_READY' || code === 'PYWEBVIEW_UNAVAILABLE')) {
+    if (inFlightLoad) return inFlightLoad
+    const run = (async () => {
+      try {
+        await syncFromBackend(true)
+        emit({
+          ...state,
+          autostartError: null,
+          appearanceError: null,
+        })
+        return true
+      } catch (err) {
+        const code =
+          err && typeof err === 'object' && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : ''
+        if (silentNotReady && (code === 'NOT_READY' || code === 'PYWEBVIEW_UNAVAILABLE')) {
+          return false
+        }
+        const msg = formatSettingsError(err, '读取设置失败，请稍后重试')
+        emit({
+          ...state,
+          autostartError: msg,
+          appearanceError: msg,
+        })
         return false
+      } finally {
+        inFlightLoad = null
       }
-      const msg = formatSettingsError(err, '读取设置失败，请稍后重试')
-      emit({
-        ...state,
-        autostartError: msg,
-        appearanceError: msg,
-      })
-      return false
-    }
+    })()
+    inFlightLoad = run
+    return run
   }
 
   function open(tab: 'general' | 'appearance' = 'general') {
