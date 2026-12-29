@@ -3,6 +3,9 @@ import { NativeAdapterError, normalizeNativeError } from './errors';
 import {
   NATIVE_COMMANDS,
   type AppearanceSettings,
+  type HideToTrayResult,
+  type HotkeySettingsPayload,
+  type HotkeySettingsState,
   type PickMode,
   type PinKind,
   type PyWebviewApi,
@@ -14,6 +17,7 @@ import {
 import {
   assertValidAppearance,
   assertValidAutostartEnabled,
+  assertValidHotkeySettingsPayload,
   assertValidItemId,
   assertValidNonEmptyTargetId,
   assertValidOrderedIds,
@@ -25,6 +29,8 @@ import {
   assertValidTargetPatch,
   assertValidTargetRole,
   unwrapEnvelope,
+  validateHideToTrayResult,
+  validateHotkeySettingsState,
   validateLaunchResult,
   validateSettingsSnapshot,
   validateWorkspace,
@@ -207,4 +213,25 @@ export async function resetAppearance(): Promise<SettingsSnapshot> {
   const command = NATIVE_COMMANDS.RESET_APPEARANCE;
   const data = await invokePyWebviewMethod(command);
   return validateSettingsSnapshot(data, command);
+}
+
+export async function getHotkeySettings(): Promise<HotkeySettingsState> {
+  const command = NATIVE_COMMANDS.GET_HOTKEY_SETTINGS;
+  const data = await invokePyWebviewMethod(command);
+  return validateHotkeySettingsState(data, command);
+}
+
+export async function setHotkeySettings(
+  payload: HotkeySettingsPayload,
+): Promise<HotkeySettingsState> {
+  const command = NATIVE_COMMANDS.SET_HOTKEY_SETTINGS;
+  const sanitized = assertValidHotkeySettingsPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateHotkeySettingsState(data, command);
+}
+
+export async function hideToTray(): Promise<HideToTrayResult> {
+  const command = NATIVE_COMMANDS.HIDE_TO_TRAY;
+  const data = await invokePyWebviewMethod(command);
+  return validateHideToTrayResult(data, command);
 }

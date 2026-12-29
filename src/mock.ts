@@ -3,6 +3,9 @@
   AppearanceTheme,
   AutostartStatus,
   DesktopItem,
+  HideToTrayResult,
+  HotkeySettingsPayload,
+  HotkeySettingsState,
   PickMode,
   PinKind,
   SettingsSnapshot,
@@ -11,6 +14,7 @@
   TargetRole,
   Workspace,
 } from './native/types'
+import { DEFAULT_HOTKEY_ACCELERATOR, normalizeAccelerator } from './hotkey.ts'
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/
 const THEME_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/
@@ -182,8 +186,22 @@ function createDefaultAutostart(): AutostartStatus {
   }
 }
 
+function createDefaultHotkey(): HotkeySettingsState {
+  return {
+    enabled: true,
+    accelerator: DEFAULT_HOTKEY_ACCELERATOR,
+    focus_search: true,
+    registered: true,
+    status: 'active',
+    error: null,
+    default_accelerator: DEFAULT_HOTKEY_ACCELERATOR,
+  }
+}
+
 let mockAppearance: AppearanceSettings = createDefaultAppearance()
 let mockAutostart: AutostartStatus = createDefaultAutostart()
+let mockHotkey: HotkeySettingsState = createDefaultHotkey()
+let mockConflictAccelerators = new Set<string>()
 
 function cloneSettings(): SettingsSnapshot {
   return {
@@ -234,10 +252,22 @@ export function resetMockWorkspace() {
 export function resetMockSettings() {
   mockAppearance = createDefaultAppearance()
   mockAutostart = createDefaultAutostart()
+  mockHotkey = createDefaultHotkey()
+  mockConflictAccelerators = new Set<string>()
 }
 
 export function configureMockAutostartForTest(patch: Partial<AutostartStatus>) {
   mockAutostart = { ...mockAutostart, ...patch }
+}
+
+export function configureMockHotkeyForTest(
+  patch: Partial<HotkeySettingsState>,
+  conflictAccelerators?: string[],
+) {
+  mockHotkey = { ...mockHotkey, ...patch }
+  if (conflictAccelerators !== undefined) {
+    mockConflictAccelerators = new Set(conflictAccelerators)
+  }
 }
 
 export async function getWorkspace(): Promise<Workspace> {
@@ -605,4 +635,47 @@ export async function saveAppearance(
 export async function resetAppearance(): Promise<SettingsSnapshot> {
   mockAppearance = createDefaultAppearance()
   return cloneSettings()
+}
+
+export async function getHotkeySettings(): Promise<HotkeySettingsState> {
+  return { ...mockHotkey }
+}
+
+export async function setHotkeySettings(
+  payload: HotkeySettingsPayload,
+): Promise<HotkeySettingsState> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw makeError('INVALID_ARGUMENT', '快捷键配置格式无效')
+  }
+  if (typeof payload.enabled !== 'boolean') {
+    throw makeError('INVALID_ARGUMENT', '启用开关必须为布尔值')
+  }
+  if (typeof payload.focus_search !== 'boolean') {
+    throw makeError('INVALID_ARGUMENT', '自动聚焦开关必须为布尔值')
+  }
+  const validation = normalizeAccelerator(payload.accelerator)
+  if (!validation.ok) {
+    throw makeError('INVALID_ARGUMENT', validation.message)
+  }
+  if (payload.enabled && mockConflictAccelerators.has(validation.accelerator)) {
+    return {
+      ...mockHotkey,
+      status: 'conflict',
+      error: `快捷键 ${validation.accelerator} 已被系统或其他软件占用，已保留原快捷键 ${mockHotkey.accelerator}`,
+    }
+  }
+  mockHotkey = {
+    enabled: payload.enabled,
+    accelerator: validation.accelerator,
+    focus_search: payload.focus_search,
+    registered: payload.enabled,
+    status: payload.enabled ? 'active' : 'disabled',
+    error: null,
+    default_accelerator: mockHotkey.default_accelerator,
+  }
+  return { ...mockHotkey }
+}
+
+export async function hideToTray(): Promise<HideToTrayResult> {
+  return { ok: true }
 }

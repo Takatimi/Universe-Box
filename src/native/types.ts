@@ -129,6 +129,32 @@ export type SettingsSnapshot = {
   autostart: AutostartStatus;
 };
 
+export type HotkeyStatus = 'active' | 'disabled' | 'conflict' | 'error';
+
+export type HotkeySettingsPayload = {
+  enabled: boolean;
+  accelerator: string;
+  focus_search: boolean;
+};
+
+export type HotkeySettingsState = {
+  enabled: boolean;
+  accelerator: string;
+  focus_search: boolean;
+  registered: boolean;
+  status: HotkeyStatus;
+  error: string | null;
+  default_accelerator: string;
+};
+
+export type HideToTrayResult = {
+  ok: boolean;
+};
+
+export type HotkeyShowEventDetail = {
+  focusSearch?: boolean;
+};
+
 export type PyWebviewApi = {
   get_workspace: () => Promise<unknown> | unknown;
   assign_item: (itemId: string, targetId: string | null) => Promise<unknown> | unknown;
@@ -155,6 +181,9 @@ export type PyWebviewApi = {
   set_autostart: (enabled: boolean) => Promise<unknown> | unknown;
   save_appearance: (appearance: AppearanceSettings) => Promise<unknown> | unknown;
   reset_appearance: () => Promise<unknown> | unknown;
+  get_hotkey_settings: () => Promise<unknown> | unknown;
+  set_hotkey_settings: (payload: HotkeySettingsPayload) => Promise<unknown> | unknown;
+  hide_to_tray: () => Promise<unknown> | unknown;
 };
 
 export type PyWebviewNamespace = {
@@ -177,11 +206,15 @@ export const NATIVE_COMMANDS = {
   SET_AUTOSTART: 'set_autostart',
   SAVE_APPEARANCE: 'save_appearance',
   RESET_APPEARANCE: 'reset_appearance',
+  GET_HOTKEY_SETTINGS: 'get_hotkey_settings',
+  SET_HOTKEY_SETTINGS: 'set_hotkey_settings',
+  HIDE_TO_TRAY: 'hide_to_tray',
 } as const;
 
 export const NATIVE_EVENTS = {
   DESKTOP_CHANGED: 'desktop-changed',
   WINDOW_VISIBILITY_CHANGED: 'window-visibility-changed',
+  HOTKEY_SHOW: 'ub:hotkey-show',
 } as const;
 
 export const PYWEBVIEW_READY_EVENT = 'pywebviewready' as const;

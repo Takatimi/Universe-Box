@@ -16,6 +16,8 @@ import { searchWorkspace, type MatchType, type WorkspaceSearchHit } from './piny
 
 type Props = {
   inputRef: RefObject<HTMLInputElement | null>
+  query?: string
+  onQueryChange?: (next: string) => void
   activeMain: Target | undefined
   workspace: Workspace | undefined
   onEditPlanet: () => void
@@ -34,6 +36,8 @@ const MATCH_LABEL: Record<MatchType, string> = {
 
 export const TelemetrySearchBar = memo(function TelemetrySearchBar({
   inputRef,
+  query: controlledQuery,
+  onQueryChange,
   activeMain,
   workspace,
   onEditPlanet,
@@ -42,7 +46,15 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
   onLocateItem,
   onRemoveExternal,
 }: Props) {
-  const [query, setQuery] = useState('')
+  const [internalQuery, setInternalQuery] = useState('')
+  const query = controlledQuery !== undefined ? controlledQuery : internalQuery
+  const setQuery = (next: string) => {
+    if (onQueryChange) {
+      onQueryChange(next)
+    } else {
+      setInternalQuery(next)
+    }
+  }
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
   const wrapRef = useRef<HTMLDivElement>(null)
@@ -64,6 +76,9 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
 
   useEffect(() => {
     setActiveIndex(0)
+    if (!query) {
+      setDropdownOpen(false)
+    }
   }, [query])
 
   useEffect(() => {
@@ -138,12 +153,7 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
               setDropdownOpen(true)
             }}
             onKeyDown={e => {
-              if (e.key === 'Escape') {
-                e.preventDefault()
-                setQuery('')
-                setDropdownOpen(false)
-                inputRef.current?.blur()
-              } else if (e.key === 'ArrowDown' && searchResult.hits.length > 0) {
+              if (e.key === 'ArrowDown' && searchResult.hits.length > 0) {
                 e.preventDefault()
                 setDropdownOpen(true)
                 setActiveIndex(i => (i + 1) % searchResult.hits.length)
