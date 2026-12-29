@@ -1,5 +1,7 @@
 import json
 
+from .tray import invoke_ui, set_webview_memory_level
+
 
 def restrict_navigation(core, url):
     def navigate(sender, args):
@@ -150,19 +152,97 @@ def _same_clr_object(a, b):
         return False
 
 
-def secure_window(form, url, icon_path, trusted=None, drop_store=None, loaded_ready=None):
+def _attach_minimize_memory_hook(form, control, on_visibility_change=None):
+    """Lower WebView2 memory target when minimized and detach listeners on FormClosed."""
+    if getattr(form, "_ub_minimize_hook_installed", False) is True:
+        return
+    if not hasattr(form, "Resize"):
+        return
+
+    last_minimized = [None]
+
+    def on_resize(sender, args):
+        is_min = str(getattr(form, "WindowState", "")) == "Minimized"
+        if is_min == last_minimized[0]:
+            return
+        last_minimized[0] = is_min
+        core = getattr(control, "CoreWebView2", None)
+        if is_min:
+            set_webview_memory_level(core, low=True)
+            if callable(on_visibility_change):
+                try:
+                    on_visibility_change(False)
+                except Exception:
+                    pass
+        elif getattr(form, "Visible", True) is not False:
+            set_webview_memory_level(core, low=False)
+            if callable(on_visibility_change):
+                try:
+                    on_visibility_change(True)
+                except Exception:
+                    pass
+
+    def on_closed(sender, args):
+        try:
+            form.Resize -= on_resize
+        except Exception:
+            pass
+        try:
+            form.FormClosed -= on_closed
+        except Exception:
+            pass
+        try:
+            form._ub_minimize_hook_installed = False
+        except Exception:
+            pass
+
+    try:
+        form.Resize += on_resize
+    except Exception:
+        return
+    try:
+        form.FormClosed += on_closed
+    except Exception:
+        pass
+    try:
+        form._ub_minimize_hook_installed = True
+    except Exception:
+        pass
+
+
+def secure_window(
+    form,
+    url,
+    icon_path,
+    trusted=None,
+    drop_store=None,
+    loaded_ready=None,
+    on_visibility_change=None,
+):
     # WinForms controls and WebView2 event registration require the UI thread.
-    from System import Action
     from System.Drawing import Icon
 
     def install():
-        form.Icon = Icon(str(icon_path))
+        old_icon = getattr(form, "Icon", None)
+        new_icon = Icon(str(icon_path))
+        form.Icon = new_icon
+        if (
+            old_icon is not None
+            and old_icon is not new_icon
+            and type(old_icon) is type(new_icon)
+            and callable(getattr(old_icon, "Dispose", None))
+        ):
+            try:
+                old_icon.Dispose()
+            except Exception:
+                pass
         controls = list(form.Controls)
         while controls:
             control = controls.pop()
             if hasattr(control, "CoreWebView2"):
                 control.AllowExternalDrop = True
                 restrict_navigation(control.CoreWebView2, url)
+                _attach_minimize_memory_hook(form, control, on_visibility_change=on_visibility_change)
                 if trusted is not None and drop_store is not None:
                     browser = getattr(form, "browser", None)
                     browser_webview = getattr(browser, "webview", None)
@@ -193,4 +273,4 @@ def secure_window(form, url, icon_path, trusted=None, drop_store=None, loaded_re
             controls.extend(control.Controls)
         raise RuntimeError("WebView2 control unavailable")
 
-    form.Invoke(Action(install))
+    invoke_ui(form, install)

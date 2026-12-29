@@ -1,9 +1,11 @@
 ﻿"""Windows-only adapters. Load native dependencies only on host startup."""
 import base64
+import collections
 import configparser
 import io
 import re
 import stat
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -14,6 +16,9 @@ from .service import Failure
 LNK_MAGIC = b"\x4c\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
 AUMID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}![A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PKEY_APPUSERMODEL_ID = ("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}", 5)
+MAX_SHELL_ICON_ENTRIES = 128
+MAX_SHELL_ICON_BYTES = 2 * 1024 * 1024
+_UNCACHED_ICON_SUFFIXES = frozenset({".ico", ".cur"})
 
 
 def check_lnk_header(path):
@@ -137,7 +142,57 @@ def com():
         pythoncom.CoUninitialize()
 
 
+class _ShellIconCache:
+    """Thread-safe bounded LRU cache keyed by Windows system image list iIcon."""
+
+    def __init__(self, max_entries=MAX_SHELL_ICON_ENTRIES, max_bytes=MAX_SHELL_ICON_BYTES):
+        self.max_entries = max(1, int(max_entries))
+        self.max_bytes = max(1, int(max_bytes))
+        self._lock = threading.Lock()
+        self._entries = collections.OrderedDict()
+        self._total_bytes = 0
+
+    def __len__(self):
+        with self._lock:
+            return len(self._entries)
+
+    @property
+    def total_bytes(self):
+        with self._lock:
+            return self._total_bytes
+
+    def get(self, icon_index):
+        with self._lock:
+            value = self._entries.get(icon_index)
+            if value is None:
+                return None
+            self._entries.move_to_end(icon_index)
+            return value
+
+    def put(self, icon_index, data_url):
+        if not isinstance(data_url, str):
+            return
+        size = len(data_url)
+        if size > self.max_bytes:
+            return
+        with self._lock:
+            old = self._entries.pop(icon_index, None)
+            if old is not None:
+                self._total_bytes -= len(old)
+            while self._entries and (
+                len(self._entries) >= self.max_entries
+                or self._total_bytes + size > self.max_bytes
+            ):
+                _, evicted = self._entries.popitem(last=False)
+                self._total_bytes -= len(evicted)
+            self._entries[icon_index] = data_url
+            self._total_bytes += size
+
+
 class WindowsShell:
+    def __init__(self, icon_cache_entries=MAX_SHELL_ICON_ENTRIES, icon_cache_bytes=MAX_SHELL_ICON_BYTES):
+        self._icon_cache = _ShellIconCache(max_entries=icon_cache_entries, max_bytes=icon_cache_bytes)
+
     def roots(self):
         from win32com.shell import shell, shellcon
         with com():
@@ -185,17 +240,27 @@ class WindowsShell:
     def icon(self, path):
         import win32gui
         from win32com.shell import shell, shellcon
+        suffix = Path(path).suffix.lower()
+        cacheable_suffix = suffix not in _UNCACHED_ICON_SUFFIXES
         with com():
             result, info = shell.SHGetFileInfo(str(path), 0,
                 shellcon.SHGFI_ICON | shellcon.SHGFI_LARGEICON)
             if not result or not info[0]:
                 return None
             handle = info[0]
+            icon_index = info[1] if len(info) > 1 else 0
             try:
+                if cacheable_suffix and isinstance(icon_index, int) and icon_index > 0:
+                    cached = self._icon_cache.get(icon_index)
+                    if cached is not None:
+                        return cached
                 image = render(handle)
                 buf = io.BytesIO()
                 image.save(buf, "PNG")
-                return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+                data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+                if cacheable_suffix and isinstance(icon_index, int) and icon_index > 0:
+                    self._icon_cache.put(icon_index, data_url)
+                return data_url
             finally:
                 win32gui.DestroyIcon(handle)
 

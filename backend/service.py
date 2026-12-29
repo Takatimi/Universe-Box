@@ -32,6 +32,8 @@ CATEGORIES = frozenset({"app", "file", "folder", "other"})
 DROP_TTL_SECONDS = 3.0
 MAX_PENDING_DROPS = 8
 MAX_CONSUMED_NONCES = 1024
+MAX_ICON_CACHE_ENTRIES = 256
+MAX_ICON_CACHE_BYTES = 4 * 1024 * 1024
 PATCH_KEYS = frozenset({"name", "parentId", "order", "orbitIndex", "orbitRadius", "orbitSpeed", "planetTheme"})
 
 MESSAGES = dict(
@@ -435,8 +437,72 @@ def _check_regular_not_reparse(path):
         raise Failure("IO_ERROR")
 
 
+class IconCache:
+    """Bounded LRU cache for item icon data URLs keyed by (item_id, stamp)."""
+
+    def __init__(self, max_entries=MAX_ICON_CACHE_ENTRIES, max_bytes=MAX_ICON_CACHE_BYTES):
+        self.max_entries = max(1, int(max_entries))
+        self.max_bytes = max(1, int(max_bytes))
+        self._entries = collections.OrderedDict()
+        self._total_bytes = 0
+
+    @staticmethod
+    def _size_of(value):
+        return len(value) if isinstance(value, str) else 0
+
+    def __len__(self):
+        return len(self._entries)
+
+    @property
+    def total_bytes(self):
+        return self._total_bytes
+
+    def get(self, key, stamp):
+        hit = self._entries.get(key)
+        if hit is None:
+            return False, None
+        cached_stamp, icon = hit
+        if cached_stamp != stamp:
+            self._remove(key)
+            return False, None
+        self._entries.move_to_end(key)
+        return True, icon
+
+    def _remove(self, key):
+        removed = self._entries.pop(key, None)
+        if removed is not None:
+            self._total_bytes -= self._size_of(removed[1])
+
+    def put(self, key, stamp, icon):
+        size = self._size_of(icon)
+        self._remove(key)
+        if size > self.max_bytes:
+            return
+        while self._entries and (
+            len(self._entries) >= self.max_entries
+            or self._total_bytes + size > self.max_bytes
+        ):
+            _, (_, evicted_icon) = self._entries.popitem(last=False)
+            self._total_bytes -= self._size_of(evicted_icon)
+        self._entries[key] = (stamp, icon)
+        self._total_bytes += size
+
+    def prune(self, active_keys):
+        stale = [k for k in self._entries if k not in active_keys]
+        for k in stale:
+            self._remove(k)
+
+
 class Desktop:
-    def __init__(self, shell, data, picker=None, drop_store=None):
+    def __init__(
+        self,
+        shell,
+        data,
+        picker=None,
+        drop_store=None,
+        icon_cache_entries=MAX_ICON_CACHE_ENTRIES,
+        icon_cache_bytes=MAX_ICON_CACHE_BYTES,
+    ):
         self.shell = shell
         self.data_dir = Path(data)
         self.file = self.data_dir / "workspace.json"
@@ -445,6 +511,7 @@ class Desktop:
         self.drop_store = drop_store
         self.index = None
         self.cache = ScanIndex(self.data_dir)
+        self._icon_cache = IconCache(max_entries=icon_cache_entries, max_bytes=icon_cache_bytes)
         self.lock = threading.RLock()
 
     def _validate_state(self, obj):
@@ -642,7 +709,8 @@ class Desktop:
         with self.lock:
             self.cache.invalidate(event)
 
-    def _describe(self, cached, source, path_id, path, stamp, probes):
+    def _describe(self, cached, source, path_id, path, stamp, probes, *, key=None):
+        cache_key = path_id if key is None else key
         dependencies = []
 
         def probe(local):
@@ -658,6 +726,10 @@ class Desktop:
             if link:
                 classification = ("shortcut", *_evaluate_lnk_meta(link, probe))
             if tuple(dependencies) == cached.dependencies and classification == cached.classification:
+                token = (stamp, cached.dependencies)
+                hit, _ = self._icon_cache.get(cache_key, token)
+                if not hit:
+                    self._icon_cache.put(cache_key, token, cached.icon)
                 return cached, *classification
         else:
             try:
@@ -668,12 +740,18 @@ class Desktop:
                 kind, category, ext, missing, link = "shortcut", "file", None, True, None
                 retry = True
             classification = kind, category, ext, missing
-        try:
-            icon = self.shell.icon(path)
-        except Exception:
-            icon, retry = None, True
+        dep_tuple = tuple(dependencies)
+        token = (stamp, dep_tuple)
+        hit, icon = (False, None) if (retry or (cached and cached.retry)) else self._icon_cache.get(cache_key, token)
+        if not hit:
+            try:
+                icon = self.shell.icon(path)
+            except Exception:
+                icon, retry = None, True
+            else:
+                self._icon_cache.put(cache_key, token, icon)
         record = Record(source, path_id, path.name, stamp, icon, link, classification,
-                        tuple(dependencies), retry)
+                        dep_tuple, retry)
         return record, *classification
 
     def scan(self, *, prepared=None):
@@ -723,7 +801,7 @@ class Desktop:
                 key = ids[path_id]
                 source = live[path_id][0]
                 record, kind, category, target_ext, missing = self._describe(
-                    cached.get(key), source, path_id, path, stamp, probes)
+                    cached.get(key), source, path_id, path, stamp, probes, key=key)
                 records[key] = record
                 entries[key] = source, path, stamp, path_id
                 item = dict(id=key, name=path.name, source=source, kind=kind,
@@ -761,7 +839,7 @@ class Desktop:
                     continue
 
                 record, kind, category, target_ext, lnk_missing = self._describe(
-                    (prepared or {}).get(key, cached.get(key)), "external", key, epath, stamp, probes)
+                    (prepared or {}).get(key, cached.get(key)), "external", key, epath, stamp, probes, key=key)
                 records[key] = record
                 icon = record.icon
                 entries[key] = ("external", epath, stamp, key)
@@ -785,6 +863,7 @@ class Desktop:
                 self._save(state, entries, complete=complete)
             self.cache.publish(records)
             self.index = entries
+            self._icon_cache.prune(entries)
             items.sort(
                 key=lambda i: (
                     not i["pinned"],

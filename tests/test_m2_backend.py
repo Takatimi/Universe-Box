@@ -645,16 +645,18 @@ class M2BackendTests(unittest.TestCase):
             self.assertEqual(len(created_icons), 1)
             self.assertTrue(created_icons[0].Visible)
 
-            # Clicking X cancels close and hides to tray
+            # Clicking X cancels close and hides to tray without toggling ShowInTaskbar (avoids HWND recreation)
             closing = SimpleNamespace(Cancel=False)
             form.FormClosing.handlers[0](None, closing)
             self.assertTrue(closing.Cancel)
-            self.assertFalse(form.ShowInTaskbar)
+            self.assertTrue(form.ShowInTaskbar)
+            self.assertTrue(tray.is_hidden)
             form.Hide.assert_called_once()
 
             # Double-clicking tray restores window and normalizes minimized state
             created_icons[0].DoubleClick.handlers[0](None, None)
             self.assertTrue(form.ShowInTaskbar)
+            self.assertFalse(tray.is_hidden)
             self.assertEqual(form.WindowState, "Normal")
             form.Show.assert_called_once()
             form.Activate.assert_called_once()

@@ -41,19 +41,53 @@ def set_caption(hwnd, active, high_contrast):
 
 def install_caption(form):
     """Called synchronously on the WinForms thread before the first Show."""
+    if getattr(form, "_ub_caption_installed", False) is True:
+        return
     from System.Windows.Forms import SystemInformation
 
     def refresh(active):
         if form.IsHandleCreated:
             set_caption(form.Handle.ToInt64(), active, SystemInformation.HighContrast)
 
+    def on_activated(sender, event):
+        refresh(True)
+
+    def on_deactivate(sender, event):
+        refresh(False)
+
     def repaint(sender, event):
         refresh(form.ContainsFocus)
 
-    form.Activated += lambda sender, event: refresh(True)
-    form.Deactivate += lambda sender, event: refresh(False)
-    form.HandleCreated += repaint  # ShowInTaskbar changes during tray hide/restore.
+    def on_closed(sender, event):
+        for attr, handler in (
+            ("Activated", on_activated),
+            ("Deactivate", on_deactivate),
+            ("HandleCreated", repaint),
+            ("SystemColorsChanged", repaint),
+            ("FormClosed", on_closed),
+        ):
+            try:
+                event_slot = getattr(form, attr)
+                event_slot -= handler
+            except Exception:
+                pass
+        try:
+            form._ub_caption_installed = False
+        except Exception:
+            pass
+
+    form.Activated += on_activated
+    form.Deactivate += on_deactivate
+    form.HandleCreated += repaint
     form.SystemColorsChanged += repaint
+    try:
+        form.FormClosed += on_closed
+    except Exception:
+        pass
+    try:
+        form._ub_caption_installed = True
+    except Exception:
+        pass
     refresh(form.ContainsFocus)
 
 
