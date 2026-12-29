@@ -1,0 +1,51 @@
+# Changelog
+
+All notable changes to **Universe Box** are documented in this file.
+
+## [0.1.0] - 2026-12-29
+
+Universe Box 首个集成候选版本，整合 M1 桌面安全基线、M2 多星系全景工作台、设置与外观无障碍增强，以及独立 QA 签收的三线优化（增量扫描与 `QA-9D-01` 修复、前端轻量化、后端宿主轻量化）。
+
+### Added
+
+- **星系化桌面与多主星工作台（M1 → M2）**
+  - 双桌面（用户桌面 + 公共桌面）只读扫描、稳定 SHA-256 身份与同名隔离、桌面项归类/退回/一键整理与回退栈、原生安全启动。
+  - 多主星球树形模型（`Workspace v2` 原子持久化与 M1 `assignments.json` 无损迁移备份）、自定义卫星星球（名称/排序/轨道参数/主题色）、条目与目标置顶排序。
+  - 外部引用管理：通过原生系统文件/文件夹选择器（`pick_external_items`）及单事件原子外部拖放（`ub-external-drop`）添加桌面外项目；失联项可见保留与路径恢复自动复原；移除外部引用零磁盘修改。
+  - 右侧待整理舱四类筛选（应用 / 文件 / 文件夹 / 其他）与扩展名筛选；纯前端离线拼音全拼 / 首字母 / 多音字 / 模糊搜索（`Ctrl+K`）。
+  - 系统托盘（WinForms `NotifyIcon`）最小化/隐藏驻留与单实例唤起、UWP `AUMID` 快捷方式安全校验。
+- **紧凑设置面板与原生 Windows 观感（`ade8a92`, `87f3637`, `17159ce`, `2e0ed18`）**
+  - 常规页：per-user Windows 登录自启动开关，支持已有同名快捷方式冲突保护与 `StartupApproved` 只读状态提示。
+  - 外观页：多套预设主题、自定义强调色与实时预览、柔和动效开关、原生 Windows 标题栏着色。
+  - 自动强调色亮度校准，确保深色与半透明控件的合成对比度达到 WCAG AA（≥ 4.5:1），并细化自动提亮提示文案（`2e0ed18`）。
+- **增量桌面扫描与持久化身份（`e403a52`, `9d73c9c`）**
+  - 新增 `backend/scan_index.py`，以 `%LOCALAPPDATA%\Universe Box\cache\desktop-v1.json` 持久化分类、快捷方式解析结果、依赖指纹与图标（带 SHA-256 完整性校验、64 MiB 限额与损坏自愈重建）。
+  - 同进程复用目录列表、局部依赖失效仅重提取受影响项图标（`.lnk` 目标、显式图标文件、文件夹 `desktop.ini`）；在 `workspace.json` 的 `desktopBindings` 中持久化物理文件身份，支持改名保归类与隔离硬链接歧义。
+  - 新增离线增量扫描文档与多进程实测基线 [docs/INCREMENTAL_SCAN.md](docs/INCREMENTAL_SCAN.md)（双桌面 26 项真实快捷方式与文件夹实测：首启 `581.7 ms` → 无变化重开 `152.4 ms` / 0 图标重提取 → 同进程再读 `1.6–2.2 ms`）。
+- **前端轻量化（`0c1808f`, `a864e9f`）**
+  - 新增 `src/motionScheduler.ts`：双可见性（宿主窗口 + `document.visibilityState`）停动门禁（不可见/暂停时 0 `rAF`、0 定时器）、可见空闲自动降频、交互即时唤醒、恢复首帧零跳变。
+  - Canvas 星场高 DPI 封顶（`1.5x`）与环形粒子三角常量预计算；`resolveAppearance` 结果缓存；`src/main.tsx` 稳定化热回调减少子组件无关重渲染。
+  - 新增 `src/virtualList.ts`：超过 80 项自动启用虚拟滚动窗口（单列与 3 列网格），常规规模（≤ 80 项）保持零虚拟化开销。
+- **后端宿主轻量化（`ba0a4cf`）**
+  - `backend/__main__.py` 改为事件驱动自适应 `pump` 休眠（`_WakeEvent` + `_next_wait_seconds`），减少空闲与隐藏态唤醒频率。
+  - `backend/tray.py` 与 `backend/navigation.py` 在隐藏至托盘或最小化时将 WebView2 切换为 `MemoryUsageTargetLevel.Low` 并隐藏原生视图，恢复可见后即时还原；清理旧图标对象、WinForms 跨线程 `WaitHandle` 与窗口关闭事件解绑。
+  - `backend/service.py` 与 `backend/windows.py` 引入有界 LRU 图标缓存（`IconCache` 256 项 / 4 MiB、`_ShellIconCache`）与失效键自动裁剪，完善 `DestroyIcon` 句柄回收。
+
+### Fixed
+
+- **请求合并与防重入（`3f67437`）**：合并突发 `desktop-changed` 回调与手动刷新为单次尾随读取，去重并发启动阶段 `get_settings` 请求，同时保留可见性恢复 0 额外扫描。
+- **未绑定旧键路径复用碰撞（`QA-9D-01`, `2f158be`）**：首次完整扫描（用户与公共桌面根均无错误）确认原路径缺席的未绑定旧键持久化为 `desktopBindings[key] = null`，彻底阻断后续同路径新建文件复用旧键并误承接历史归类或置顶；单根异常时保守不标记缺席。
+- **虚拟列表焦点行卸载滚动跳动（`a864e9f`）**：为虚拟滚动容器引入固定跑道与 `overflow-anchor: none`，消除长列表滚出焦点行时的位置跳动。
+- **安全与稳定性历史修复（M1–M2 累计）**：
+  - `BUG-M2-QA-01`（`74147a5`）：损坏的持久化目标字段统一映射为脱敏 `IO_ERROR` 并保留原文件字节。
+  - `BUG-M2-QA-02` / `BUG-M2-QA-03`（`c78dd4f`）：修复窄视口布局裁剪与悬停时星场闪烁。
+  - `BUG-M2-QA-04`（`9d6002c`）：收窄 dragover/drop 捕获守卫至外部文件与 URI，避免拦截内部拖拽。
+  - 外部拖放安全加固（`1721637`, `e383d0b`, `46ca20e`）：退役旧 `FilesDropped` / `arm_external_drop` 协议，强制单事件原子 `ub-external-drop` 与有界 nonce 防重放，使用 CLR 等价性可靠解绑 `WebMessageReceived`。
+  - M1 回归修复（`05e0dca`, `097b6c7`, `287386e`, `4df2961`）：支持 GBK/ANSI `.url` 安全解码、`pump_once` 异常隔离、单侧桌面根故障隔离、收敛 `--only-binary` 依赖策略。
+- **代码卫生清理**：移除 `backend/bridge.py` 中 `Debounce.remaining` 的无害重复定义。
+
+### Verification Summary (`v0.1.0` Offline Release Candidate)
+
+- 严格离线集成基线：`2e0ed18` + `2f158be`（含 `3f67437`/`e403a52`/`9d73c9c`）+ `a864e9f`（含 `0c1808f`）+ `ba0a4cf`（已显式复核不含 `b11aaa5` 未签收改动）。
+- 版本统一：`package.json`、`src/main.tsx`、`backend/__init__.py` 统一为 `0.1.0`。
+- 全套离线自动化验证覆盖 TypeScript 类型检查、两次连续离线生产构建与 `preview/preview.html` 字节一致性比对、前端全套 Node 单元测试与后端全套 Python `unittest`。

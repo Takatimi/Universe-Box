@@ -1,0 +1,93 @@
+# Universe Box (`v0.1.0`)
+
+Windows 轻量低耗星系化桌面与文件启动器。以“主星球 + 卫星轨道 + 右侧待整理舱”的深空交互视角统一整理双桌面（用户桌面 + 公共桌面）与外部常用文件/应用，**全程只读不改动磁盘源文件**，所有归类、置顶与自定义外观均独立原子落盘于本机应用数据目录。
+
+---
+
+## `v0.1.0` 核心功能亮点
+
+- **多星系轨道整理**：支持多主星球切换、自定义卫星星球（名称、排序、轨道层级/半径/转速、星球主题配色）、一键整理与回退栈，以及跨目标拖拽归类与退回待整理。
+- **双桌面 + 外部引用安全启动**：
+  - 自动聚合 Windows 用户桌面与公共桌面条目，严格隔离同名项；支持应用 / 文件 / 文件夹 / 其他四类与扩展名精准筛选；
+  - 支持通过原生系统文件/文件夹选择器或外部 OLE 拖放（原子单事件 `ub-external-drop` 协议，防重放与 UNC/重解析点拦截）登记桌面外项目；
+  - 严格校验 `.lnk` 头部与 1 跳只读目标、UWP `AUMID`、GBK/UTF-8 `.url` 协议白名单，失联项保留可见并在恢复后自动复原，移除外部引用绝不删除磁盘原件。
+- **离线全拼 / 首字母 / 模糊搜索（`Ctrl+K`）**：纯前端离线拼音索引（支持多音字、中英混合与置顶优先排序），无需联网或外部服务。
+- **系统托盘与单实例唤起**：基于 WinForms `NotifyIcon` 常驻系统托盘，重复启动直接唤起既有实例窗口；支持设置面板内一键开启/关闭 per-user Windows 登录自启动（具备同名冲突保护与只读审批状态感知）。
+- **外观主题实时预览与无障碍对比度**：内置深空 / 极光青等多套主题与自定义强调色，实时预览未保存状态，自动保障深色与半透明控件 ≥ 4.5:1 WCAG AA 可读对比度，并支持原生 Windows 标题栏深色配色。
+
+---
+
+## 轻量化与增量扫描优化成果
+
+- **增量桌面扫描与持久化身份（`backend/scan_index.py`）**：
+  - 同进程复用目录快照，按文件物理身份（卷/文件号/创建时间/类型）稳定追踪改名与归类保护；仅对变更条目与局部依赖（`.lnk` 目标/显式图标、文件夹 `desktop.ini`）重提取元数据与图标，缓存落盘至 `%LOCALAPPDATA%\Universe Box\cache\desktop-v1.json`（带整体 SHA-256 校验与 64 MiB 上限）。
+  - 隔离环境实测（Windows / Python 3.12.8，双根 26 项真实快捷方式与文件夹）：首次冷启扫描约 `581.7 ms`，无变化重启扫描降至 `152.4 ms`（0 次图标重提取），同进程重复读取仅 `1.6–2.2 ms`（详见 [docs/INCREMENTAL_SCAN.md](docs/INCREMENTAL_SCAN.md)）。
+  - 修复历史未绑定旧键在首次完整扫描确认缺席后的路径复用碰撞（`QA-9D-01`），持久化标记为 `null` 以防止后续新建同名文件误承接旧归类。
+- **前端渲染与交互轻量化**：
+  - 引入统一 `motionScheduler`：支持宿主窗口与 `document.visibilityState` 双可见性门禁（隐藏/最小化/失焦或暂停时 `0` 个活跃 `rAF` 与定时器）、可见空闲自动降频与交互即时唤醒；
+  - Canvas 星场按 `MAX_STARFIELD_DPR = 1.5` 封顶并预计算三角常量；
+  - 列表/网格超阈值（> 80 项）启用虚拟滚动与固定跑道防跳动（`overflow-anchor: none`）；
+  - 合并突发 `desktop-changed` 与手动刷新排队，去重并发 `get_settings` 请求并缓存 `resolveAppearance`。
+- **后端宿主低耗与资源卫生**：
+  - 事件驱动自适应 `pump` 休眠（替代固定高频轮询）；
+  - 隐藏到托盘或最小化时主动降低 WebView2 内存占用层级（`MemoryUsageTargetLevel.Low`）并隐藏原生视图，恢复时即时还原；
+  - 规范释放 Win32 图标句柄（`DestroyIcon`）、WinForms 跨线程 `WaitHandle` 与窗口关闭事件解绑；
+  - 前后端图标缓存全部有界 LRU 化（`IconCache` / `_ShellIconCache`）并在扫描后自动裁剪失效键。
+
+---
+
+## 技术栈
+
+| 层级 | 组件 |
+|---|---|
+| 桌面宿主与系统桥接 | Python 3.12、`pywebview`（`edgechromium` / 系统 WebView2）、`pythonnet`、`pywin32`、`Pillow`、`watchdog` |
+| 前端界面与状态 | React 19、TypeScript 5.9、Vite 6、Tailwind CSS 4、Zustand 5、`lucide-react` |
+| 安全与通信模型 | 本地回环 `127.0.0.1` 静态服务、无脚本 `bootstrap.html` 导航守卫、严格白名单 `pywebview.api`、单事件原子拖放 `ub-external-drop` |
+
+---
+
+## 项目内隔离环境启动与离线构建
+
+本项目支持完全离线运行与构建，优先复用项目根目录内的 `.venv`（Python 3.12 x64）与 `node_modules`，无需在构建或测试阶段联网安装依赖。
+
+### 1. 环境准备（项目内隔离环境）
+
+- Python 虚拟环境：`.venv\Scripts\python.exe`（Python 3.12 x64，依赖见 [requirements.txt](requirements.txt)，核心原生包强制使用兼容二进制 wheel）。
+- 前端依赖：`node_modules`（Node.js 24+，包声明见 [package.json](package.json)）。
+
+### 2. 离线构建前端产物与独立预览
+
+```powershell
+# 1) TypeScript 类型检查 + Vite 生产构建（输出至 dist/）
+.\node_modules\.bin\tsc.cmd --noEmit
+.\node_modules\.bin\vite.cmd build
+
+# 2) 从 dist/ 同步生成自包含单文件离线预览 preview/preview.html
+node scripts/build-preview.mjs
+```
+
+### 3. 启动桌面应用（生产本地 dist 模式）
+
+```powershell
+# 优先使用项目内 .venv 启动（需先存在 dist/index.html）
+.\.venv\Scripts\python.exe -m backend
+# 或通过 npm 脚本启动
+npm run desktop
+```
+
+### 4. 离线全量测试
+
+```powershell
+# 前端全套单元测试
+node --test src/*.test.mjs
+
+# 后端全套单元测试（覆盖核心服务、安全桥接、M2、增量扫描与宿主轻量化）
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+### 5. 相关文档
+
+- 变更日志：[CHANGELOG.md](CHANGELOG.md)
+- 桥接契约与安全边界：[docs/CONTRACT.md](docs/CONTRACT.md)
+- 增量扫描设计与实测：[docs/INCREMENTAL_SCAN.md](docs/INCREMENTAL_SCAN.md)
+- 回退与快照指南：[docs/ROLLBACK_GUIDE.md](docs/ROLLBACK_GUIDE.md)
