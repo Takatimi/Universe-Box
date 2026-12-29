@@ -1754,7 +1754,7 @@ function mount(api: Adapter, demo: boolean) {
                   {userMotionEnabled ? '轻量运行' : '动效暂停'}
                 </span>
               </div>
-              <div className="backend-copy version-copy">Universe Box 0.2.0</div>
+              <div className="backend-copy version-copy">Universe Box 0.3.0</div>
             </div>
           </aside>
 

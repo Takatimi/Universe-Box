@@ -2,6 +2,28 @@
 
 All notable changes to **Universe Box** are documented in this file.
 
+## [0.3.0] - 2026-12-29
+
+功能 2 离线集成候选版本，在 `0.2.0`（`62f9343`）全局快捷键与轻量化基线之上新增星球场景一键启动 / 工作流启动能力。
+
+### Added
+
+- **星球场景启动配置与安全按序启动后端（`f621323`）**
+  - 新增 `backend/launch_profiles.py`：在隔离用户数据目录独立原子持久化 `%LOCALAPPDATA%\Universe Box\launch_profiles.json`（`version: 1`，默认间隔 `250ms`，合法范围 `0..5000ms`），首次缺失零写入、损坏或重解析点安全降级为默认配置且不破坏 `workspace.json`（`SCHEMA_VERSION = 2`）、`hotkey.json` 与 `appearance.json`。
+  - 支持默认模式（按当前归类顺序启动目标星球下全部未失联条目）、自定义勾选子集与顺序（自动过滤已删除/已移走旧 ID）及 `item_ids: null` 一键恢复默认；对跨星球越权 ID 与非法参数严格拒绝（`INVALID_ARGUMENT` / `TARGET_NOT_FOUND`）。
+  - 复用现有安全打开链路（`Desktop.launch` / `shell.check` + `shell.open`，兼容应用、`.lnk`、普通文件、文件夹、UWP 与外部引用，禁止 shell 注入），内置非阻塞防并发重入锁（并发调用返回 `BUSY`）；按相邻实际启动项间等待 `delay_ms`，单条失联标记 `skipped_missing`、单条异常标记 `failed` 且均不中断后续正常条目，零新增常驻后台轮询线程与外部依赖。
+  - 桥接扩展（`backend/bridge.py`、`backend/service.py`）：沿用统一 `{ ok, data | error }` 信封新增 `get_launch_profiles`、`set_launch_profile`、`launch_target_group`，注册 `BUSY` 错误文案。
+- **星球场景一键启动前端交互与离线测试（`984e0de`）**
+  - 新增 `src/launchProfiles.ts`、`src/LaunchModals.tsx` 并扩展 `src/OrbitDrawer.tsx`、`src/main.tsx`、`src/native/*`、`src/mock.ts`、`src/style.css`：主星与卫星均提供「一键启动 (N)」与启动配置入口，单次 `>5` 项自动触发安全防误触确认弹窗，支持勾选子集、上移/下移排序、间隔毫秒设置、恢复默认与分项启动结果反馈（已启动/已跳过失联/失败）。
+  - 完整保留 `Esc` 分层关闭链（拖拽取消 → 快捷键录制取消 → 启动确认弹窗 → 启动配置弹窗 → 设置/弹窗 → 抽屉 → 清空搜索 → 收进系统托盘）与功能 1 全局快捷键行为。
+  - 新增完整前后端单元测试：`src/launchProfiles.test.mjs` 与 `tests/test_launch_profiles.py`（并同步更新 `tests/test_bridge.py` 桥接白名单与非法参数用例）。
+
+### Verification Summary (`v0.3.0` Offline Release Candidate)
+
+- 严格离线集成基线：`62f9343`（`v0.2.0`）+ `--no-ff` 合入后端 `f621323` 与前端 `984e0de`，零冲突且 `v0.1.0`/`v0.2.0` 增量扫描、轻量化与全局快捷键零回退。
+- 版本统一：`package.json`、`src/main.tsx`、`backend/__init__.py` 统一更新为 `0.3.0`，保持 `workspace.json` `SCHEMA_VERSION = 2` 不变。
+- 离线全量验证覆盖两次连续干净构建（`tsc --noEmit` + `vite build` + `node scripts/build-preview.mjs`）`dist/` 与 `preview/preview.html` 字节与 SHA-256 100% 一致性、`backend.ui.verify_build` 校验、前端全套 `node --test src/*.test.mjs`（87/87）及后端全套 Python `unittest`（96/96）。
+
 ## [0.2.0] - 2026-12-29
 
 功能 1 离线集成候选版本，在 `0.1.0`（`ccdfc97`）全部轻量化与增量扫描成果之上新增轻量零开销的全局快捷键一键呼出 / 收起能力。
