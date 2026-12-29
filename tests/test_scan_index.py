@@ -1,7 +1,9 @@
 """Isolated Windows scan regressions. No known-folder lookup or desktop control."""
+import ctypes
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -12,8 +14,30 @@ import unittest
 from unittest.mock import Mock, patch
 
 from backend.bridge import Api, Debounce
-from backend.service import Desktop, Failure, digest
+from backend.service import DEFAULT_TARGETS, Desktop, Failure, digest
 from backend.windows import WindowsShell, com
+
+
+def legacy_v2_workspace(*, assignments=None, pinned_items=None):
+    assignments = dict(assignments or {})
+    pinned_items = dict(pinned_items or {})
+    return dict(
+        schemaVersion=2,
+        targets=[dict(t) for t in DEFAULT_TARGETS],
+        assignments=assignments,
+        pinnedItems=pinned_items,
+        nextPinOrder=max(pinned_items.values(), default=-1) + 1,
+        externalItems={},
+    )
+
+
+def scan_subprocess(base, order="forward"):
+    output = subprocess.check_output(
+        [sys.executable, "-B", "-m", "tests.test_scan_index", str(base), order],
+        cwd=Path(__file__).resolve().parents[1],
+        text=True,
+    )
+    return json.loads(output)
 
 
 def roots(base):
@@ -364,6 +388,385 @@ class Incremental(unittest.TestCase):
         self.assertFalse(self.app.cache.file.exists())
         self.file.rename(self.user / "renamed.lnk")
         self.assertEqual(self.reopen()["user", "renamed.lnk"]["targetId"], "work")
+
+    def test_legacy_absent_path_reuse_three_process_matrix(self):
+        for directory in (False, True):
+            for mode in ("pinned_only", "assigned_only", "both"):
+                with self.subTest(folder=directory, mode=mode):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        base = Path(tmp)
+                        user_root, public_root = roots(base).values()
+                        user_root.mkdir()
+                        public_root.mkdir()
+                        (public_root / "keep.txt").touch()
+                        data_dir = base / "data"
+                        data_dir.mkdir()
+                        target = user_root / ("legacy_dir" if directory else "legacy_file.txt")
+                        legacy_key = digest("user", target)
+                        assignments = {legacy_key: "work"} if mode in ("assigned_only", "both") else {}
+                        pinned = {legacy_key: 0} if mode in ("pinned_only", "both") else {}
+                        ws_file = data_dir / "workspace.json"
+                        ws_file.write_text(
+                            json.dumps(legacy_v2_workspace(assignments=assignments, pinned_items=pinned)),
+                            encoding="utf-8",
+                        )
+
+                        # Process 1: complete scan confirms legacy path is absent and retains absent key.
+                        p1_items = scan_subprocess(base)
+                        self.assertFalse(any(i["id"] == legacy_key for i in p1_items))
+                        saved_p1 = json.loads(ws_file.read_text(encoding="utf-8"))
+                        self.assertIn(legacy_key, saved_p1["desktopBindings"])
+                        self.assertIsNone(saved_p1["desktopBindings"][legacy_key])
+
+                        # Process 2: newly created object at the same path gets independent unassigned/unpinned ID.
+                        if directory:
+                            target.mkdir()
+                        else:
+                            target.write_text("fresh", encoding="utf-8")
+                        p2_by_path = {(i["source"], i["name"]): i for i in scan_subprocess(base)}
+                        p2_item = p2_by_path["user", target.name]
+                        self.assertNotEqual(p2_item["id"], legacy_key)
+                        self.assertIsNone(p2_item["targetId"])
+                        self.assertFalse(p2_item["pinned"])
+                        self.assertNotIn("pinOrder", p2_item)
+                        saved_p2 = json.loads(ws_file.read_text(encoding="utf-8"))
+                        self.assertIsNone(saved_p2["desktopBindings"][legacy_key])
+
+                        # Process 3: restart keeps the same independent identity and never regresses to legacy state.
+                        p3_by_path = {(i["source"], i["name"]): i for i in scan_subprocess(base)}
+                        p3_item = p3_by_path["user", target.name]
+                        self.assertEqual(p3_item["id"], p2_item["id"])
+                        self.assertNotEqual(p3_item["id"], legacy_key)
+                        self.assertIsNone(p3_item["targetId"])
+                        self.assertFalse(p3_item["pinned"])
+                        self.assertNotIn("pinOrder", p3_item)
+                        saved_p3 = json.loads(ws_file.read_text(encoding="utf-8"))
+                        self.assertIsNone(saved_p3["desktopBindings"][legacy_key])
+
+    def test_legacy_present_first_scan_compatibility_and_later_replace(self):
+        for directory in (False, True):
+            for mode in ("pinned_only", "assigned_only", "both"):
+                with self.subTest(folder=directory, mode=mode):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        base = Path(tmp)
+                        user_root, public_root = roots(base).values()
+                        user_root.mkdir()
+                        public_root.mkdir()
+                        data_dir = base / "data"
+                        data_dir.mkdir()
+                        target = user_root / ("compat_dir" if directory else "compat_file.txt")
+                        if directory:
+                            target.mkdir()
+                        else:
+                            target.write_text("legacy", encoding="utf-8")
+                        legacy_key = digest("user", target)
+                        assignments = {legacy_key: "work"} if mode in ("assigned_only", "both") else {}
+                        pinned = {legacy_key: 0} if mode in ("pinned_only", "both") else {}
+                        ws_file = data_dir / "workspace.json"
+                        ws_file.write_text(
+                            json.dumps(legacy_v2_workspace(assignments=assignments, pinned_items=pinned)),
+                            encoding="utf-8",
+                        )
+
+                        # Process 1: legacy item exists -> keeps legacy ID, assignment/pin, and binds physical identity.
+                        p1_item = {(i["source"], i["name"]): i for i in scan_subprocess(base)}["user", target.name]
+                        self.assertEqual(p1_item["id"], legacy_key)
+                        self.assertEqual(p1_item["targetId"], "work" if mode in ("assigned_only", "both") else None)
+                        self.assertEqual(p1_item["pinned"], mode in ("pinned_only", "both"))
+                        saved_p1 = json.loads(ws_file.read_text(encoding="utf-8"))
+                        self.assertIsInstance(saved_p1["desktopBindings"][legacy_key], list)
+                        self.assertEqual(len(saved_p1["desktopBindings"][legacy_key]), 6)
+
+                        # Process 2: unchanged restart preserves legacy ID and state.
+                        p2_item = {(i["source"], i["name"]): i for i in scan_subprocess(base)}["user", target.name]
+                        self.assertEqual(p2_item, p1_item)
+
+                        # Process 3: replacing with a new object at the same path isolates the new object.
+                        if directory:
+                            target.rmdir()
+                            target.mkdir()
+                        else:
+                            target.unlink()
+                            target.write_text("replaced", encoding="utf-8")
+                        p3_item = {(i["source"], i["name"]): i for i in scan_subprocess(base)}["user", target.name]
+                        self.assertNotEqual(p3_item["id"], legacy_key)
+                        self.assertIsNone(p3_item["targetId"])
+                        self.assertFalse(p3_item["pinned"])
+                        self.assertNotIn("pinOrder", p3_item)
+
+    def test_legacy_absent_cache_missing_corrupt_and_unwritable_recovery(self):
+        # Subcases A/B/C: missing or corrupt scan index across processes never causes legacy path reuse.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            user_root, public_root = roots(base).values()
+            user_root.mkdir()
+            public_root.mkdir()
+            data_dir = base / "data"
+            data_dir.mkdir()
+            target = user_root / "recover.txt"
+            legacy_key = digest("user", target)
+            ws_file = data_dir / "workspace.json"
+            ws_file.write_text(
+                json.dumps(legacy_v2_workspace(assignments={legacy_key: "work"}, pinned_items={legacy_key: 0})),
+                encoding="utf-8",
+            )
+            cache_file = data_dir / "cache" / "desktop-v1.json"
+
+            scan_subprocess(base)
+            self.assertTrue(cache_file.is_file())
+            self.assertIsNone(json.loads(ws_file.read_text(encoding="utf-8"))["desktopBindings"][legacy_key])
+
+            # Delete cache before Process 2 creates the new file at the same path.
+            cache_file.unlink()
+            target.write_text("brand new", encoding="utf-8")
+            p2 = {(i["source"], i["name"]): i for i in scan_subprocess(base)}["user", target.name]
+            self.assertNotEqual(p2["id"], legacy_key)
+            self.assertIsNone(p2["targetId"])
+            self.assertFalse(p2["pinned"])
+            self.assertTrue(cache_file.is_file())
+
+            # Corrupt cache before Process 3.
+            cache_file.write_bytes(b"{corrupt-json")
+            p3 = {(i["source"], i["name"]): i for i in scan_subprocess(base)}["user", target.name]
+            self.assertEqual(p3["id"], p2["id"])
+            self.assertIsNone(p3["targetId"])
+            self.assertFalse(p3["pinned"])
+            self.assertTrue(cache_file.is_file())
+
+            # Delete cache again before Process 4.
+            cache_file.unlink()
+            p4 = {(i["source"], i["name"]): i for i in scan_subprocess(base)}["user", target.name]
+            self.assertEqual(p4["id"], p2["id"])
+            self.assertIsNone(p4["targetId"])
+            self.assertFalse(p4["pinned"])
+
+        # Subcase D: unwritable cache directory still persists confirmed-absent key in workspace.json.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            user_root, public_root = roots(base).values()
+            user_root.mkdir()
+            public_root.mkdir()
+            data_dir = base / "data"
+            data_dir.mkdir()
+            (data_dir / "cache").write_text("not a directory", encoding="utf-8")
+            target = user_root / "nocache.txt"
+            legacy_key = digest("user", target)
+            ws_file = data_dir / "workspace.json"
+            ws_file.write_text(
+                json.dumps(legacy_v2_workspace(assignments={legacy_key: "work"}, pinned_items={legacy_key: 0})),
+                encoding="utf-8",
+            )
+            scan_subprocess(base)
+            self.assertIsNone(json.loads(ws_file.read_text(encoding="utf-8"))["desktopBindings"][legacy_key])
+            target.write_text("new", encoding="utf-8")
+            p2 = {(i["source"], i["name"]): i for i in scan_subprocess(base)}["user", target.name]
+            p3 = {(i["source"], i["name"]): i for i in scan_subprocess(base)}["user", target.name]
+            self.assertNotEqual(p2["id"], legacy_key)
+            self.assertEqual(p3["id"], p2["id"])
+            self.assertIsNone(p3["targetId"])
+            self.assertFalse(p3["pinned"])
+
+        # Subcase E: corrupt desktopBindings values in workspace.json fail closed with IO_ERROR and preserve file.
+        ws_file = self.data / "workspace.json"
+        self.data.mkdir(exist_ok=True)
+        for bad_bindings in (
+            {self.key: True},
+            {self.key: 123},
+            {self.key: []},
+            {"not-a-valid-hex-id": None},
+        ):
+            payload = legacy_v2_workspace(assignments={self.key: "work"})
+            payload["desktopBindings"] = bad_bindings
+            raw = json.dumps(payload).encode("utf-8")
+            ws_file.write_bytes(raw)
+            with self.assertRaisesRegex(Failure, "IO_ERROR"):
+                Desktop(self.shell, self.data).scan()
+            self.assertEqual(ws_file.read_bytes(), raw)
+
+        # Subcase F: transient workspace save failure and M1 assignments.json absent-path migration recover cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            user_root, public_root = roots(base).values()
+            user_root.mkdir()
+            public_root.mkdir()
+            data_dir = base / "data"
+            data_dir.mkdir()
+            target = user_root / "m1_absent.txt"
+            legacy_key = digest("user", target)
+            (data_dir / "assignments.json").write_text(json.dumps({legacy_key: "work"}), encoding="utf-8")
+            shell = Mock()
+            shell.roots.return_value = roots(base)
+            shell.icon.return_value = "fixture"
+            with patch("os.replace", side_effect=PermissionError("locked")):
+                with self.assertRaises(PermissionError):
+                    Desktop(shell, data_dir).scan()
+            self.assertFalse((data_dir / "workspace.json").exists())
+            Desktop(shell, data_dir).scan()
+            ws = json.loads((data_dir / "workspace.json").read_text(encoding="utf-8"))
+            self.assertIsNone(ws["desktopBindings"][legacy_key])
+            target.write_text("new after m1 migration", encoding="utf-8")
+            p2 = {(i["source"], i["name"]): i for i in scan_subprocess(base)}["user", target.name]
+            p3 = {(i["source"], i["name"]): i for i in scan_subprocess(base)}["user", target.name]
+            self.assertNotEqual(p2["id"], legacy_key)
+            self.assertEqual(p3["id"], p2["id"])
+            self.assertIsNone(p3["targetId"])
+            self.assertFalse(p3["pinned"])
+
+    def test_incomplete_scan_never_marks_legacy_key_absent_and_recovers(self):
+        def setup_case(base, *, on_public=False, create_file=True):
+            user_root, public_root = roots(base).values()
+            user_root.mkdir()
+            public_root.mkdir()
+            (user_root / "other_user.txt").touch()
+            (public_root / "other_public.txt").touch()
+            source = "public" if on_public else "user"
+            target = (public_root if on_public else user_root) / "legacy.txt"
+            if create_file:
+                target.write_text("original", encoding="utf-8")
+            key = digest(source, target)
+            data_dir = base / "data"
+            data_dir.mkdir()
+            ws_file = data_dir / "workspace.json"
+            ws_file.write_text(
+                json.dumps(legacy_v2_workspace(assignments={key: "work"}, pinned_items={key: 0})),
+                encoding="utf-8",
+            )
+            shell = Mock()
+            shell.roots.return_value = roots(base)
+            shell.icon.return_value = "fixture"
+            return user_root, public_root, target, key, data_dir, ws_file, shell
+
+        # 1. Single root unreachable (missing directory).
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            user_root, _, target, key, data_dir, ws_file, shell = setup_case(base)
+            offline = base / "user_offline"
+            user_root.rename(offline)
+            app = Desktop(shell, data_dir)
+            app.scan()
+            self.assertNotIn(key, json.loads(ws_file.read_text(encoding="utf-8")).get("desktopBindings", {}))
+            offline.rename(user_root)
+            recovered = {(i["source"], i["name"]): i for i in Desktop(shell, data_dir).scan()["items"]}["user", target.name]
+            self.assertEqual(recovered["id"], key)
+            self.assertEqual(recovered["targetId"], "work")
+            self.assertTrue(recovered["pinned"])
+
+        # 2. Single root access denied (PermissionError on iterdir).
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _, public_root, target, key, data_dir, ws_file, shell = setup_case(base, on_public=True)
+            real_iterdir = Path.iterdir
+
+            def deny_public(path):
+                if path == public_root:
+                    raise PermissionError("access denied")
+                return real_iterdir(path)
+
+            app = Desktop(shell, data_dir)
+            with patch.object(Path, "iterdir", deny_public):
+                app.scan()
+            self.assertNotIn(key, json.loads(ws_file.read_text(encoding="utf-8")).get("desktopBindings", {}))
+            recovered = {(i["source"], i["name"]): i for i in app.scan()["items"]}["public", target.name]
+            self.assertEqual(recovered["id"], key)
+            self.assertEqual(recovered["targetId"], "work")
+            self.assertTrue(recovered["pinned"])
+
+        # 3. Enumeration interrupted midway (yields first entry then raises OSError).
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            user_root, _, target, key, data_dir, ws_file, shell = setup_case(base)
+            real_iterdir = Path.iterdir
+
+            def interrupted_iterdir(path):
+                if path == user_root:
+                    yield user_root / "other_user.txt"
+                    raise OSError("enumeration interrupted")
+                yield from real_iterdir(path)
+
+            app = Desktop(shell, data_dir)
+            with patch.object(Path, "iterdir", interrupted_iterdir):
+                app.scan()
+            self.assertNotIn(key, json.loads(ws_file.read_text(encoding="utf-8")).get("desktopBindings", {}))
+            recovered = {(i["source"], i["name"]): i for i in app.scan()["items"]}["user", target.name]
+            self.assertEqual(recovered["id"], key)
+            self.assertEqual(recovered["targetId"], "work")
+            self.assertTrue(recovered["pinned"])
+
+        # 4. Entry access failure (PermissionError on lstat).
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _, _, target, key, data_dir, ws_file, shell = setup_case(base)
+            real_lstat = Path.lstat
+
+            def deny_entry(path):
+                if path == target:
+                    raise PermissionError("entry locked")
+                return real_lstat(path)
+
+            app = Desktop(shell, data_dir)
+            with patch.object(Path, "lstat", deny_entry):
+                app.scan()
+            self.assertNotIn(key, json.loads(ws_file.read_text(encoding="utf-8")).get("desktopBindings", {}))
+            recovered = {(i["source"], i["name"]): i for i in app.scan()["items"]}["user", target.name]
+            self.assertEqual(recovered["id"], key)
+            self.assertEqual(recovered["targetId"], "work")
+            self.assertTrue(recovered["pinned"])
+
+        # 5. Incomplete root set (shell.roots omits public root).
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            user_root, public_root, target, key, data_dir, ws_file, shell = setup_case(base, on_public=True)
+            shell.roots.return_value = {"user": user_root}
+            app = Desktop(shell, data_dir)
+            app.scan()
+            self.assertNotIn(key, json.loads(ws_file.read_text(encoding="utf-8")).get("desktopBindings", {}))
+            shell.roots.return_value = {"user": user_root, "public": public_root}
+            recovered = {(i["source"], i["name"]): i for i in app.scan()["items"]}["public", target.name]
+            self.assertEqual(recovered["id"], key)
+            self.assertEqual(recovered["targetId"], "work")
+            self.assertTrue(recovered["pinned"])
+
+        # 6. Both roots unreachable raises, then clean complete scan confirms true absence and blocks later reuse.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            user_root, public_root, target, key, data_dir, ws_file, shell = setup_case(base, create_file=False)
+            off_u, off_p = base / "off_u", base / "off_p"
+            user_root.rename(off_u)
+            public_root.rename(off_p)
+            with self.assertRaises(FileNotFoundError):
+                Desktop(shell, data_dir).scan()
+            self.assertNotIn(key, json.loads(ws_file.read_text(encoding="utf-8")).get("desktopBindings", {}))
+            off_u.rename(user_root)
+            off_p.rename(public_root)
+            Desktop(shell, data_dir).scan()
+            self.assertIsNone(json.loads(ws_file.read_text(encoding="utf-8"))["desktopBindings"][key])
+            target.write_text("recreated", encoding="utf-8")
+            recreated = {(i["source"], i["name"]): i for i in Desktop(shell, data_dir).scan()["items"]}["user", target.name]
+            self.assertNotEqual(recreated["id"], key)
+            self.assertIsNone(recreated["targetId"])
+            self.assertFalse(recreated["pinned"])
+
+        # 7. Standard hidden+system desktop.ini entries must NOT block a complete scan from confirming absence.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            user_root, public_root, target, key, data_dir, ws_file, shell = setup_case(base, create_file=False)
+            inis = [user_root / "desktop.ini", public_root / "desktop.ini"]
+            for ini in inis:
+                ini.write_text("[.ShellClassInfo]\n", encoding="utf-8")
+                ctypes.windll.kernel32.SetFileAttributesW(
+                    str(ini), stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM
+                )
+            try:
+                Desktop(shell, data_dir).scan()
+                self.assertIsNone(json.loads(ws_file.read_text(encoding="utf-8"))["desktopBindings"][key])
+                target.write_text("recreated", encoding="utf-8")
+                recreated = {(i["source"], i["name"]): i for i in Desktop(shell, data_dir).scan()["items"]}["user", target.name]
+                self.assertNotEqual(recreated["id"], key)
+                self.assertIsNone(recreated["targetId"])
+                self.assertFalse(recreated["pinned"])
+            finally:
+                for ini in inis:
+                    ctypes.windll.kernel32.SetFileAttributesW(str(ini), stat.FILE_ATTRIBUTE_NORMAL)
 
 
 if __name__ == "__main__":

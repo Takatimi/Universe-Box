@@ -546,16 +546,21 @@ class Desktop:
         self._save(state)
         return state
 
-    def _bindings(self, data, entries):
+    def _bindings(self, data, entries, *, complete=False):
         protected = (data["assignments"].keys() | data["pinnedItems"].keys()) - data["externalItems"].keys()
         rows = {k: v for k, v in data.get("desktopBindings", {}).items() if k in protected}
         for key in protected & entries.keys():
             source, _, stamp, path_id = entries[key]
             rows[key] = binding(source, path_id, stamp)
+        if complete:
+            for key in protected - rows.keys():
+                rows[key] = None
         return rows
 
-    def _save(self, data, entries=None):
-        data["desktopBindings"] = self._bindings(data, (self.index or {}) if entries is None else entries)
+    def _save(self, data, entries=None, *, complete=False):
+        data["desktopBindings"] = self._bindings(
+            data, (self.index or {}) if entries is None else entries, complete=complete
+        )
         self.file.parent.mkdir(parents=True, exist_ok=True)
         try:
             _check_regular_not_reparse(self.file)
@@ -681,11 +686,14 @@ class Desktop:
             entries, items, probes = {}, [], {}
             cached = self.cache.load()
             records, live, paths = {}, {}, {}
+            roots = self.shell.roots()
+            complete = set(roots) >= {"user", "public"}
             scanned, last_error = 0, None
-            for source, root in self.shell.roots().items():
+            for source, root in roots.items():
                 try:
                     children = self.cache.children(root)
                 except OSError as exc:
+                    complete = False
                     last_error = exc
                     self.cache.roots.pop(root, None)
                     records.update((k, r) for k, r in cached.items() if r.source == source)
@@ -698,6 +706,7 @@ class Desktop:
                     except Failure:
                         continue
                     except OSError:
+                        complete = False
                         self.cache.roots.pop(root, None)
                         records.update((k, r) for k, r in cached.items() if r.path_id == path_id)
                         continue
@@ -772,8 +781,8 @@ class Desktop:
                     item["pinOrder"] = pinned_items[key]
                 items.append(item)
 
-            if self._bindings(state, entries) != state.get("desktopBindings", {}):
-                self._save(state, entries)
+            if self._bindings(state, entries, complete=complete) != state.get("desktopBindings", {}):
+                self._save(state, entries, complete=complete)
             self.cache.publish(records)
             self.index = entries
             items.sort(

@@ -23,9 +23,9 @@ def validate_bindings(values):
     if not isinstance(values, dict):
         raise ValueError
     for key, row in values.items():
-        if not (_id(key) and isinstance(row, list) and len(row) == 6
+        if not (_id(key) and (row is None or (isinstance(row, list) and len(row) == 6
                 and row[0] in ("user", "public") and _id(row[1])
-                and all(type(n) is int for n in row[2:5]) and type(row[5]) is bool):
+                and all(type(n) is int for n in row[2:5]) and type(row[5]) is bool))):
             raise ValueError
     return values
 
@@ -153,9 +153,10 @@ def _physical(row):
 
 def match_ids(live, cached, bindings, reserved):
     """Map live path digests to IDs, preferring authoritative workspace bindings."""
+    absent = {k for k, row in bindings.items() if row is None}
     previous = {k: r.binding() for k, r in cached.items()
-                if r.source != "external" and k not in reserved}
-    previous.update(bindings)
+                if r.source != "external" and k not in reserved and k not in absent}
+    previous.update((k, row) for k, row in bindings.items() if row is not None)
     candidates = defaultdict(list)
     for key, row in previous.items():
         candidates[_physical(row)].append((key, row[1]))
@@ -169,7 +170,7 @@ def match_ids(live, cached, bindings, reserved):
             result[path_id] = next((k for k in exact if k in bindings), exact[0])
         elif row[3] and len(matches) == counts[physical] == 1:
             result[path_id] = matches[0][0]
-    used = set(previous) | set(result.values()) | {row[1] for row in previous.values()}
+    used = set(previous) | set(result.values()) | {row[1] for row in previous.values()} | absent
     for path_id, row in live.items():
         if path_id in result:
             continue
