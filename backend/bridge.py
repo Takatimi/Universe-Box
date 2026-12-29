@@ -3,6 +3,7 @@ from pathlib import Path
 import threading
 
 from .hotkey import HotkeyManager
+from .launch_profiles import LaunchProfileManager
 from .service import Failure, MESSAGES
 from .settings import Settings
 
@@ -15,7 +16,17 @@ def _error(code, message=None):
 
 
 class Api:
-    def __init__(self, desktop, trusted, changed, sync, settings=None, hotkey=None, hide_to_tray=None):
+    def __init__(
+        self,
+        desktop,
+        trusted,
+        changed,
+        sync,
+        settings=None,
+        hotkey=None,
+        hide_to_tray=None,
+        launch_profiles=None,
+    ):
         self._desktop = desktop
         self._trusted = trusted
         self._changed = changed
@@ -23,6 +34,11 @@ class Api:
         self._settings = settings if settings is not None else Settings(desktop.data_dir)
         self._hotkey = hotkey if hotkey is not None else HotkeyManager(desktop.data_dir)
         self._hide_to_tray = hide_to_tray
+        self._launch_profiles = (
+            launch_profiles
+            if launch_profiles is not None
+            else LaunchProfileManager(desktop)
+        )
 
     def get_settings(self, *extra):
         if extra:
@@ -38,6 +54,21 @@ class Api:
         if extra or type(payload) is not dict:
             return _error("INVALID_ARGUMENT", "快捷键参数无效")
         return self._call(self._hotkey.set, payload)
+
+    def get_launch_profiles(self, *extra):
+        if extra:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._launch_profiles.get_profiles)
+
+    def set_launch_profile(self, payload=None, *extra):
+        if extra or type(payload) is not dict:
+            return _error("INVALID_ARGUMENT", "启动配置参数无效")
+        return self._call(self._launch_profiles.set_profile, payload)
+
+    def launch_target_group(self, payload=None, *extra):
+        if extra or type(payload) is not dict:
+            return _error("INVALID_ARGUMENT", "场景启动参数无效")
+        return self._call(self._launch_profiles.launch_target_group, payload)
 
     def hide_to_tray(self, *extra):
         if extra:

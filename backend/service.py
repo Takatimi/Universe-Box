@@ -49,6 +49,7 @@ MESSAGES = dict(
     TARGET_PROTECTED="至少需要保留一个主星球",
     DUPLICATE_ITEM="所选项目已存在",
     UNSUPPORTED_FILE="所选项目不受支持",
+    BUSY="正在执行场景启动，请稍候",
 )
 SKIP = stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM
 
