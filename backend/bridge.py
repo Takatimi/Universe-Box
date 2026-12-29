@@ -2,28 +2,55 @@ import json
 from pathlib import Path
 import threading
 
+from .hotkey import HotkeyManager
 from .service import Failure, MESSAGES
 from .settings import Settings
 
 
-def _error(code):
+def _error(code, message=None):
     if code not in MESSAGES:
         code = "INTERNAL"
-    return dict(ok=False, error=dict(code=code, message=MESSAGES[code]))
+        message = None
+    return dict(ok=False, error=dict(code=code, message=message or MESSAGES[code]))
 
 
 class Api:
-    def __init__(self, desktop, trusted, changed, sync, settings=None):
+    def __init__(self, desktop, trusted, changed, sync, settings=None, hotkey=None, hide_to_tray=None):
         self._desktop = desktop
         self._trusted = trusted
         self._changed = changed
         self._sync = sync
         self._settings = settings if settings is not None else Settings(desktop.data_dir)
+        self._hotkey = hotkey if hotkey is not None else HotkeyManager(desktop.data_dir)
+        self._hide_to_tray = hide_to_tray
 
     def get_settings(self, *extra):
         if extra:
             return _error("INVALID_ARGUMENT")
         return self._call(self._settings.get)
+
+    def get_hotkey_settings(self, *extra):
+        if extra:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._hotkey.get)
+
+    def set_hotkey_settings(self, payload=None, *extra):
+        if extra or type(payload) is not dict:
+            return _error("INVALID_ARGUMENT", "快捷键参数无效")
+        return self._call(self._hotkey.set, payload)
+
+    def hide_to_tray(self, *extra):
+        if extra:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._do_hide_to_tray)
+
+    def _do_hide_to_tray(self):
+        if self._hide_to_tray is None:
+            raise Failure("NOT_READY")
+        result = self._hide_to_tray()
+        if isinstance(result, dict):
+            return result
+        return dict(ok=True)
 
     def set_autostart(self, enabled=None, *extra):
         if extra or type(enabled) is not bool:
@@ -49,7 +76,8 @@ class Api:
                 self._changed()
             return dict(ok=True, data=result)
         except Failure as exc:
-            code = str(exc)
+            code = getattr(exc, "code", None) or str(exc)
+            return _error(code, getattr(exc, "message", None))
         except PermissionError:
             code = "ACCESS_DENIED"
         except OSError:

@@ -54,7 +54,10 @@ SKIP = stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_HIDDEN | stat.FIL
 
 
 class Failure(Exception):
-    pass
+    def __init__(self, code, message=None):
+        super().__init__(code)
+        self.code = code
+        self.message = message
 
 
 def _norm_path_key(path):

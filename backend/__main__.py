@@ -6,8 +6,9 @@ from time import monotonic
 
 from .appearance import APP_ID, install_caption, set_process_identity
 from .bridge import Api, Debounce, dispatch, watch
+from .hotkey import HotkeyManager
 from .navigation import secure_window
-from .service import Desktop, PendingDropStore
+from .service import Desktop, Failure, PendingDropStore
 from .tray import TrayController
 from .ui import serve
 from .windows import WindowsShell
@@ -125,7 +126,24 @@ def _next_wait_seconds(loaded, sync_pending, pending_remaining, active, hidden, 
     return base
 
 
-def pump_once(window, win32gui, trusted, sync, pending, previous, now):
+def toggle_window_for_hotkey(form, tray, hotkey_manager, hotkey_show, focus_search):
+    if tray is None or not getattr(tray, "_installed", False):
+        return None
+    hwnd = hotkey_manager.hwnd
+    if hwnd is None:
+        return None
+    if not tray.is_hidden and hotkey_manager.is_window_active(hwnd):
+        hotkey_show.clear()
+        tray.hide_to_tray()
+        return "hidden"
+    tray.show_from_tray()
+    hotkey_manager.focus_restored_window(form, hwnd)
+    if focus_search:
+        hotkey_show.set()
+    return "shown"
+
+
+def pump_once(window, win32gui, trusted, sync, pending, previous, now, hotkey_show=None):
     try:
         active = _is_active(window, win32gui)
         is_trusted = bool(trusted())
@@ -137,6 +155,9 @@ def pump_once(window, win32gui, trusted, sync, pending, previous, now):
         if dispatch(window, "window-visibility-changed", {"visible": active}):
             sync.clear()
             previous = active
+    if hotkey_show is not None and hotkey_show.is_set():
+        if dispatch(window, "ub:hotkey-show", {"focusSearch": True}):
+            hotkey_show.clear()
     if pending.due(now):
         if not dispatch(window, "desktop-changed", None):
             pending.change(now)
@@ -183,9 +204,23 @@ def main():
         )
         wakeup = Event()
         sync = _WakeEvent(wakeup.set)
+        hotkey_show = _WakeEvent(wakeup.set)
         stop = _WakeEvent(wakeup.set)
         loaded = _WakeEvent(wakeup.set)
         pending = Debounce()
+        hotkey_manager = HotkeyManager(desktop.data_dir)
+
+        def on_exit():
+            hotkey_manager.dispose()
+            stop.set()
+
+        def hide_to_tray_action():
+            tray = tray_holder[0]
+            if tray is None or not getattr(tray, "_installed", False):
+                raise Failure("NOT_READY")
+            hotkey_show.clear()
+            tray.hide_to_tray()
+            return dict(ok=True)
 
         def changed():
             pending.change(monotonic())
@@ -221,13 +256,26 @@ def main():
                         tray = TrayController(
                             window.native,
                             icon_path,
-                            on_exit=stop.set,
+                            on_exit=on_exit,
                             on_visibility_change=on_visibility_change,
                         )
                         tray.install()
                         tray_holder[0] = tray
                     except Exception:
                         tray_holder[0] = None
+                    try:
+                        hotkey_manager.attach(
+                            window.native,
+                            on_trigger=lambda focus_search: toggle_window_for_hotkey(
+                                window.native,
+                                tray_holder[0],
+                                hotkey_manager,
+                                hotkey_show,
+                                focus_search,
+                            ),
+                        )
+                    except Exception:
+                        pass
                     guarded.set()
                     window.load_url(url)
                 except Exception:
@@ -251,7 +299,7 @@ def main():
                 rem = pending.remaining(monotonic()) if loaded.is_set() else None
                 timeout = _next_wait_seconds(
                     loaded.is_set(),
-                    sync.is_set(),
+                    sync.is_set() or hotkey_show.is_set(),
                     rem,
                     bool(previous),
                     hidden,
@@ -273,8 +321,17 @@ def main():
                             pass  # The form may already be closing.
                 if stop.is_set():
                     return
-                previous = pump_once(window, win32gui, trusted, sync, pending, previous, monotonic())
-                sync_backoff = sync.is_set()
+                previous = pump_once(
+                    window,
+                    win32gui,
+                    trusted,
+                    sync,
+                    pending,
+                    previous,
+                    monotonic(),
+                    hotkey_show=hotkey_show,
+                )
+                sync_backoff = sync.is_set() or hotkey_show.is_set()
 
         root = Path(__file__).resolve().parents[1]
         icon_path = root / "assets/icons/universe-box.ico"
@@ -282,7 +339,14 @@ def main():
         if not (dist / "index.html").is_file():
             raise SystemExit("缺少正式前端产物 dist/index.html，请先执行 npm run build")
         with serve(dist) as url:
-            api = Api(desktop, trusted, changed, sync)
+            api = Api(
+                desktop,
+                trusted,
+                changed,
+                sync,
+                hotkey=hotkey_manager,
+                hide_to_tray=hide_to_tray_action,
+            )
             webview.settings["ALLOW_FILE_URLS"] = False
             webview.settings["ALLOW_DOWNLOADS"] = False
             webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
@@ -298,6 +362,7 @@ def main():
                 webview.start(pump, gui="edgechromium", debug=False, icon=str(icon_path))
             finally:
                 stop.set()
+                hotkey_manager.dispose()
                 if tray_holder[0] is not None:
                     tray_holder[0].dispose()
                 observer.stop()
