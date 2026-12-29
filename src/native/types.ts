@@ -66,7 +66,8 @@ export type AppErrorCode =
   | 'TARGET_LIMIT_EXCEEDED'
   | 'TARGET_PROTECTED'
   | 'DUPLICATE_ITEM'
-  | 'UNSUPPORTED_FILE';
+  | 'UNSUPPORTED_FILE'
+  | 'BUSY';
 
 export type AppError = {
   code: AppErrorCode;
@@ -155,6 +156,55 @@ export type HotkeyShowEventDetail = {
   focusSearch?: boolean;
 };
 
+export type LaunchProfileEntry = {
+  item_ids: string[];
+  delay_ms: number;
+};
+
+export type LaunchProfilesState = {
+  version: number;
+  default_delay_ms: number;
+  targets: Record<string, LaunchProfileEntry>;
+};
+
+export type SetLaunchProfilePayload = {
+  target_id: string;
+  item_ids: string[] | null;
+  delay_ms?: number;
+};
+
+export type SetLaunchProfileResult = {
+  target_id: string;
+  configured: boolean;
+  item_ids: string[] | null;
+  delay_ms: number;
+  profiles: LaunchProfilesState;
+};
+
+export type LaunchTargetGroupPayload = {
+  target_id: string;
+  item_ids?: string[];
+  delay_ms?: number;
+};
+
+export type LaunchGroupItemStatus = 'launched' | 'skipped_missing' | 'failed';
+
+export type LaunchGroupItemResult = {
+  id: string;
+  name: string;
+  status: LaunchGroupItemStatus;
+  error: string | null;
+};
+
+export type LaunchGroupResult = {
+  target_id: string;
+  total: number;
+  launched: number;
+  skipped_missing: number;
+  failed: number;
+  results: LaunchGroupItemResult[];
+};
+
 export type PyWebviewApi = {
   get_workspace: () => Promise<unknown> | unknown;
   assign_item: (itemId: string, targetId: string | null) => Promise<unknown> | unknown;
@@ -184,6 +234,9 @@ export type PyWebviewApi = {
   get_hotkey_settings: () => Promise<unknown> | unknown;
   set_hotkey_settings: (payload: HotkeySettingsPayload) => Promise<unknown> | unknown;
   hide_to_tray: () => Promise<unknown> | unknown;
+  get_launch_profiles: () => Promise<unknown> | unknown;
+  set_launch_profile: (payload: SetLaunchProfilePayload) => Promise<unknown> | unknown;
+  launch_target_group: (payload: LaunchTargetGroupPayload) => Promise<unknown> | unknown;
 };
 
 export type PyWebviewNamespace = {
@@ -209,6 +262,9 @@ export const NATIVE_COMMANDS = {
   GET_HOTKEY_SETTINGS: 'get_hotkey_settings',
   SET_HOTKEY_SETTINGS: 'set_hotkey_settings',
   HIDE_TO_TRAY: 'hide_to_tray',
+  GET_LAUNCH_PROFILES: 'get_launch_profiles',
+  SET_LAUNCH_PROFILE: 'set_launch_profile',
+  LAUNCH_TARGET_GROUP: 'launch_target_group',
 } as const;
 
 export const NATIVE_EVENTS = {
@@ -232,4 +288,5 @@ export const APP_ERROR_CODES: ReadonlySet<AppErrorCode> = new Set<AppErrorCode>(
   'TARGET_PROTECTED',
   'DUPLICATE_ITEM',
   'UNSUPPORTED_FILE',
+  'BUSY',
 ]);

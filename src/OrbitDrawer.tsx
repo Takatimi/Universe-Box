@@ -6,8 +6,11 @@ import {
   File,
   Folder,
   Link2,
+  ListChecks,
+  Loader2,
   Pin,
   PinOff,
+  Rocket,
   SlidersHorizontal,
   Trash2,
   X,
@@ -15,6 +18,7 @@ import {
 import type { DesktopItem, Target } from './native/types'
 import { decodeSatelliteTheme, getPlanetVisualType, getSatPalette } from './bridgeTheme'
 import { INTERNAL_DRAG_MIME, resolveItemCategory } from './dragClassify'
+import type { TargetLaunchPlan } from './launchProfiles'
 import type { OpenDrawerTarget } from './OrbitStage'
 import { computeVirtualWindow } from './virtualList'
 import { getSatellitesForMain } from './workspaceModel'
@@ -30,8 +34,14 @@ type Props = {
   canUpdateTarget: boolean
   canPickExternal: boolean
   canRemoveExternal: boolean
+  launchPlan: TargetLaunchPlan | null
+  canLaunchGroup: boolean
+  isLaunchingThisTarget: boolean
+  isAnyLaunching: boolean
   onClose: () => void
   onLaunchItem: (item: DesktopItem) => void
+  onLaunchGroup: (target: Target) => void
+  onOpenLaunchConfig: (targetId: string) => void
   onTogglePinItem: (item: DesktopItem) => void
   onTogglePinTarget: (target: Target) => void
   onAssignItem: (itemId: string, targetId: string | null) => void
@@ -70,8 +80,14 @@ export const OrbitDrawer = memo(function OrbitDrawer({
   canUpdateTarget,
   canPickExternal,
   canRemoveExternal,
+  launchPlan,
+  canLaunchGroup,
+  isLaunchingThisTarget,
+  isAnyLaunching,
   onClose,
   onLaunchItem,
+  onLaunchGroup,
+  onOpenLaunchConfig,
   onTogglePinItem,
   onTogglePinTarget,
   onAssignItem,
@@ -235,6 +251,16 @@ export const OrbitDrawer = memo(function OrbitDrawer({
     ? '点击启动 · 图钉置顶到指挥坞'
     : '分类快捷方式 · 支持拖入归类'
 
+  const launchableCount = launchPlan?.launchableCount ?? 0
+  const launchDisabled = !canLaunchGroup || isAnyLaunching || !launchPlan?.canLaunch
+  const launchTitle = isAnyLaunching
+    ? '正在执行一键启动，请稍候…'
+    : !canLaunchGroup
+      ? '当前运行环境暂不支持星球一键启动'
+      : launchPlan?.canLaunch
+        ? `按序一键启动「${currentTarget.name}」的 ${launchableCount} 项（间隔 ${launchPlan.delayMs}ms）`
+        : (launchPlan?.disabledReason ?? '该星球暂无可启动项')
+
   return (
     <div
       id="orbitDrawer"
@@ -259,6 +285,44 @@ export const OrbitDrawer = memo(function OrbitDrawer({
         </div>
 
         <div className="drawer-header-actions">
+          <button
+            id="btnDrawerLaunchGroup"
+            type="button"
+            className={`drawer-action-btn launch-primary${isLaunchingThisTarget ? ' is-busy' : ''}`}
+            disabled={launchDisabled}
+            aria-busy={isLaunchingThisTarget}
+            title={launchTitle}
+            onClick={() => onLaunchGroup(currentTarget)}
+          >
+            {isLaunchingThisTarget ? (
+              <Loader2 size={13} className="launch-spin-icon" />
+            ) : (
+              <Rocket size={13} />
+            )}
+            <span>
+              {isLaunchingThisTarget ? '启动中…' : `一键启动 (${launchableCount})`}
+            </span>
+          </button>
+          <button
+            id="btnDrawerConfigLaunch"
+            type="button"
+            className={`drawer-action-btn${launchPlan?.configured ? ' is-configured' : ''}`}
+            disabled={!canLaunchGroup || isAnyLaunching}
+            title={
+              !canLaunchGroup
+                ? '当前运行环境暂不支持配置启动清单'
+                : launchPlan?.configured
+                  ? '配置本星一键启动清单、顺序与间隔（已自定义）'
+                  : '配置本星一键启动清单、顺序与间隔（默认启动全部未失联项）'
+            }
+            onClick={() => onOpenLaunchConfig(currentTarget.id)}
+          >
+            <ListChecks size={13} />
+            <span>配置启动</span>
+            {launchPlan?.configured && (
+              <span className="launch-configured-dot" aria-hidden="true" />
+            )}
+          </button>
           {canPin && (
             <button
               type="button"

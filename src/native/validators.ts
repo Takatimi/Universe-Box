@@ -11,8 +11,16 @@ import type {
   HotkeySettingsPayload,
   HotkeySettingsState,
   HotkeyStatus,
+  LaunchGroupItemResult,
+  LaunchGroupItemStatus,
+  LaunchGroupResult,
+  LaunchProfileEntry,
+  LaunchProfilesState,
+  LaunchTargetGroupPayload,
   PickMode,
   PinKind,
+  SetLaunchProfilePayload,
+  SetLaunchProfileResult,
   SettingsSnapshot,
   Target,
   TargetPatch,
@@ -55,6 +63,19 @@ const VALID_HOTKEY_STATUSES: ReadonlySet<HotkeyStatus> = new Set<HotkeyStatus>([
   'conflict',
   'error',
 ]);
+const VALID_LAUNCH_GROUP_ITEM_STATUSES: ReadonlySet<LaunchGroupItemStatus> =
+  new Set<LaunchGroupItemStatus>(['launched', 'skipped_missing', 'failed']);
+const ALLOWED_SET_LAUNCH_PROFILE_KEYS: ReadonlySet<string> = new Set([
+  'target_id',
+  'item_ids',
+  'delay_ms',
+]);
+const ALLOWED_LAUNCH_TARGET_GROUP_KEYS: ReadonlySet<string> = new Set([
+  'target_id',
+  'item_ids',
+  'delay_ms',
+]);
+const MAX_LAUNCH_DELAY_MS = 30000;
 const ALLOWED_HOTKEY_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
   'enabled',
   'accelerator',
@@ -790,4 +811,272 @@ export function validateHideToTrayResult(
     invalidResponse(operation, 'hide_to_tray response data must be { ok: boolean } or null');
   }
   return { ok: value.ok };
+}
+
+function assertValidDelayMs(
+  value: unknown,
+  operation: string,
+  field: string,
+  fail: (op: string, message: string) => never,
+): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > MAX_LAUNCH_DELAY_MS
+  ) {
+    fail(operation, `${field} must be an integer between 0 and ${MAX_LAUNCH_DELAY_MS}`);
+  }
+  return value;
+}
+
+function assertValidItemIdList(
+  value: unknown,
+  operation: string,
+  field: string,
+  fail: (op: string, message: string) => never,
+): string[] {
+  if (!Array.isArray(value)) {
+    fail(operation, `${field} must be an array of strings`);
+  }
+  const seen = new Set<string>();
+  const sanitized: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const raw = value[i];
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+      fail(operation, `${field}[${i}] must be a non-empty string`);
+    }
+    const id = raw.trim();
+    if (seen.has(id)) {
+      fail(operation, `${field} contains duplicate item id "${id}"`);
+    }
+    seen.add(id);
+    sanitized.push(id);
+  }
+  return sanitized;
+}
+
+export function assertValidSetLaunchProfilePayload(
+  value: unknown,
+  operation: string,
+): SetLaunchProfilePayload {
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'set_launch_profile payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_SET_LAUNCH_PROFILE_KEYS.has(key)) {
+      invalidArgument(operation, `set_launch_profile payload contains unsupported field "${key}"`);
+    }
+  }
+  if (typeof value.target_id !== 'string' || value.target_id.trim().length === 0) {
+    invalidArgument(operation, 'target_id must be a non-empty string');
+  }
+  let item_ids: string[] | null;
+  if (value.item_ids === null) {
+    item_ids = null;
+  } else {
+    item_ids = assertValidItemIdList(value.item_ids, operation, 'item_ids', invalidArgument);
+  }
+
+  const sanitized: SetLaunchProfilePayload = {
+    target_id: value.target_id.trim(),
+    item_ids,
+  };
+  if (value.delay_ms !== undefined) {
+    sanitized.delay_ms = assertValidDelayMs(
+      value.delay_ms,
+      operation,
+      'delay_ms',
+      invalidArgument,
+    );
+  }
+  return sanitized;
+}
+
+export function assertValidLaunchTargetGroupPayload(
+  value: unknown,
+  operation: string,
+): LaunchTargetGroupPayload {
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'launch_target_group payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_LAUNCH_TARGET_GROUP_KEYS.has(key)) {
+      invalidArgument(operation, `launch_target_group payload contains unsupported field "${key}"`);
+    }
+  }
+  if (typeof value.target_id !== 'string' || value.target_id.trim().length === 0) {
+    invalidArgument(operation, 'target_id must be a non-empty string');
+  }
+
+  const sanitized: LaunchTargetGroupPayload = {
+    target_id: value.target_id.trim(),
+  };
+  if (value.item_ids !== undefined) {
+    sanitized.item_ids = assertValidItemIdList(
+      value.item_ids,
+      operation,
+      'item_ids',
+      invalidArgument,
+    );
+  }
+  if (value.delay_ms !== undefined) {
+    sanitized.delay_ms = assertValidDelayMs(
+      value.delay_ms,
+      operation,
+      'delay_ms',
+      invalidArgument,
+    );
+  }
+  return sanitized;
+}
+
+export function validateLaunchProfileEntry(
+  value: unknown,
+  operation: string,
+  targetKey: string,
+): LaunchProfileEntry {
+  if (!isRecord(value)) {
+    invalidResponse(operation, `profiles.targets["${targetKey}"] must be an object`);
+  }
+  const item_ids = assertValidItemIdList(
+    value.item_ids,
+    operation,
+    `profiles.targets["${targetKey}"].item_ids`,
+    invalidResponse,
+  );
+  const delay_ms = assertValidDelayMs(
+    value.delay_ms,
+    operation,
+    `profiles.targets["${targetKey}"].delay_ms`,
+    invalidResponse,
+  );
+  return { item_ids, delay_ms };
+}
+
+export function validateLaunchProfilesState(
+  value: unknown,
+  operation: string,
+): LaunchProfilesState {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'launch profiles payload must be an object');
+  }
+  if (typeof value.version !== 'number' || !Number.isInteger(value.version) || value.version < 1) {
+    invalidResponse(operation, 'launch profiles version must be a positive integer');
+  }
+  const default_delay_ms = assertValidDelayMs(
+    value.default_delay_ms,
+    operation,
+    'default_delay_ms',
+    invalidResponse,
+  );
+  if (!isRecord(value.targets)) {
+    invalidResponse(operation, 'launch profiles targets must be an object');
+  }
+  const targets: Record<string, LaunchProfileEntry> = {};
+  for (const [key, entry] of Object.entries(value.targets)) {
+    if (key.trim().length === 0) {
+      invalidResponse(operation, 'launch profiles target key must be a non-empty string');
+    }
+    targets[key] = validateLaunchProfileEntry(entry, operation, key);
+  }
+  return {
+    version: value.version,
+    default_delay_ms,
+    targets,
+  };
+}
+
+export function validateSetLaunchProfileResult(
+  value: unknown,
+  operation: string,
+): SetLaunchProfileResult {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'set_launch_profile response must be an object');
+  }
+  if (typeof value.target_id !== 'string' || value.target_id.trim().length === 0) {
+    invalidResponse(operation, 'set_launch_profile response.target_id must be a non-empty string');
+  }
+  if (typeof value.configured !== 'boolean') {
+    invalidResponse(operation, 'set_launch_profile response.configured must be a boolean');
+  }
+  let item_ids: string[] | null;
+  if (value.item_ids === null) {
+    item_ids = null;
+  } else {
+    item_ids = assertValidItemIdList(value.item_ids, operation, 'item_ids', invalidResponse);
+  }
+  const delay_ms = assertValidDelayMs(
+    value.delay_ms,
+    operation,
+    'delay_ms',
+    invalidResponse,
+  );
+  const profiles = validateLaunchProfilesState(value.profiles, operation);
+  return {
+    target_id: value.target_id.trim(),
+    configured: value.configured,
+    item_ids,
+    delay_ms,
+    profiles,
+  };
+}
+
+export function validateLaunchGroupResult(
+  value: unknown,
+  operation: string,
+): LaunchGroupResult {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'launch_target_group response must be an object');
+  }
+  if (typeof value.target_id !== 'string' || value.target_id.trim().length === 0) {
+    invalidResponse(operation, 'launch_target_group response.target_id must be a non-empty string');
+  }
+  for (const field of ['total', 'launched', 'skipped_missing', 'failed'] as const) {
+    const num = value[field];
+    if (typeof num !== 'number' || !Number.isInteger(num) || num < 0) {
+      invalidResponse(operation, `launch_target_group response.${field} must be a non-negative integer`);
+    }
+  }
+  if (!Array.isArray(value.results)) {
+    invalidResponse(operation, 'launch_target_group response.results must be an array');
+  }
+  const results: LaunchGroupItemResult[] = value.results.map((entry, idx) => {
+    if (!isRecord(entry)) {
+      invalidResponse(operation, `launch_target_group results[${idx}] must be an object`);
+    }
+    if (typeof entry.id !== 'string' || entry.id.trim().length === 0) {
+      invalidResponse(operation, `launch_target_group results[${idx}].id must be a non-empty string`);
+    }
+    if (typeof entry.name !== 'string') {
+      invalidResponse(operation, `launch_target_group results[${idx}].name must be a string`);
+    }
+    if (
+      typeof entry.status !== 'string' ||
+      !VALID_LAUNCH_GROUP_ITEM_STATUSES.has(entry.status as LaunchGroupItemStatus)
+    ) {
+      invalidResponse(
+        operation,
+        `launch_target_group results[${idx}].status must be "launched", "skipped_missing", or "failed"`,
+      );
+    }
+    if (entry.error !== null && typeof entry.error !== 'string') {
+      invalidResponse(operation, `launch_target_group results[${idx}].error must be a string or null`);
+    }
+    return {
+      id: entry.id,
+      name: entry.name,
+      status: entry.status as LaunchGroupItemStatus,
+      error: entry.error,
+    };
+  });
+
+  return {
+    target_id: value.target_id.trim(),
+    total: value.total as number,
+    launched: value.launched as number,
+    skipped_missing: value.skipped_missing as number,
+    failed: value.failed as number,
+    results,
+  };
 }

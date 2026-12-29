@@ -24,7 +24,10 @@ function getReadyApi(
     typeof api.get_settings === 'function' ||
     typeof api.get_hotkey_settings === 'function' ||
     typeof api.set_hotkey_settings === 'function' ||
-    typeof api.hide_to_tray === 'function'
+    typeof api.hide_to_tray === 'function' ||
+    typeof api.get_launch_profiles === 'function' ||
+    typeof api.set_launch_profile === 'function' ||
+    typeof api.launch_target_group === 'function'
   ) {
     return api;
   }

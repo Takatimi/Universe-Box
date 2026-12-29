@@ -7,11 +7,13 @@ import {
   Folder,
   Globe,
   Link2,
+  Loader2,
   Orbit as OrbitIcon,
   Pause,
   Pin,
   Play,
   Plus,
+  Rocket,
   Settings,
   Sparkles,
   Undo2,
@@ -60,14 +62,26 @@ import {
   isSameHotkeyDraft,
   resolveEscapeAction,
 } from './hotkey'
+import { LaunchConfirmModal, LaunchProfileModal } from './LaunchModals'
+import {
+  createLaunchProfilesController,
+  formatLaunchGroupSummary,
+  resolveTargetLaunchPlan,
+  type LaunchProfilesControllerState,
+} from './launchProfiles'
 import * as mock from './mock'
 import type {
   AppearanceSettings,
   DesktopItem,
   HotkeySettingsPayload,
   HotkeySettingsState,
+  LaunchGroupResult,
+  LaunchProfilesState,
+  LaunchTargetGroupPayload,
   PickMode,
   PinKind,
+  SetLaunchProfilePayload,
+  SetLaunchProfileResult,
   SettingsSnapshot,
   Target,
   TargetPatch,
@@ -110,6 +124,9 @@ type Adapter = {
   getHotkeySettings?(): Promise<HotkeySettingsState>
   setHotkeySettings?(payload: HotkeySettingsPayload): Promise<HotkeySettingsState>
   hideToTray?(): Promise<unknown>
+  getLaunchProfiles?(): Promise<LaunchProfilesState>
+  setLaunchProfile?(payload: SetLaunchProfilePayload): Promise<SetLaunchProfileResult>
+  launchTargetGroup?(payload: LaunchTargetGroupPayload): Promise<LaunchGroupResult>
   onDesktopChanged(callback: () => void): Promise<() => void>
   onWindowVisibilityChanged(callback: (visible: boolean) => void): Promise<() => void>
 }
@@ -135,6 +152,10 @@ type State = {
   drag: DragClassifyState
   modalMode: BridgeModalMode
   settings: SettingsControllerState
+  launchProfiles: LaunchProfilesControllerState
+  launchConfigTargetId: string | null
+  launchConfirmTargetId: string | null
+  launchConfigError: string | null
   rollbackStack: RollbackBatch[]
   shockwaveTick: number
   toast: ToastMessage | null
@@ -193,6 +214,12 @@ function formatError(reason: unknown): string {
     if (code === 'TARGET_NOT_FOUND') return '目标星球或卫星不存在，请刷新'
     if (code === 'IO_ERROR') return '归类数据持久化失败，已保留原状态'
     if (code === 'ACCESS_DENIED') return '权限不足，操作未能完成'
+    if (code === 'BUSY') {
+      if ('message' in reason && typeof (reason as { message?: unknown }).message === 'string') {
+        return (reason as { message: string }).message
+      }
+      return '已有批量启动任务正在执行，请稍候再试'
+    }
     if ('message' in reason && typeof (reason as { message?: unknown }).message === 'string') {
       return (reason as { message: string }).message
     }
@@ -239,6 +266,10 @@ function mount(api: Adapter, demo: boolean) {
     set({ settings: nextSettings })
   })
 
+  const launchController = createLaunchProfilesController(api, nextLaunchProfiles => {
+    set({ launchProfiles: nextLaunchProfiles })
+  })
+
   const useStore = create<State>(() => ({
     activeMainId: null,
     openDrawerTarget: null,
@@ -251,6 +282,10 @@ function mount(api: Adapter, demo: boolean) {
     drag: INITIAL_DRAG_STATE,
     modalMode: null,
     settings: settingsController.getState(),
+    launchProfiles: launchController.getState(),
+    launchConfigTargetId: null,
+    launchConfirmTargetId: null,
+    launchConfigError: null,
     rollbackStack: [],
     shockwaveTick: 0,
     toast: null,
@@ -322,11 +357,19 @@ function mount(api: Adapter, demo: boolean) {
       const drawerStillValid =
         state.openDrawerTarget !== null &&
         data.targets.some(t => t.id === state.openDrawerTarget?.id)
+      const launchConfigStillValid =
+        state.launchConfigTargetId !== null &&
+        data.targets.some(t => t.id === state.launchConfigTargetId)
+      const launchConfirmStillValid =
+        state.launchConfirmTargetId !== null &&
+        data.targets.some(t => t.id === state.launchConfirmTargetId)
       set({
         data,
         error: undefined,
         activeMainId: nextMainId,
         openDrawerTarget: drawerStillValid ? state.openDrawerTarget : null,
+        launchConfigTargetId: launchConfigStillValid ? state.launchConfigTargetId : null,
+        launchConfirmTargetId: launchConfirmStillValid ? state.launchConfirmTargetId : null,
       })
       if (
         (!settingsController.getState().loaded && api.getSettings) ||
@@ -335,6 +378,13 @@ function mount(api: Adapter, demo: boolean) {
           settingsController.getState().hotkeySupported)
       ) {
         void settingsController.load(true)
+      }
+      if (
+        api.getLaunchProfiles &&
+        !launchController.getState().loaded &&
+        launchController.getState().supported
+      ) {
+        void launchController.load(true)
       }
     },
     visible => {
@@ -533,6 +583,89 @@ function mount(api: Adapter, demo: boolean) {
         showToast(demo ? `正在极速启动：${item.name}` : `已请求启动：${item.name}`, 'info')
       })
       .catch(fail)
+  }
+
+  function executeLaunchTargetGroup(target: Target) {
+    void launchController.launchTarget(target.id).then(outcome => {
+      if (outcome.ok) {
+        if (outcome.result.launched > 0) {
+          triggerShockwave()
+        }
+        const feedback = formatLaunchGroupSummary(target.name, outcome.result, { demo })
+        showToast(feedback.text, feedback.tone)
+      } else {
+        showToast(outcome.message, 'error')
+      }
+    })
+  }
+
+  function requestLaunchTargetGroup(target: Target) {
+    const st = useStore.getState()
+    if (st.launchProfiles.busyTargetId !== null) {
+      showToast('正在执行星球一键启动，请等待当前批次完成', 'error')
+      return
+    }
+    if (!st.launchProfiles.supported) {
+      showToast('当前运行环境未接入桌面桥接，暂不支持星球一键启动', 'error')
+      return
+    }
+    const items = st.data?.items ?? []
+    const plan = resolveTargetLaunchPlan(target.id, items, st.launchProfiles.profiles)
+    if (!plan.canLaunch) {
+      showToast(plan.disabledReason ?? '当前星球暂无可启动项', 'info')
+      return
+    }
+    if (plan.needsConfirm) {
+      set({ launchConfirmTargetId: target.id })
+      return
+    }
+    executeLaunchTargetGroup(target)
+  }
+
+  function handleSaveLaunchProfile(targetId: string, itemIds: string[], delayMs: number) {
+    set({ launchConfigError: null })
+    const targetName =
+      useStore.getState().data?.targets.find(t => t.id === targetId)?.name ?? '当前星球'
+    void launchController
+      .saveProfile({
+        target_id: targetId,
+        item_ids: itemIds,
+        delay_ms: delayMs,
+      })
+      .then(outcome => {
+        if (outcome.ok) {
+          set({ launchConfigTargetId: null, launchConfigError: null })
+          showToast(
+            demo
+              ? `已在预览中保存「${targetName}」启动配置（${itemIds.length} 项，间隔 ${delayMs}ms）`
+              : `已保存「${targetName}」场景启动配置（${itemIds.length} 项，间隔 ${delayMs}ms）`,
+            'info',
+          )
+        } else {
+          set({ launchConfigError: outcome.message })
+          showToast(outcome.message, 'error')
+        }
+      })
+  }
+
+  function handleResetLaunchProfile(targetId: string) {
+    set({ launchConfigError: null })
+    const targetName =
+      useStore.getState().data?.targets.find(t => t.id === targetId)?.name ?? '当前星球'
+    void launchController.resetProfile(targetId).then(outcome => {
+      if (outcome.ok) {
+        set({ launchConfigError: null })
+        showToast(
+          demo
+            ? `已在预览中恢复「${targetName}」默认启动（启动全部未失联项）`
+            : `已恢复「${targetName}」默认启动（启动本星全部未失联项）`,
+          'info',
+        )
+      } else {
+        set({ launchConfigError: outcome.message })
+        showToast(outcome.message, 'error')
+      }
+    })
   }
 
   function createPlanet(name: string, planetType: PlanetVisualTypeId) {
@@ -743,6 +876,10 @@ function mount(api: Adapter, demo: boolean) {
     const drag = useStore(s => s.drag)
     const modalMode = useStore(s => s.modalMode)
     const settings = useStore(s => s.settings)
+    const launchProfiles = useStore(s => s.launchProfiles)
+    const launchConfigTargetId = useStore(s => s.launchConfigTargetId)
+    const launchConfirmTargetId = useStore(s => s.launchConfirmTargetId)
+    const launchConfigError = useStore(s => s.launchConfigError)
     const rollbackStack = useStore(s => s.rollbackStack)
     const shockwaveTick = useStore(s => s.shockwaveTick)
     const error = useStore(s => s.error)
@@ -856,7 +993,9 @@ function mount(api: Adapter, demo: boolean) {
         const st = useStore.getState()
         return {
           settingsOpen: st.settings.open,
-          modalOpen: Boolean(st.modalMode),
+          modalOpen: Boolean(
+            st.modalMode || st.launchConfigTargetId || st.launchConfirmTargetId,
+          ),
           input: searchInputRef.current,
         }
       })
@@ -866,7 +1005,15 @@ function mount(api: Adapter, demo: boolean) {
     useEffect(() => {
       function onKeyDown(e: KeyboardEvent) {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-          if (hotkeyRecordingRef.current || useStore.getState().settings.open) return
+          const st = useStore.getState()
+          if (
+            hotkeyRecordingRef.current ||
+            st.settings.open ||
+            st.launchConfigTargetId ||
+            st.launchConfirmTargetId
+          ) {
+            return
+          }
           e.preventDefault()
           searchInputRef.current?.focus()
           searchInputRef.current?.select()
@@ -878,6 +1025,8 @@ function mount(api: Adapter, demo: boolean) {
           const action = resolveEscapeAction({
             isDragging: isAnyDragActive(st.drag) || draggingItemIdRef !== null,
             isRecordingHotkey: hotkeyRecordingRef.current,
+            launchConfirmOpen: Boolean(st.launchConfirmTargetId),
+            launchConfigOpen: Boolean(st.launchConfigTargetId),
             settingsOpen: st.settings.open,
             modalOpen: Boolean(st.modalMode),
             drawerOpen: Boolean(st.openDrawerTarget),
@@ -896,6 +1045,20 @@ function mount(api: Adapter, demo: boolean) {
           if (action === 'cancel-hotkey-recording') {
             e.preventDefault()
             setHotkeyRecording(false)
+            return
+          }
+          if (action === 'close-launch-confirm') {
+            e.preventDefault()
+            if (st.launchProfiles.busyTargetId === null) {
+              set({ launchConfirmTargetId: null })
+            }
+            return
+          }
+          if (action === 'close-launch-config') {
+            e.preventDefault()
+            if (!st.launchProfiles.busySaving) {
+              set({ launchConfigTargetId: null, launchConfigError: null })
+            }
             return
           }
           if (action === 'close-settings') {
@@ -937,7 +1100,15 @@ function mount(api: Adapter, demo: boolean) {
           }
         }
         if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          if (hotkeyRecordingRef.current || useStore.getState().settings.open) return
+          const st = useStore.getState()
+          if (
+            hotkeyRecordingRef.current ||
+            st.settings.open ||
+            st.launchConfigTargetId ||
+            st.launchConfirmTargetId
+          ) {
+            return
+          }
           const tag = (e.target as HTMLElement | null)?.tagName
           if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
             e.preventDefault()
@@ -1090,6 +1261,46 @@ function mount(api: Adapter, demo: boolean) {
       return sortItems(items.filter(i => i.targetId === openDrawerTarget.id))
     }, [items, openDrawerTarget])
 
+    const activeMainLaunchPlan = useMemo(
+      () =>
+        activeMain
+          ? resolveTargetLaunchPlan(activeMain.id, items, launchProfiles.profiles)
+          : null,
+      [activeMain, items, launchProfiles.profiles],
+    )
+
+    const drawerLaunchPlan = useMemo(
+      () =>
+        openDrawerTarget
+          ? resolveTargetLaunchPlan(openDrawerTarget.id, items, launchProfiles.profiles)
+          : null,
+      [openDrawerTarget, items, launchProfiles.profiles],
+    )
+
+    const launchConfigTarget = useMemo(
+      () =>
+        launchConfigTargetId
+          ? targets.find(t => t.id === launchConfigTargetId) ?? null
+          : null,
+      [launchConfigTargetId, targets],
+    )
+
+    const launchConfirmTarget = useMemo(
+      () =>
+        launchConfirmTargetId
+          ? targets.find(t => t.id === launchConfirmTargetId) ?? null
+          : null,
+      [launchConfirmTargetId, targets],
+    )
+
+    const launchConfirmPlan = useMemo(
+      () =>
+        launchConfirmTarget
+          ? resolveTargetLaunchPlan(launchConfirmTarget.id, items, launchProfiles.profiles)
+          : null,
+      [launchConfirmTarget, items, launchProfiles.profiles],
+    )
+
     // Motion is active only when user enabled it, BOTH host & document visible, no reduced-motion, AND NOT dragging
     const effectiveVisible = windowVisible && docVisible
     const motionActive = isOrbitMotionActive({
@@ -1218,6 +1429,16 @@ function mount(api: Adapter, demo: boolean) {
         set({ modalMode: { type: 'add-external', defaultTargetId: targetId } }),
       [],
     )
+    const handleLaunchGroupFromDrawer = useCallback((target: Target) => {
+      requestLaunchTargetGroup(target)
+    }, [])
+    const handleOpenLaunchConfig = useCallback((targetId: string) => {
+      set({
+        launchConfigTargetId: targetId,
+        launchConfigError: null,
+        modalMode: null,
+      })
+    }, [])
 
     // Quick-put destination: open drawer target if any, else active main planet
     const quickAssignTarget = useMemo(() => {
@@ -1396,6 +1617,44 @@ function mount(api: Adapter, demo: boolean) {
               </nav>
 
               <div className="rail-aux-group">
+                {activeMain && (
+                  <button
+                    id="btnRailLaunchActive"
+                    type="button"
+                    className={`rail-item rail-launch-btn${
+                      launchProfiles.busyTargetId === activeMain.id ? ' is-busy' : ''
+                    }`}
+                    disabled={
+                      !launchProfiles.supported ||
+                      launchProfiles.busyTargetId !== null ||
+                      !activeMainLaunchPlan?.canLaunch
+                    }
+                    aria-busy={launchProfiles.busyTargetId === activeMain.id}
+                    title={
+                      launchProfiles.busyTargetId !== null
+                        ? '正在执行星球一键启动，请稍候…'
+                        : !launchProfiles.supported
+                          ? '当前运行环境暂不支持星球一键启动'
+                          : activeMainLaunchPlan?.canLaunch
+                            ? `一键启动「${activeMain.name}」的 ${activeMainLaunchPlan.launchableCount} 项（间隔 ${activeMainLaunchPlan.delayMs}ms）`
+                            : `${activeMain.name}：${activeMainLaunchPlan?.disabledReason ?? '暂无可启动项'}`
+                    }
+                    onClick={() => requestLaunchTargetGroup(activeMain)}
+                  >
+                    <span className="rail-item-left">
+                      {launchProfiles.busyTargetId === activeMain.id ? (
+                        <Loader2 size={15} className="shrink-0 launch-spin-icon" />
+                      ) : (
+                        <Rocket size={15} className="shrink-0 rail-launch-icon" />
+                      )}
+                      <span className="rail-label truncate">
+                        {launchProfiles.busyTargetId === activeMain.id
+                          ? '启动中…'
+                          : `一键启动 (${activeMainLaunchPlan?.launchableCount ?? 0})`}
+                      </span>
+                    </span>
+                  </button>
+                )}
                 {api.createTarget && (
                   <button
                     id="btnAddSatelliteRail"
@@ -1444,7 +1703,12 @@ function mount(api: Adapter, demo: boolean) {
                       settingsController.cancel()
                       return
                     }
-                    set({ modalMode: null })
+                    set({
+                      modalMode: null,
+                      launchConfigTargetId: null,
+                      launchConfirmTargetId: null,
+                      launchConfigError: null,
+                    })
                     settingsController.open('general')
                     if (api.getSettings || api.getHotkeySettings) {
                       void settingsController.load(true)
@@ -1609,8 +1873,16 @@ function mount(api: Adapter, demo: boolean) {
                 canUpdateTarget={Boolean(api.updateTarget)}
                 canPickExternal={Boolean(api.pickExternalItems)}
                 canRemoveExternal={Boolean(api.removeExternalItem)}
+                launchPlan={drawerLaunchPlan}
+                canLaunchGroup={launchProfiles.supported}
+                isLaunchingThisTarget={Boolean(
+                  openDrawerTarget && launchProfiles.busyTargetId === openDrawerTarget.id,
+                )}
+                isAnyLaunching={launchProfiles.busyTargetId !== null}
                 onClose={handleCloseDrawer}
                 onLaunchItem={launch}
+                onLaunchGroup={handleLaunchGroupFromDrawer}
+                onOpenLaunchConfig={handleOpenLaunchConfig}
                 onTogglePinItem={handleTogglePinItem}
                 onTogglePinTarget={handleTogglePinTarget}
                 onAssignItem={handleAssignFromDrawer}
@@ -1758,6 +2030,31 @@ function mount(api: Adapter, demo: boolean) {
           onPickExternal={pickExternal}
         />
 
+        {/* Planet / Satellite Scene Launch Config & >5 Safety Confirm Modals */}
+        <LaunchProfileModal
+          target={launchConfigTarget}
+          items={items}
+          profiles={launchProfiles.profiles}
+          supported={launchProfiles.supported}
+          busySaving={launchProfiles.busySaving}
+          demo={demo}
+          error={launchConfigError}
+          onClose={() => set({ launchConfigTargetId: null, launchConfigError: null })}
+          onSave={handleSaveLaunchProfile}
+          onResetDefault={handleResetLaunchProfile}
+        />
+
+        <LaunchConfirmModal
+          target={launchConfirmTarget}
+          plan={launchConfirmPlan}
+          busyLaunching={launchProfiles.busyTargetId !== null}
+          onClose={() => set({ launchConfirmTargetId: null })}
+          onConfirm={target => {
+            set({ launchConfirmTargetId: null })
+            executeLaunchTargetGroup(target)
+          }}
+        />
+
         {/* Compact Settings Panel (General: Autostart + Global Hotkey; Appearance: Live Preview) */}
         <SettingsPanel
           state={settings}
@@ -1837,6 +2134,9 @@ function mount(api: Adapter, demo: boolean) {
   void session.start()
   if (api.getSettings || api.getHotkeySettings) {
     void settingsController.load(true)
+  }
+  if (api.getLaunchProfiles) {
+    void launchController.load(true)
   }
   window.addEventListener('pagehide', session.stop)
   function restore(event: PageTransitionEvent) {
