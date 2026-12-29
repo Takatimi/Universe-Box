@@ -2,6 +2,28 @@
 
 All notable changes to **Universe Box** are documented in this file.
 
+## [0.2.0] - 2026-12-29
+
+功能 1 离线集成候选版本，在 `0.1.0`（`ccdfc97`）全部轻量化与增量扫描成果之上新增轻量零开销的全局快捷键一键呼出 / 收起能力。
+
+### Added
+
+- **全局快捷键原生后端（`9ed3c42`）**
+  - 新增 `backend/hotkey.py`：使用 Windows 原生 `user32.RegisterHotKey` / `UnregisterHotKey`（带 `MOD_NOREPEAT`）与 `comctl32.SetWindowSubclass` 直接挂载宿主 WinForms 窗口 `WM_HOTKEY (0x0312)` 消息循环，零轮询线程、零 `WH_KEYBOARD_LL`、零新增外部依赖。
+  - 独立持久化 `%LOCALAPPDATA%\Universe Box\hotkey.json`（默认 `{ enabled: true, accelerator: "Alt+Space", focus_search: true }`），首次缺失零写入、损坏自动回退默认值，不触碰 `workspace.json`（`SCHEMA_VERSION = 2`）及 `appearance.json`。
+  - 双 ID 原子切换与冲突回滚：启动遇占用优雅降级为 `status: "conflict"`；运行时切换新热键若冲突或写盘失败，自动回滚保留原可用热键且不覆盖已生效配置；正常退出与窗口关闭时彻底注销并卸载子类，保证 0 残留与 0 GDI/USER 句柄泄漏。
+  - 桥接扩展（`backend/bridge.py`、`backend/__main__.py`、`backend/service.py`）：沿用统一 `{ ok, data | error }` 信封规范新增 `get_hotkey_settings`、`set_hotkey_settings`、`hide_to_tray`；呼出时恢复窗口置前并按需经现有 `pump` 派发 `ub:hotkey-show`（`{ focusSearch: true }`，零额外桌面扫描），前台可见时再次触发自动收进系统托盘。
+- **全局快捷键设置界面与交互闭环（`e4b0420`）**
+  - 新增 `src/hotkey.ts` 与前端桥接命令/校验（`src/native/commands.ts`、`validators.ts`、`types.ts`、`bridge.ts`），并在设置面板（`src/SettingsPanel.tsx`、`src/appearance.ts`）常规页新增全局快捷键开关、快捷键录制器、呼出自动聚焦搜索开关、实时状态徽章、冲突/错误中文提示与恢复默认。
+  - 接入 `ub:hotkey-show` 自动聚焦并全选顶部搜索框（不打断打开中的设置/弹窗）；实现窗口内 `Esc` 四级优先级（拖拽保护 → 取消快捷键录制 → 关闭设置/弹窗/抽屉 → 清空搜索词 → 调用 `hide_to_tray` 收进系统托盘）。
+  - 新增完整前后端自动化测试：`src/hotkey.test.mjs` 与 `tests/test_hotkey.py`（覆盖组合键规范化与校验、零写入持久化与损坏恢复、冲突回滚、切换与 `Esc` 优先级、真实 Win32 注册/切换/1409 冲突回滚/GDI & USER 句柄零增量/退出注销）。
+
+### Verification Summary (`v0.2.0` Offline Release Candidate)
+
+- 严格离线集成基线：`ccdfc97`（`v0.1.0`）+ `--no-ff` 合入后端 `9ed3c42` 与前端 `e4b0420`，零冲突且 `0.1.0` 增量扫描与前后端轻量化零回退。
+- 版本统一：`package.json`、`src/main.tsx`、`backend/__init__.py` 统一更新为 `0.2.0`，保持 `workspace.json` `SCHEMA_VERSION = 2` 不变。
+- 离线全量验证覆盖两次连续干净构建（`tsc --noEmit` + `vite build` + `node scripts/build-preview.mjs`）`dist/` 与 `preview/preview.html` 字节与 SHA-256 一致性、`backend.ui.verify_build` 校验、前端全套 `node --test src/*.test.mjs` 及后端全套 Python `unittest`。
+
 ## [0.1.0] - 2026-12-29
 
 Universe Box 首个集成候选版本，整合 M1 桌面安全基线、M2 多星系全景工作台、设置与外观无障碍增强，以及独立 QA 签收的三线优化（增量扫描与 `QA-9D-01` 修复、前端轻量化、后端宿主轻量化）。
