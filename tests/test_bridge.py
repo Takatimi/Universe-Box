@@ -639,6 +639,9 @@ class Bridge(unittest.TestCase):
                 "get_settings",
                 "get_hotkey_settings",
                 "set_hotkey_settings",
+                "get_launch_profiles",
+                "set_launch_profile",
+                "launch_target_group",
                 "hide_to_tray",
                 "save_appearance",
                 "reset_appearance",
@@ -686,6 +689,16 @@ class Bridge(unittest.TestCase):
                              (api.set_hotkey_settings, ()), (api.set_hotkey_settings, ("Alt+Space",)),
                              (api.set_hotkey_settings, ({},)),
                              (api.set_hotkey_settings, ({"enabled": True}, "extra")),
+                             (api.get_launch_profiles, ("extra",)),
+                             (api.set_launch_profile, ()),
+                             (api.set_launch_profile, ("work",)),
+                             (api.set_launch_profile, ({},)),
+                             (api.set_launch_profile, ({"target_id": "work"},)),
+                             (api.set_launch_profile, ({"target_id": "work", "item_ids": []}, "extra")),
+                             (api.launch_target_group, ()),
+                             (api.launch_target_group, ("work",)),
+                             (api.launch_target_group, ({},)),
+                             (api.launch_target_group, ({"target_id": "work"}, "extra")),
                              (api.hide_to_tray, ("extra",))]:
             result = method(*args)
             self.assertFalse(result["ok"])
