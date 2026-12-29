@@ -637,6 +637,9 @@ class Bridge(unittest.TestCase):
             {
                 "get_workspace",
                 "get_settings",
+                "get_hotkey_settings",
+                "set_hotkey_settings",
+                "hide_to_tray",
                 "save_appearance",
                 "reset_appearance",
                 "set_autostart",
@@ -678,7 +681,12 @@ class Bridge(unittest.TestCase):
                              (api.commit_external_drop, ("nonce-1234", 123)),
                              (api.commit_external_drop, ("nonce-1234", "work", r"C:\evil.exe")),
                              (api.remove_external_item, ()), (api.remove_external_item, (123,)),
-                             (api.remove_external_item, ("id", "extra"))]:
+                             (api.remove_external_item, ("id", "extra")),
+                             (api.get_hotkey_settings, ("extra",)),
+                             (api.set_hotkey_settings, ()), (api.set_hotkey_settings, ("Alt+Space",)),
+                             (api.set_hotkey_settings, ({},)),
+                             (api.set_hotkey_settings, ({"enabled": True}, "extra")),
+                             (api.hide_to_tray, ("extra",))]:
             result = method(*args)
             self.assertFalse(result["ok"])
             self.assertEqual(result["error"]["code"], "INVALID_ARGUMENT")
