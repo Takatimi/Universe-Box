@@ -2,8 +2,19 @@ import type {
   AppearanceSettings,
   AppearanceTheme,
   AutostartStatus,
+  HotkeySettingsPayload,
+  HotkeySettingsState,
+  HotkeyStatus,
   SettingsSnapshot,
 } from './native/types'
+import {
+  DEFAULT_HOTKEY_ACCELERATOR,
+  DEFAULT_HOTKEY_SETTINGS,
+  extractHotkeyDraft,
+  isSameHotkeyDraft,
+  normalizeAccelerator,
+  normalizeHotkeySettingsState,
+} from './hotkey.ts'
 
 export const DEFAULT_APPEARANCE: Readonly<AppearanceSettings> = Object.freeze({
   theme: 'deep_space',
@@ -538,6 +549,8 @@ export type SettingsApiAdapter = {
   setAutostart?: (enabled: boolean) => Promise<SettingsSnapshot>
   saveAppearance?: (appearance: AppearanceSettings) => Promise<SettingsSnapshot>
   resetAppearance?: () => Promise<SettingsSnapshot>
+  getHotkeySettings?: () => Promise<HotkeySettingsState>
+  setHotkeySettings?: (payload: HotkeySettingsPayload) => Promise<HotkeySettingsState>
 }
 
 export type SettingsControllerState = {
@@ -552,11 +565,23 @@ export type SettingsControllerState = {
   busyAppearance: boolean
   autostartError: string | null
   appearanceError: string | null
+  hotkeySupported: boolean
+  hotkeyLoaded: boolean
+  savedHotkey: HotkeySettingsState
+  draftHotkey: HotkeySettingsPayload
+  busyHotkey: boolean
+  hotkeyError: string | null
+}
+
+function getErrorCode(reason: unknown): string {
+  return reason && typeof reason === 'object' && 'code' in reason
+    ? String((reason as { code?: unknown }).code)
+    : ''
 }
 
 function formatSettingsError(reason: unknown, fallback: string): string {
   if (reason && typeof reason === 'object') {
-    const code = 'code' in reason ? String((reason as { code?: unknown }).code) : ''
+    const code = getErrorCode(reason)
     if (code === 'NOT_READY') return '应用尚未就绪，请稍后重试'
     if (code === 'INVALID_ARGUMENT') return '设置参数无效，已保留实际状态'
     if (code === 'ACCESS_DENIED') {
@@ -578,16 +603,39 @@ function formatSettingsError(reason: unknown, fallback: string): string {
   return fallback
 }
 
+function formatHotkeyError(reason: unknown, fallback: string): string {
+  if (reason && typeof reason === 'object') {
+    const code = getErrorCode(reason)
+    const rawMsg =
+      'message' in reason && typeof (reason as { message?: unknown }).message === 'string'
+        ? (reason as { message: string }).message.trim()
+        : ''
+    if (code === 'INVALID_ARGUMENT') {
+      return rawMsg || '快捷键参数无效，请重新录制合法组合键'
+    }
+    if (code === 'NOT_READY') return '应用尚未就绪，请稍后重试'
+    if (code === 'IO_ERROR') {
+      return rawMsg || '全局快捷键保存失败，已重读实际状态'
+    }
+    if (code === 'BRIDGE_ERROR' || code === 'PYWEBVIEW_UNAVAILABLE') {
+      return '当前运行环境未接入桌面快捷键桥接，暂不可修改全局快捷键'
+    }
+    if (rawMsg) return rawMsg
+  }
+  return fallback
+}
+
 /**
  * Pure settings state controller coordinating live appearance preview (zero disk writes),
  * cancel/Esc revert, save + restart restore, reset-appearance-only isolation,
- * explicit autostart toggle, conflict protection, and automatic re-read recovery on errors.
+ * explicit autostart toggle, conflict protection, global hotkey settings, and automatic re-read recovery on errors.
  */
 export function createSettingsController(
   api: SettingsApiAdapter,
   onChange?: (state: SettingsControllerState) => void,
 ) {
   const supported = Boolean(api.getSettings)
+  const initialHotkeySupported = Boolean(api.getHotkeySettings && api.setHotkeySettings)
   let state: SettingsControllerState = {
     supported,
     loaded: false,
@@ -600,6 +648,12 @@ export function createSettingsController(
     busyAppearance: false,
     autostartError: null,
     appearanceError: null,
+    hotkeySupported: initialHotkeySupported,
+    hotkeyLoaded: false,
+    savedHotkey: { ...DEFAULT_HOTKEY_SETTINGS },
+    draftHotkey: extractHotkeyDraft(DEFAULT_HOTKEY_SETTINGS),
+    busyHotkey: false,
+    hotkeyError: null,
   }
 
   function emit(next: SettingsControllerState) {
@@ -619,6 +673,14 @@ export function createSettingsController(
     return !isSameAppearance(state.draftAppearance, state.savedAppearance)
   }
 
+  function isHotkeyDirty(): boolean {
+    return state.hotkeySupported && !isSameHotkeyDraft(state.draftHotkey, state.savedHotkey)
+  }
+
+  function isDirty(): boolean {
+    return isAppearanceDirty() || isHotkeyDirty()
+  }
+
   async function syncFromBackend(preserveDirtyDraft = true): Promise<SettingsSnapshot | null> {
     if (!api.getSettings) return null
     const snapshot = await api.getSettings()
@@ -634,10 +696,27 @@ export function createSettingsController(
     return snapshot
   }
 
+  async function syncHotkeyFromBackend(
+    preserveDirtyDraft = true,
+  ): Promise<HotkeySettingsState | null> {
+    if (!api.getHotkeySettings) return null
+    const raw = await api.getHotkeySettings()
+    const normalizedHotkey = normalizeHotkeySettingsState(raw)
+    const keepDraft = preserveDirtyDraft && state.open && isHotkeyDirty()
+    emit({
+      ...state,
+      hotkeySupported: Boolean(api.setHotkeySettings),
+      hotkeyLoaded: true,
+      savedHotkey: normalizedHotkey,
+      draftHotkey: keepDraft ? state.draftHotkey : extractHotkeyDraft(normalizedHotkey),
+    })
+    return normalizedHotkey
+  }
+
   let inFlightLoad: { promise: Promise<boolean>; silent: boolean } | null = null
 
   async function load(silentNotReady = false): Promise<boolean> {
-    if (!api.getSettings) return false
+    if (!api.getSettings && !api.getHotkeySettings) return false
     if (inFlightLoad) {
       if (!silentNotReady) inFlightLoad.silent = false
       return inFlightLoad.promise
@@ -648,28 +727,78 @@ export function createSettingsController(
     }
     entry.promise = (async () => {
       try {
-        await syncFromBackend(true)
-        emit({
-          ...state,
-          autostartError: null,
-          appearanceError: null,
-        })
-        return true
-      } catch (err) {
-        const code =
-          err && typeof err === 'object' && 'code' in err
-            ? String((err as { code?: unknown }).code)
-            : ''
-        if (entry.silent && (code === 'NOT_READY' || code === 'PYWEBVIEW_UNAVAILABLE')) {
-          return false
+        let settingsOk = !api.getSettings
+        let hotkeyOk = !api.getHotkeySettings
+
+        const tasks: Array<Promise<void>> = []
+
+        if (api.getSettings) {
+          tasks.push(
+            (async () => {
+              try {
+                await syncFromBackend(true)
+                emit({
+                  ...state,
+                  autostartError: null,
+                  appearanceError: null,
+                })
+                settingsOk = true
+              } catch (err) {
+                const code = getErrorCode(err)
+                if (entry.silent && (code === 'NOT_READY' || code === 'PYWEBVIEW_UNAVAILABLE')) {
+                  settingsOk = false
+                  return
+                }
+                const msg = formatSettingsError(err, '读取设置失败，请稍后重试')
+                emit({
+                  ...state,
+                  autostartError: msg,
+                  appearanceError: msg,
+                })
+                settingsOk = false
+              }
+            })(),
+          )
         }
-        const msg = formatSettingsError(err, '读取设置失败，请稍后重试')
-        emit({
-          ...state,
-          autostartError: msg,
-          appearanceError: msg,
-        })
-        return false
+
+        if (api.getHotkeySettings) {
+          tasks.push(
+            (async () => {
+              try {
+                await syncHotkeyFromBackend(true)
+                emit({
+                  ...state,
+                  hotkeyError: null,
+                })
+                hotkeyOk = true
+              } catch (err) {
+                const code = getErrorCode(err)
+                if (code === 'BRIDGE_ERROR' || code === 'PYWEBVIEW_UNAVAILABLE') {
+                  emit({
+                    ...state,
+                    hotkeySupported: false,
+                    hotkeyError: null,
+                  })
+                  hotkeyOk = true
+                  return
+                }
+                if (entry.silent && code === 'NOT_READY') {
+                  hotkeyOk = false
+                  return
+                }
+                const msg = formatHotkeyError(err, '读取全局快捷键状态失败，请稍后重试')
+                emit({
+                  ...state,
+                  hotkeyError: msg,
+                })
+                hotkeyOk = false
+              }
+            })(),
+          )
+        }
+
+        await Promise.all(tasks)
+        return settingsOk && hotkeyOk
       } finally {
         if (inFlightLoad === entry) {
           inFlightLoad = null
@@ -686,8 +815,10 @@ export function createSettingsController(
       open: true,
       activeTab: tab,
       draftAppearance: { ...state.savedAppearance },
+      draftHotkey: extractHotkeyDraft(state.savedHotkey),
       autostartError: null,
       appearanceError: null,
+      hotkeyError: null,
     })
   }
 
@@ -708,13 +839,43 @@ export function createSettingsController(
     })
   }
 
+  function updateHotkeyDraft(patch: Partial<HotkeySettingsPayload>) {
+    const merged: HotkeySettingsPayload = {
+      enabled: typeof patch.enabled === 'boolean' ? patch.enabled : state.draftHotkey.enabled,
+      accelerator:
+        typeof patch.accelerator === 'string' && patch.accelerator.trim().length > 0
+          ? patch.accelerator.trim()
+          : state.draftHotkey.accelerator,
+      focus_search:
+        typeof patch.focus_search === 'boolean'
+          ? patch.focus_search
+          : state.draftHotkey.focus_search,
+    }
+    const norm = normalizeAccelerator(merged.accelerator)
+    emit({
+      ...state,
+      draftHotkey: {
+        ...merged,
+        accelerator: norm.ok ? norm.accelerator : merged.accelerator,
+      },
+      hotkeyError: null,
+    })
+  }
+
+  function resetHotkeyDraftToDefault() {
+    const def = state.savedHotkey.default_accelerator || DEFAULT_HOTKEY_ACCELERATOR
+    updateHotkeyDraft({ accelerator: def })
+  }
+
   function cancel() {
     emit({
       ...state,
       open: false,
       draftAppearance: { ...state.savedAppearance },
+      draftHotkey: extractHotkeyDraft(state.savedHotkey),
       autostartError: null,
       appearanceError: null,
+      hotkeyError: null,
     })
   }
 
@@ -722,6 +883,16 @@ export function createSettingsController(
     if (!api.getSettings) return false
     try {
       await syncFromBackend(preserveDirtyDraft)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async function rereadHotkeyActualState(preserveDirtyDraft: boolean): Promise<boolean> {
+    if (!api.getHotkeySettings) return false
+    try {
+      await syncHotkeyFromBackend(preserveDirtyDraft)
       return true
     } catch {
       return false
@@ -777,7 +948,9 @@ export function createSettingsController(
     }
   }
 
-  async function saveDraft(): Promise<{ ok: boolean; message?: string }> {
+  async function saveAppearanceInternal(
+    closeOnSuccess: boolean,
+  ): Promise<{ ok: boolean; message?: string }> {
     if (!api.saveAppearance) {
       const msg = '当前宿主暂不支持保存外观设置'
       emit({ ...state, appearanceError: msg })
@@ -792,7 +965,7 @@ export function createSettingsController(
       emit({
         ...state,
         loaded: true,
-        open: false,
+        open: closeOnSuccess ? false : state.open,
         busyAppearance: false,
         appearanceError: null,
         savedAppearance: normalizedAppearance,
@@ -809,6 +982,161 @@ export function createSettingsController(
         appearanceError: msg,
       })
       return { ok: false, message: msg }
+    }
+  }
+
+  async function saveDraft(): Promise<{ ok: boolean; message?: string }> {
+    return saveAppearanceInternal(true)
+  }
+
+  async function saveHotkeyInternal(
+    closeOnSuccess: boolean,
+  ): Promise<{ ok: boolean; status?: HotkeyStatus; message?: string }> {
+    if (!api.setHotkeySettings || !state.hotkeySupported) {
+      const msg = '当前运行环境未接入桌面快捷键桥接，暂不可保存全局快捷键'
+      emit({ ...state, open: true, hotkeyError: msg })
+      return { ok: false, message: msg }
+    }
+
+    const validation = normalizeAccelerator(state.draftHotkey.accelerator)
+    if (!validation.ok) {
+      emit({ ...state, open: true, hotkeyError: validation.message })
+      return { ok: false, message: validation.message }
+    }
+
+    const payload: HotkeySettingsPayload = {
+      enabled: state.draftHotkey.enabled,
+      accelerator: validation.accelerator,
+      focus_search: state.draftHotkey.focus_search,
+    }
+
+    emit({ ...state, busyHotkey: true, hotkeyError: null })
+    try {
+      const nextRaw = await api.setHotkeySettings(payload)
+      const next = normalizeHotkeySettingsState(nextRaw)
+
+      if (next.status === 'conflict' || next.status === 'error') {
+        const msg =
+          next.error ??
+          (next.status === 'conflict'
+            ? `快捷键 ${payload.accelerator} 与系统或其他软件冲突，已保留原快捷键 ${next.accelerator}`
+            : '全局快捷键注册失败，请重试或更换组合键')
+        emit({
+          ...state,
+          hotkeyLoaded: true,
+          open: true,
+          busyHotkey: false,
+          savedHotkey: next,
+          hotkeyError: msg,
+        })
+        return { ok: false, status: next.status, message: msg }
+      }
+
+      emit({
+        ...state,
+        hotkeyLoaded: true,
+        open: closeOnSuccess ? false : state.open,
+        busyHotkey: false,
+        savedHotkey: next,
+        draftHotkey: extractHotkeyDraft(next),
+        hotkeyError: null,
+      })
+      return { ok: true, status: next.status }
+    } catch (err) {
+      const code = getErrorCode(err)
+      const msg = formatHotkeyError(err, '保存全局快捷键失败，已重读实际状态')
+      if (code === 'BRIDGE_ERROR' || code === 'PYWEBVIEW_UNAVAILABLE') {
+        emit({
+          ...state,
+          open: true,
+          hotkeySupported: false,
+          busyHotkey: false,
+          hotkeyError: msg,
+        })
+        return { ok: false, message: msg }
+      }
+      await rereadHotkeyActualState(true)
+      emit({
+        ...state,
+        open: true,
+        busyHotkey: false,
+        hotkeyError: msg,
+      })
+      return { ok: false, message: msg }
+    }
+  }
+
+  async function saveHotkey(): Promise<{ ok: boolean; status?: HotkeyStatus; message?: string }> {
+    return saveHotkeyInternal(true)
+  }
+
+  async function saveAll(): Promise<{
+    ok: boolean
+    savedAppearance: boolean
+    savedHotkey: boolean
+    status?: HotkeyStatus
+    message?: string
+  }> {
+    const appearanceDirty = isAppearanceDirty()
+    const hotkeyDirty = isHotkeyDirty()
+
+    if (!appearanceDirty && !hotkeyDirty) {
+      if (state.activeTab === 'appearance' && api.saveAppearance) {
+        const res = await saveAppearanceInternal(true)
+        return { ok: res.ok, savedAppearance: res.ok, savedHotkey: false, message: res.message }
+      }
+      if (
+        state.activeTab === 'general' &&
+        state.hotkeySupported &&
+        api.setHotkeySettings &&
+        (state.savedHotkey.status === 'conflict' || state.savedHotkey.status === 'error')
+      ) {
+        const res = await saveHotkeyInternal(true)
+        return {
+          ok: res.ok,
+          savedAppearance: false,
+          savedHotkey: res.ok,
+          status: res.status,
+          message: res.message,
+        }
+      }
+      cancel()
+      return { ok: true, savedAppearance: false, savedHotkey: false }
+    }
+
+    let didSaveAppearance = false
+    if (appearanceDirty) {
+      const appRes = await saveAppearanceInternal(!hotkeyDirty)
+      if (!appRes.ok) {
+        emit({ ...state, open: true, activeTab: 'appearance' })
+        return {
+          ok: false,
+          savedAppearance: false,
+          savedHotkey: false,
+          message: appRes.message,
+        }
+      }
+      didSaveAppearance = true
+    }
+
+    if (hotkeyDirty) {
+      const hkRes = await saveHotkeyInternal(true)
+      if (!hkRes.ok) {
+        emit({ ...state, open: true, activeTab: 'general' })
+        return {
+          ok: false,
+          savedAppearance: didSaveAppearance,
+          savedHotkey: false,
+          status: hkRes.status,
+          message: hkRes.message,
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      savedAppearance: didSaveAppearance,
+      savedHotkey: hotkeyDirty,
     }
   }
 
@@ -849,13 +1177,19 @@ export function createSettingsController(
     getState,
     getEffectiveAppearance,
     isAppearanceDirty,
+    isHotkeyDirty,
+    isDirty,
     load,
     open,
     setTab,
     updateDraft,
+    updateHotkeyDraft,
+    resetHotkeyDraftToDefault,
     cancel,
     toggleAutostart,
     saveDraft,
+    saveHotkey,
+    saveAll,
     resetAppearance,
   }
 }

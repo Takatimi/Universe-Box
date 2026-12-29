@@ -392,8 +392,10 @@ export const StagingBay = memo(function StagingBay({
                 } else if (e.key === 'Enter' && extMenuOpen && visibleExtOptions[extActiveIdx]) {
                   e.preventDefault()
                   selectExtensionOption(visibleExtOptions[extActiveIdx].ext)
-                } else if (e.key === 'Escape') {
+                } else if (e.key === 'Escape' && extMenuOpen) {
+                  e.preventDefault()
                   e.stopPropagation()
+                  e.nativeEvent.stopImmediatePropagation()
                   setExtMenuOpen(false)
                 }
               }}

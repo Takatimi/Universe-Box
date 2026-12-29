@@ -55,10 +55,17 @@ import {
   type StagingFilter,
 } from './dragClassify'
 import { connectHost } from './host'
+import {
+  bindHotkeyShowListener,
+  isSameHotkeyDraft,
+  resolveEscapeAction,
+} from './hotkey'
 import * as mock from './mock'
 import type {
   AppearanceSettings,
   DesktopItem,
+  HotkeySettingsPayload,
+  HotkeySettingsState,
   PickMode,
   PinKind,
   SettingsSnapshot,
@@ -100,6 +107,9 @@ type Adapter = {
   setAutostart?(enabled: boolean): Promise<SettingsSnapshot>
   saveAppearance?(appearance: AppearanceSettings): Promise<SettingsSnapshot>
   resetAppearance?(): Promise<SettingsSnapshot>
+  getHotkeySettings?(): Promise<HotkeySettingsState>
+  setHotkeySettings?(payload: HotkeySettingsPayload): Promise<HotkeySettingsState>
+  hideToTray?(): Promise<unknown>
   onDesktopChanged(callback: () => void): Promise<() => void>
   onWindowVisibilityChanged(callback: (visible: boolean) => void): Promise<() => void>
 }
@@ -119,6 +129,7 @@ type State = {
   desktopFilter: StagingFilter
   fileExtQuery: string
   fileExtExact: boolean
+  searchQuery: string
   userMotionEnabled: boolean
   windowVisible: boolean
   drag: DragClassifyState
@@ -234,6 +245,7 @@ function mount(api: Adapter, demo: boolean) {
     desktopFilter: 'all',
     fileExtQuery: ALL_FILE_EXTENSIONS,
     fileExtExact: false,
+    searchQuery: '',
     userMotionEnabled: true,
     windowVisible: demo,
     drag: INITIAL_DRAG_STATE,
@@ -316,7 +328,12 @@ function mount(api: Adapter, demo: boolean) {
         activeMainId: nextMainId,
         openDrawerTarget: drawerStillValid ? state.openDrawerTarget : null,
       })
-      if (!settingsController.getState().loaded && api.getSettings) {
+      if (
+        (!settingsController.getState().loaded && api.getSettings) ||
+        (api.getHotkeySettings &&
+          !settingsController.getState().hotkeyLoaded &&
+          settingsController.getState().hotkeySupported)
+      ) {
         void settingsController.load(true)
       }
     },
@@ -720,6 +737,7 @@ function mount(api: Adapter, demo: boolean) {
     const desktopFilter = useStore(s => s.desktopFilter)
     const fileExtQuery = useStore(s => s.fileExtQuery)
     const fileExtExact = useStore(s => s.fileExtExact)
+    const searchQuery = useStore(s => s.searchQuery)
     const userMotionEnabled = useStore(s => s.userMotionEnabled)
     const windowVisible = useStore(s => s.windowVisible)
     const drag = useStore(s => s.drag)
@@ -734,10 +752,21 @@ function mount(api: Adapter, demo: boolean) {
     const canvasRef = useRef<HTMLCanvasElement>(null)
     const searchInputRef = useRef<HTMLInputElement>(null)
     const settingsBtnRef = useRef<HTMLButtonElement>(null)
+    const hotkeyRecordingRef = useRef(false)
+    const [hotkeyRecording, setHotkeyRecordingState] = useState(false)
     const [reducedMotion, setReducedMotion] = useState(false)
     const [docVisible, setDocVisible] = useState(() =>
       typeof document !== 'undefined' ? !document.hidden : true,
     )
+
+    const setHotkeyRecording = useCallback((recording: boolean) => {
+      hotkeyRecordingRef.current = recording
+      setHotkeyRecordingState(recording)
+    }, [])
+
+    const handleSearchQueryChange = useCallback((next: string) => {
+      set({ searchQuery: next })
+    }, [])
 
     const handleMotionPhaseChange = useCallback((phase: MotionPhase) => {
       appShellRef.current?.classList.toggle('is-idle', phase === 'idle')
@@ -746,7 +775,9 @@ function mount(api: Adapter, demo: boolean) {
     const effectiveAppearance = settings.open
       ? settings.draftAppearance
       : settings.savedAppearance
-    const settingsDirty = !isSameAppearance(settings.draftAppearance, settings.savedAppearance)
+    const appearanceDirty = !isSameAppearance(settings.draftAppearance, settings.savedAppearance)
+    const hotkeyDirty =
+      settings.hotkeySupported && !isSameHotkeyDraft(settings.draftHotkey, settings.savedHotkey)
     const resolvedAppearance = useMemo(
       () => resolveAppearance(effectiveAppearance),
       [effectiveAppearance],
@@ -819,18 +850,40 @@ function mount(api: Adapter, demo: boolean) {
       }
     }, [])
 
-    // Global keyboard shortcuts: Ctrl+K / '/' focuses telemetry search; Escape cancels drag or closes modal/drawer
+    // Listen for host global-hotkey show event to safely focus (and select existing) search input
+    useEffect(() => {
+      return bindHotkeyShowListener(window, () => {
+        const st = useStore.getState()
+        return {
+          settingsOpen: st.settings.open,
+          modalOpen: Boolean(st.modalMode),
+          input: searchInputRef.current,
+        }
+      })
+    }, [])
+
+    // Global keyboard shortcuts: Ctrl+K / '/' focuses telemetry search; strict Escape priority
     useEffect(() => {
       function onKeyDown(e: KeyboardEvent) {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+          if (hotkeyRecordingRef.current || useStore.getState().settings.open) return
           e.preventDefault()
           searchInputRef.current?.focus()
           searchInputRef.current?.select()
           return
         }
         if (e.key === 'Escape') {
+          if (e.defaultPrevented || e.isComposing) return
           const st = useStore.getState()
-          if (isAnyDragActive(st.drag) || draggingItemIdRef !== null) {
+          const action = resolveEscapeAction({
+            isDragging: isAnyDragActive(st.drag) || draggingItemIdRef !== null,
+            isRecordingHotkey: hotkeyRecordingRef.current,
+            settingsOpen: st.settings.open,
+            modalOpen: Boolean(st.modalMode),
+            drawerOpen: Boolean(st.openDrawerTarget),
+            searchQuery: st.searchQuery,
+          })
+          if (action === 'cancel-drag') {
             e.preventDefault()
             // Strict requirement: cancelling drag NEVER calls assignItem(itemId, null) or commitExternalDrop
             const wasExternal = st.drag.externalDragActive
@@ -840,27 +893,51 @@ function mount(api: Adapter, demo: boolean) {
             }
             return
           }
-          if (st.settings.open) {
+          if (action === 'cancel-hotkey-recording') {
             e.preventDefault()
-            if (!st.settings.busyAppearance) {
-              settingsController.cancel()
-              settingsBtnRef.current?.focus()
+            setHotkeyRecording(false)
+            return
+          }
+          if (action === 'close-settings') {
+            if (st.settings.open) {
+              e.preventDefault()
+              if (!st.settings.busyAppearance && !st.settings.busyHotkey) {
+                settingsController.cancel()
+                settingsBtnRef.current?.focus()
+              }
             }
             return
           }
-          if (st.modalMode) {
+          if (action === 'close-modal') {
             e.preventDefault()
             set({ modalMode: null })
             return
           }
-          if (st.openDrawerTarget) {
+          if (action === 'close-drawer') {
             e.preventDefault()
             set({ openDrawerTarget: null })
             return
           }
+          if (action === 'clear-search') {
+            e.preventDefault()
+            set({ searchQuery: '' })
+            return
+          }
+          if (action === 'hide-to-tray') {
+            e.preventDefault()
+            if (api.hideToTray) {
+              void api.hideToTray().catch(() => {
+                // Gracefully degrade when host bridge does not expose hide_to_tray
+              })
+              if (demo) {
+                showToast('预览模式不收起至系统托盘（桌面客户端按 Esc 可一键收起）', 'info')
+              }
+            }
+            return
+          }
         }
         if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          if (useStore.getState().settings.open) return
+          if (hotkeyRecordingRef.current || useStore.getState().settings.open) return
           const tag = (e.target as HTMLElement | null)?.tagName
           if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
             e.preventDefault()
@@ -870,7 +947,7 @@ function mount(api: Adapter, demo: boolean) {
       }
       window.addEventListener('keydown', onKeyDown)
       return () => window.removeEventListener('keydown', onKeyDown)
-    }, [])
+    }, [setHotkeyRecording])
 
     // Global drag lifecycle guards:
     // 1. Cleanly reset internal/external drag state on dragend or window blur (no stuck freeze/highlight).
@@ -1363,12 +1440,13 @@ function mount(api: Adapter, demo: boolean) {
                   aria-expanded={settings.open}
                   onClick={() => {
                     if (settings.open) {
+                      setHotkeyRecording(false)
                       settingsController.cancel()
                       return
                     }
                     set({ modalMode: null })
                     settingsController.open('general')
-                    if (api.getSettings) {
+                    if (api.getSettings || api.getHotkeySettings) {
                       void settingsController.load(true)
                     }
                   }}
@@ -1448,6 +1526,8 @@ function mount(api: Adapter, demo: boolean) {
               {/* Top Floating Telemetry & Offline Pinyin Search Capsule */}
               <TelemetrySearchBar
                 inputRef={searchInputRef}
+                query={searchQuery}
+                onQueryChange={handleSearchQueryChange}
                 activeMain={activeMain}
                 workspace={data}
                 onEditPlanet={() => {
@@ -1678,13 +1758,18 @@ function mount(api: Adapter, demo: boolean) {
           onPickExternal={pickExternal}
         />
 
-        {/* Compact Settings Panel (General: Windows Autostart + Appearance: Live Preview) */}
+        {/* Compact Settings Panel (General: Autostart + Global Hotkey; Appearance: Live Preview) */}
         <SettingsPanel
           state={settings}
-          isDirty={settingsDirty}
+          isAppearanceDirty={appearanceDirty}
+          isHotkeyDirty={hotkeyDirty}
+          isRecordingHotkey={hotkeyRecording}
           demo={demo}
           onSetTab={tab => settingsController.setTab(tab)}
           onUpdateDraft={patch => settingsController.updateDraft(patch)}
+          onUpdateHotkeyDraft={patch => settingsController.updateHotkeyDraft(patch)}
+          onResetHotkeyDefault={() => settingsController.resetHotkeyDraftToDefault()}
+          onRecordingHotkeyChange={setHotkeyRecording}
           onToggleAutostart={nextEnabled => {
             void settingsController.toggleAutostart(nextEnabled).then(res => {
               if (res.ok) {
@@ -1708,26 +1793,38 @@ function mount(api: Adapter, demo: boolean) {
               if (ok) showToast('已重新读取实际设置状态', 'info')
             })
           }}
-          onSaveAppearance={() => {
-            void settingsController.saveDraft().then(res => {
+          onSaveSettings={() => {
+            void settingsController.saveAll().then(res => {
               if (res.ok) {
-                showToast('外观设置已保存，重启后自动恢复', 'info')
+                if (res.savedAppearance && res.savedHotkey) {
+                  showToast('外观与全局快捷键设置已保存', 'info')
+                } else if (res.savedHotkey) {
+                  showToast(
+                    demo
+                      ? '已在预览中保存全局快捷键设置（未注册系统热键）'
+                      : '全局快捷键设置已保存',
+                    'info',
+                  )
+                } else if (res.savedAppearance) {
+                  showToast('外观设置已保存，重启后自动恢复', 'info')
+                }
                 settingsBtnRef.current?.focus()
               } else {
-                showToast(res.message ?? '保存外观失败，已重读实际状态', 'error')
+                showToast(res.message ?? '保存设置失败，请检查错误提示', 'error')
               }
             })
           }}
           onResetAppearance={() => {
             void settingsController.resetAppearance().then(res => {
               if (res.ok) {
-                showToast('已恢复默认深空外观（自启与归类未变更）', 'info')
+                showToast('已恢复默认深空外观（自启与快捷键未变更）', 'info')
               } else {
                 showToast(res.message ?? '重置外观失败，已重读实际状态', 'error')
               }
             })
           }}
           onCancel={() => {
+            setHotkeyRecording(false)
             settingsController.cancel()
             settingsBtnRef.current?.focus()
           }}
@@ -1738,7 +1835,7 @@ function mount(api: Adapter, demo: boolean) {
 
   root.render(<App />)
   void session.start()
-  if (api.getSettings) {
+  if (api.getSettings || api.getHotkeySettings) {
     void settingsController.load(true)
   }
   window.addEventListener('pagehide', session.stop)

@@ -21,7 +21,10 @@ function getReadyApi(
     typeof api.get_workspace === 'function' ||
     typeof api.assign_item === 'function' ||
     typeof api.launch_item === 'function' ||
-    typeof api.get_settings === 'function'
+    typeof api.get_settings === 'function' ||
+    typeof api.get_hotkey_settings === 'function' ||
+    typeof api.set_hotkey_settings === 'function' ||
+    typeof api.hide_to_tray === 'function'
   ) {
     return api;
   }

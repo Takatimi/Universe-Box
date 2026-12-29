@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import {
   AlertTriangle,
   Check,
+  Keyboard,
   Palette,
   RefreshCw,
   RotateCcw,
@@ -19,30 +20,47 @@ import {
   resolveAppearance,
   type SettingsControllerState,
 } from './appearance'
-import type { AppearanceSettings } from './native/types'
+import {
+  DEFAULT_HOTKEY_ACCELERATOR,
+  captureHotkeyFromEvent,
+  describeHotkeyStatus,
+  formatHeldModifiers,
+  type HotkeyModifier,
+} from './hotkey'
+import type { AppearanceSettings, HotkeySettingsPayload } from './native/types'
 
 type Props = {
   state: SettingsControllerState
-  isDirty: boolean
+  isAppearanceDirty: boolean
+  isHotkeyDirty: boolean
+  isRecordingHotkey: boolean
   demo: boolean
   onSetTab: (tab: 'general' | 'appearance') => void
   onUpdateDraft: (patch: Partial<AppearanceSettings>) => void
+  onUpdateHotkeyDraft: (patch: Partial<HotkeySettingsPayload>) => void
+  onResetHotkeyDefault: () => void
+  onRecordingHotkeyChange: (recording: boolean) => void
   onToggleAutostart: (nextEnabled: boolean) => void
   onRefreshSettings: () => void
-  onSaveAppearance: () => void
+  onSaveSettings: () => void
   onResetAppearance: () => void
   onCancel: () => void
 }
 
 export const SettingsPanel = memo(function SettingsPanel({
   state,
-  isDirty,
+  isAppearanceDirty,
+  isHotkeyDirty,
+  isRecordingHotkey,
   demo,
   onSetTab,
   onUpdateDraft,
+  onUpdateHotkeyDraft,
+  onResetHotkeyDefault,
+  onRecordingHotkeyChange,
   onToggleAutostart,
   onRefreshSettings,
-  onSaveAppearance,
+  onSaveSettings,
   onResetAppearance,
   onCancel,
 }: Props) {
@@ -56,17 +74,42 @@ export const SettingsPanel = memo(function SettingsPanel({
     busyAppearance,
     autostartError,
     appearanceError,
+    hotkeySupported,
+    savedHotkey,
+    draftHotkey,
+    busyHotkey,
+    hotkeyError,
   } = state
 
   const generalTabRef = useRef<HTMLButtonElement>(null)
   const appearanceTabRef = useRef<HTMLButtonElement>(null)
+  const hotkeyRecorderRef = useRef<HTMLButtonElement>(null)
   const [hexInput, setHexInput] = useState<string>(draftAppearance.accent ?? '')
   const [hexInvalid, setHexInvalid] = useState(false)
+  const [heldModifiers, setHeldModifiers] = useState<HotkeyModifier[]>([])
+  const [recorderHint, setRecorderHint] = useState<string | null>(null)
+
+  const isDirty = isAppearanceDirty || isHotkeyDirty
+  const busySave = busyAppearance || busyHotkey
 
   useEffect(() => {
     setHexInput(draftAppearance.accent ?? '')
     setHexInvalid(false)
   }, [draftAppearance.accent, open])
+
+  useEffect(() => {
+    if (!open || activeTab !== 'general') {
+      if (isRecordingHotkey) onRecordingHotkeyChange(false)
+      setHeldModifiers([])
+      setRecorderHint(null)
+    }
+  }, [open, activeTab, isRecordingHotkey, onRecordingHotkeyChange])
+
+  useEffect(() => {
+    if (!isRecordingHotkey) {
+      setHeldModifiers([])
+    }
+  }, [isRecordingHotkey])
 
   useEffect(() => {
     if (!open) return
@@ -88,6 +131,97 @@ export const SettingsPanel = memo(function SettingsPanel({
     busyAutostart ||
     !autostart.supported ||
     (autostart.conflict && !autostart.enabled)
+
+  const defaultAccelerator = savedHotkey.default_accelerator || DEFAULT_HOTKEY_ACCELERATOR
+  const hotkeyStatus = describeHotkeyStatus(savedHotkey, hotkeySupported, hotkeyError)
+  const hotkeyControlsDisabled = !hotkeySupported || busyHotkey
+
+  const headerBadgeText =
+    isAppearanceDirty && isHotkeyDirty
+      ? '外观与快捷键未保存'
+      : isAppearanceDirty
+        ? '实时预览·未保存'
+        : '快捷键未保存'
+
+  const canSaveDirty =
+    !busySave &&
+    (!isAppearanceDirty || (supported && !hexInvalid)) &&
+    (!isHotkeyDirty || hotkeySupported)
+
+  const generalSaveLabel = busySave
+    ? '保存中…'
+    : isHotkeyDirty && !isAppearanceDirty
+      ? '保存快捷键'
+      : isAppearanceDirty && !isHotkeyDirty
+        ? '保存外观'
+        : '保存更改'
+
+  function stopRecording(clearHint = true) {
+    if (isRecordingHotkey) {
+      onRecordingHotkeyChange(false)
+    }
+    setHeldModifiers([])
+    if (clearHint) {
+      setRecorderHint(null)
+    }
+  }
+
+  function handleRecorderKeyDown(e: KeyboardEvent<HTMLButtonElement>) {
+    if (!isRecordingHotkey) {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        if (!hotkeyControlsDisabled) {
+          setRecorderHint(null)
+          onRecordingHotkeyChange(true)
+        }
+      }
+      return
+    }
+
+    e.preventDefault()
+    e.stopPropagation()
+    e.nativeEvent.stopImmediatePropagation()
+
+    const captured = captureHotkeyFromEvent({
+      key: e.key,
+      code: e.code,
+      ctrlKey: e.ctrlKey,
+      altKey: e.altKey,
+      shiftKey: e.shiftKey,
+      metaKey: e.metaKey,
+      repeat: e.repeat,
+    })
+
+    if (captured.kind === 'ignore') return
+    if (captured.kind === 'cancel') {
+      stopRecording(true)
+      return
+    }
+    if (captured.kind === 'pending') {
+      setHeldModifiers(captured.modifiers)
+      setRecorderHint(null)
+      return
+    }
+    if (captured.kind === 'rejected') {
+      setHeldModifiers([])
+      setRecorderHint(captured.message)
+      return
+    }
+    onUpdateHotkeyDraft({ accelerator: captured.accelerator })
+    stopRecording(true)
+  }
+
+  function handleRecorderKeyUp(e: KeyboardEvent<HTMLButtonElement>) {
+    if (!isRecordingHotkey) return
+    const nextMods = formatHeldModifiers({
+      key: '',
+      ctrlKey: e.ctrlKey,
+      altKey: e.altKey,
+      shiftKey: e.shiftKey,
+      metaKey: e.metaKey,
+    })
+    setHeldModifiers(nextMods)
+  }
 
   function handleTabKeyDown(e: KeyboardEvent<HTMLButtonElement>) {
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
@@ -141,7 +275,8 @@ export const SettingsPanel = memo(function SettingsPanel({
       aria-modal="true"
       aria-labelledby="settingsTitle"
       onClick={e => {
-        if (e.target === e.currentTarget && !busyAppearance) {
+        if (e.target === e.currentTarget && !busySave) {
+          stopRecording(true)
           onCancel()
         }
       }}
@@ -157,7 +292,7 @@ export const SettingsPanel = memo(function SettingsPanel({
             </h4>
             {isDirty && (
               <span id="settingsPreviewBadge" className="settings-preview-badge">
-                实时预览·未保存
+                {headerBadgeText}
               </span>
             )}
           </div>
@@ -166,8 +301,11 @@ export const SettingsPanel = memo(function SettingsPanel({
             type="button"
             className="modal-close-btn"
             aria-label="关闭设置"
-            disabled={busyAppearance}
-            onClick={onCancel}
+            disabled={busySave}
+            onClick={() => {
+              stopRecording(true)
+              onCancel()
+            }}
           >
             <X size={16} />
           </button>
@@ -315,35 +453,256 @@ export const SettingsPanel = memo(function SettingsPanel({
               )}
             </div>
 
+            <div id="hotkeySettingsCard" className="settings-card-box settings-compact-stack">
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <div className="settings-row-title-line">
+                    <Keyboard size={13} className="settings-accent-icon" aria-hidden="true" />
+                    <span className="settings-row-title">启用全局快捷键呼出 / 收起</span>
+                    <span
+                      id="hotkeyStatusTag"
+                      className={`settings-status-chip${
+                        hotkeyStatus.chipTone === 'on'
+                          ? ' is-on'
+                          : hotkeyStatus.chipTone === 'warn'
+                            ? ' is-warn'
+                            : hotkeyStatus.chipTone === 'error'
+                              ? ' is-error'
+                              : ''
+                      }`}
+                    >
+                      {hotkeyStatus.chipLabel}
+                    </span>
+                  </div>
+                  <p className="settings-row-desc">
+                    任意界面按下组合键一键呼出或收起 Universe Box；窗口内无弹窗且搜索词为空时按 Esc 可收进系统托盘。
+                  </p>
+                </div>
+
+                <button
+                  id="hotkeyEnabledSwitch"
+                  type="button"
+                  role="switch"
+                  aria-checked={draftHotkey.enabled}
+                  aria-label="启用全局快捷键呼出或收起"
+                  disabled={hotkeyControlsDisabled}
+                  className={`settings-switch${draftHotkey.enabled ? ' is-checked' : ''}`}
+                  onClick={() => onUpdateHotkeyDraft({ enabled: !draftHotkey.enabled })}
+                >
+                  <span className="settings-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="settings-divider" aria-hidden="true" />
+
+              <div className="hotkey-recorder-block">
+                <div className="settings-field-head">
+                  <span className="modal-label m-0">呼出快捷键</span>
+                  <span className="settings-field-hint">
+                    {isRecordingHotkey
+                      ? '请按下修饰键 + 主键，Esc 取消'
+                      : '至少含 1 个修饰键（Ctrl/Alt/Shift/Win）'}
+                  </span>
+                </div>
+
+                <div className="hotkey-recorder-row">
+                  <button
+                    ref={hotkeyRecorderRef}
+                    id="hotkeyRecorderBtn"
+                    type="button"
+                    aria-pressed={isRecordingHotkey}
+                    aria-label="录制全局快捷键"
+                    disabled={hotkeyControlsDisabled}
+                    className={`hotkey-recorder-btn${isRecordingHotkey ? ' is-recording' : ''}${
+                      !draftHotkey.enabled ? ' is-dimmed' : ''
+                    }`}
+                    onClick={() => {
+                      if (hotkeyControlsDisabled) return
+                      if (isRecordingHotkey) {
+                        stopRecording(true)
+                      } else {
+                        setRecorderHint(null)
+                        onRecordingHotkeyChange(true)
+                        hotkeyRecorderRef.current?.focus()
+                      }
+                    }}
+                    onKeyDown={handleRecorderKeyDown}
+                    onKeyUp={handleRecorderKeyUp}
+                    onBlur={() => {
+                      if (isRecordingHotkey) {
+                        stopRecording(false)
+                      }
+                    }}
+                  >
+                    {isRecordingHotkey ? (
+                      <span className="hotkey-recording-text">
+                        {heldModifiers.length > 0
+                          ? `${heldModifiers.join(' + ')} + …`
+                          : '按下新的组合键…'}
+                      </span>
+                    ) : (
+                      <>
+                        <kbd id="hotkeyValueKbd" className="hotkey-kbd">
+                          {draftHotkey.accelerator}
+                        </kbd>
+                        <span className="hotkey-record-cue">点击录制</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    id="btnResetDefaultHotkey"
+                    type="button"
+                    className="settings-reset-btn hotkey-default-btn"
+                    title={`恢复默认快捷键 ${defaultAccelerator}`}
+                    disabled={
+                      hotkeyControlsDisabled || draftHotkey.accelerator === defaultAccelerator
+                    }
+                    onClick={() => {
+                      stopRecording(true)
+                      onResetHotkeyDefault()
+                    }}
+                  >
+                    <RotateCcw size={11} />
+                    <span>恢复默认 {defaultAccelerator}</span>
+                  </button>
+                </div>
+
+                {recorderHint ? (
+                  <div
+                    id="hotkeyRecorderHint"
+                    className="settings-inline-warn"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    {recorderHint}
+                  </div>
+                ) : isRecordingHotkey ? (
+                  <div
+                    id="hotkeyRecorderHint"
+                    className="settings-inline-info"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    正在录制，按 Esc 退出录制态且不改动当前键位。
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="settings-divider" aria-hidden="true" />
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <div className="settings-row-title-line">
+                    <span className="settings-row-title">呼出时自动聚焦搜索框</span>
+                  </div>
+                  <p className="settings-row-desc">
+                    通过全局快捷键唤起主窗口时自动聚焦顶部搜索框；若已有搜索词将自动全选，便于直接输入新拼音。
+                  </p>
+                </div>
+
+                <button
+                  id="hotkeyFocusSearchSwitch"
+                  type="button"
+                  role="switch"
+                  aria-checked={draftHotkey.focus_search}
+                  aria-label="切换呼出时自动聚焦搜索框"
+                  disabled={hotkeyControlsDisabled}
+                  className={`settings-switch${draftHotkey.focus_search ? ' is-checked' : ''}`}
+                  onClick={() => onUpdateHotkeyDraft({ focus_search: !draftHotkey.focus_search })}
+                >
+                  <span className="settings-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
+
+              {demo && hotkeySupported && (
+                <div className="settings-info-note">
+                  离线预览模式仅在内存中模拟全局快捷键配置，不会注册系统级热键；托盘收起需在桌面客户端中体验。
+                </div>
+              )}
+
+              {!hotkeySupported && (
+                <div
+                  id="hotkeyUnsupportedBanner"
+                  className="settings-alert is-warn"
+                  role="status"
+                >
+                  <AlertTriangle size={14} className="shrink-0" />
+                  <span>当前运行环境未接入桌面快捷键桥接（纯浏览器或旧版宿主），全局快捷键与托盘收起暂不可用。</span>
+                </div>
+              )}
+
+              {hotkeySupported && hotkeyStatus.alertMessage && (
+                <div
+                  id="hotkeyStatusBanner"
+                  className={`settings-alert ${hotkeyStatus.alertTone === 'warn' ? 'is-warn' : 'is-error'}`}
+                  role="alert"
+                >
+                  <AlertTriangle size={14} className="shrink-0" />
+                  <div className="settings-alert-body">
+                    <span>{hotkeyStatus.alertMessage}</span>
+                    <button
+                      type="button"
+                      className="settings-inline-btn"
+                      disabled={busyHotkey}
+                      onClick={onRefreshSettings}
+                    >
+                      <RefreshCw size={11} />
+                      <span>重读实际状态</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="settings-footer">
               <span className="settings-footer-note">
-                {isDirty ? '外观有未保存的实时预览' : '按 Esc 可快速关闭面板'}
+                {isRecordingHotkey
+                  ? '正在录制快捷键，按 Esc 仅退出录制'
+                  : isAppearanceDirty && isHotkeyDirty
+                    ? '快捷键与外观有未保存更改'
+                    : isHotkeyDirty
+                      ? '全局快捷键有未保存更改'
+                      : isAppearanceDirty
+                        ? '外观有未保存的实时预览'
+                        : '按 Esc 可快速关闭面板'}
               </span>
               <div className="settings-footer-actions">
                 {isDirty ? (
                   <>
                     <button
+                      id="btnCancelGeneralSettings"
                       type="button"
                       className="modal-cancel-btn"
-                      disabled={busyAppearance}
-                      onClick={onCancel}
+                      disabled={busySave}
+                      onClick={() => {
+                        stopRecording(true)
+                        onCancel()
+                      }}
                     >
-                      取消预览
+                      {isAppearanceDirty && !isHotkeyDirty ? '取消预览' : '取消'}
                     </button>
                     <button
+                      id="btnSaveGeneralSettings"
                       type="button"
                       className="modal-submit-btn settings-save-btn"
-                      disabled={busyAppearance || !supported || hexInvalid}
-                      onClick={onSaveAppearance}
+                      disabled={!canSaveDirty}
+                      onClick={() => {
+                        stopRecording(true)
+                        onSaveSettings()
+                      }}
                     >
-                      保存外观
+                      {generalSaveLabel}
                     </button>
                   </>
                 ) : (
                   <button
                     type="button"
                     className="modal-cancel-btn"
-                    onClick={onCancel}
+                    onClick={() => {
+                      stopRecording(true)
+                      onCancel()
+                    }}
                   >
                     关闭
                   </button>
@@ -565,8 +924,11 @@ export const SettingsPanel = memo(function SettingsPanel({
                   id="btnCancelSettings"
                   type="button"
                   className="modal-cancel-btn"
-                  disabled={busyAppearance}
-                  onClick={onCancel}
+                  disabled={busySave}
+                  onClick={() => {
+                    stopRecording(true)
+                    onCancel()
+                  }}
                 >
                   取消
                 </button>
@@ -574,10 +936,13 @@ export const SettingsPanel = memo(function SettingsPanel({
                   id="btnSaveAppearance"
                   type="button"
                   className="modal-submit-btn settings-save-btn"
-                  disabled={busyAppearance || !supported || hexInvalid}
-                  onClick={onSaveAppearance}
+                  disabled={busySave || !supported || hexInvalid}
+                  onClick={() => {
+                    stopRecording(true)
+                    onSaveSettings()
+                  }}
                 >
-                  {busyAppearance ? '保存中…' : '保存'}
+                  {busySave ? '保存中…' : '保存'}
                 </button>
               </div>
             </div>

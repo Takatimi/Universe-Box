@@ -7,6 +7,10 @@ import type {
   DesktopItemCategory,
   DesktopItemKind,
   DesktopItemSource,
+  HideToTrayResult,
+  HotkeySettingsPayload,
+  HotkeySettingsState,
+  HotkeyStatus,
   PickMode,
   PinKind,
   SettingsSnapshot,
@@ -44,6 +48,17 @@ const VALID_APPEARANCE_THEMES: ReadonlySet<AppearanceTheme> = new Set<Appearance
   'aurora',
   'nebula',
   'amber',
+]);
+const VALID_HOTKEY_STATUSES: ReadonlySet<HotkeyStatus> = new Set<HotkeyStatus>([
+  'active',
+  'disabled',
+  'conflict',
+  'error',
+]);
+const ALLOWED_HOTKEY_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
+  'enabled',
+  'accelerator',
+  'focus_search',
 ]);
 const HEX_ACCENT_PATTERN = /^#[0-9a-fA-F]{6}$/;
 const ALLOWED_APPEARANCE_KEYS: ReadonlySet<string> = new Set([
@@ -673,4 +688,106 @@ export function validateSettingsSnapshot(
     appearance: validateAppearanceSettings(value.appearance, operation),
     autostart: validateAutostartStatus(value.autostart, operation),
   };
+}
+
+export function assertValidHotkeySettingsPayload(
+  value: unknown,
+  operation: string,
+): HotkeySettingsPayload {
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'hotkey payload must be an object');
+  }
+
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_HOTKEY_PAYLOAD_KEYS.has(key)) {
+      invalidArgument(operation, `hotkey payload contains unsupported field "${key}"`);
+    }
+  }
+
+  if (typeof value.enabled !== 'boolean') {
+    invalidArgument(operation, 'hotkey.enabled must be a strict boolean');
+  }
+
+  if (typeof value.accelerator !== 'string' || value.accelerator.trim().length === 0) {
+    invalidArgument(operation, 'hotkey.accelerator must be a non-empty string');
+  }
+
+  if (typeof value.focus_search !== 'boolean') {
+    invalidArgument(operation, 'hotkey.focus_search must be a strict boolean');
+  }
+
+  return {
+    enabled: value.enabled,
+    accelerator: value.accelerator.trim(),
+    focus_search: value.focus_search,
+  };
+}
+
+export function validateHotkeySettingsState(
+  value: unknown,
+  operation: string,
+): HotkeySettingsState {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'hotkey settings payload must be an object');
+  }
+
+  if (typeof value.enabled !== 'boolean') {
+    invalidResponse(operation, 'hotkey.enabled must be a boolean');
+  }
+
+  if (typeof value.accelerator !== 'string' || value.accelerator.trim().length === 0) {
+    invalidResponse(operation, 'hotkey.accelerator must be a non-empty string');
+  }
+
+  if (typeof value.focus_search !== 'boolean') {
+    invalidResponse(operation, 'hotkey.focus_search must be a boolean');
+  }
+
+  if (typeof value.registered !== 'boolean') {
+    invalidResponse(operation, 'hotkey.registered must be a boolean');
+  }
+
+  if (
+    typeof value.status !== 'string' ||
+    !VALID_HOTKEY_STATUSES.has(value.status as HotkeyStatus)
+  ) {
+    invalidResponse(
+      operation,
+      'hotkey.status must be one of "active", "disabled", "conflict", or "error"',
+    );
+  }
+
+  if (value.error !== null && typeof value.error !== 'string') {
+    invalidResponse(operation, 'hotkey.error must be a string or null');
+  }
+
+  if (
+    typeof value.default_accelerator !== 'string' ||
+    value.default_accelerator.trim().length === 0
+  ) {
+    invalidResponse(operation, 'hotkey.default_accelerator must be a non-empty string');
+  }
+
+  return {
+    enabled: value.enabled,
+    accelerator: value.accelerator.trim(),
+    focus_search: value.focus_search,
+    registered: value.registered,
+    status: value.status as HotkeyStatus,
+    error: value.error,
+    default_accelerator: value.default_accelerator.trim(),
+  };
+}
+
+export function validateHideToTrayResult(
+  value: unknown,
+  operation: string,
+): HideToTrayResult {
+  if (value === null || value === undefined) {
+    return { ok: true };
+  }
+  if (!isRecord(value) || typeof value.ok !== 'boolean') {
+    invalidResponse(operation, 'hide_to_tray response data must be { ok: boolean } or null');
+  }
+  return { ok: value.ok };
 }

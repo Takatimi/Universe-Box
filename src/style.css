@@ -2593,6 +2593,98 @@ input {
   border-color: rgba(251, 191, 36, 0.42);
 }
 
+.settings-status-chip.is-error {
+  background: rgba(244, 63, 94, 0.18);
+  color: #fecdd3;
+  border-color: rgba(251, 113, 133, 0.45);
+}
+
+.hotkey-recorder-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hotkey-recorder-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hotkey-recorder-btn {
+  flex: 1;
+  min-width: 170px;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(15, 23, 42, 0.86);
+  color: #f8fafc;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.hotkey-recorder-btn:hover:not(:disabled) {
+  border-color: rgba(var(--ub-accent-rgb), 0.55);
+  background: rgba(30, 41, 59, 0.88);
+}
+
+.hotkey-recorder-btn:focus-visible {
+  outline: 2px solid var(--ub-accent);
+  outline-offset: 2px;
+}
+
+.hotkey-recorder-btn.is-recording {
+  border-color: var(--ub-accent);
+  background: rgba(var(--ub-accent-rgb), 0.14);
+  box-shadow: 0 0 0 2px rgba(var(--ub-accent-rgb), 0.22);
+  justify-content: center;
+}
+
+.hotkey-recorder-btn.is-dimmed:not(.is-recording) {
+  opacity: 0.72;
+}
+
+.hotkey-recorder-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hotkey-kbd {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: #f8fafc;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  letter-spacing: 0.02em;
+}
+
+.hotkey-record-cue {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.hotkey-recording-text {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ub-accent);
+}
+
+.hotkey-default-btn {
+  padding: 6px 9px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .settings-switch {
   position: relative;
   width: 40px;
