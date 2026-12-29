@@ -141,12 +141,24 @@ class Debounce:
         with self.lock:
             self.deadline = now + 0.2
 
+    def remaining(self, now):
+        with self.lock:
+            if self.deadline is None:
+                return None
+            return max(0.0, self.deadline - now)
+
     def due(self, now):
         with self.lock:
             if self.deadline is None or now < self.deadline:
                 return False
             self.deadline = None
             return True
+
+    def remaining(self, now):
+        with self.lock:
+            if self.deadline is None:
+                return None
+            return max(0.0, self.deadline - now)
 
 
 def watch(roots, changed):

@@ -30,6 +30,8 @@ CATEGORIES = frozenset({"app", "file", "folder", "other"})
 DROP_TTL_SECONDS = 3.0
 MAX_PENDING_DROPS = 8
 MAX_CONSUMED_NONCES = 1024
+MAX_ICON_CACHE_ENTRIES = 256
+MAX_ICON_CACHE_BYTES = 4 * 1024 * 1024
 PATCH_KEYS = frozenset({"name", "parentId", "order", "orbitIndex", "orbitRadius", "orbitSpeed", "planetTheme"})
 
 MESSAGES = dict(
@@ -408,8 +410,72 @@ def _check_regular_not_reparse(path):
         raise Failure("IO_ERROR")
 
 
+class IconCache:
+    """Bounded LRU cache for item icon data URLs keyed by (item_id, stamp)."""
+
+    def __init__(self, max_entries=MAX_ICON_CACHE_ENTRIES, max_bytes=MAX_ICON_CACHE_BYTES):
+        self.max_entries = max(1, int(max_entries))
+        self.max_bytes = max(1, int(max_bytes))
+        self._entries = collections.OrderedDict()
+        self._total_bytes = 0
+
+    @staticmethod
+    def _size_of(value):
+        return len(value) if isinstance(value, str) else 0
+
+    def __len__(self):
+        return len(self._entries)
+
+    @property
+    def total_bytes(self):
+        return self._total_bytes
+
+    def get(self, key, stamp):
+        hit = self._entries.get(key)
+        if hit is None:
+            return False, None
+        cached_stamp, icon = hit
+        if cached_stamp != stamp:
+            self._remove(key)
+            return False, None
+        self._entries.move_to_end(key)
+        return True, icon
+
+    def _remove(self, key):
+        removed = self._entries.pop(key, None)
+        if removed is not None:
+            self._total_bytes -= self._size_of(removed[1])
+
+    def put(self, key, stamp, icon):
+        size = self._size_of(icon)
+        self._remove(key)
+        if size > self.max_bytes:
+            return
+        while self._entries and (
+            len(self._entries) >= self.max_entries
+            or self._total_bytes + size > self.max_bytes
+        ):
+            _, (_, evicted_icon) = self._entries.popitem(last=False)
+            self._total_bytes -= self._size_of(evicted_icon)
+        self._entries[key] = (stamp, icon)
+        self._total_bytes += size
+
+    def prune(self, active_keys):
+        stale = [k for k in self._entries if k not in active_keys]
+        for k in stale:
+            self._remove(k)
+
+
 class Desktop:
-    def __init__(self, shell, data, picker=None, drop_store=None):
+    def __init__(
+        self,
+        shell,
+        data,
+        picker=None,
+        drop_store=None,
+        icon_cache_entries=MAX_ICON_CACHE_ENTRIES,
+        icon_cache_bytes=MAX_ICON_CACHE_BYTES,
+    ):
         self.shell = shell
         self.data_dir = Path(data)
         self.file = self.data_dir / "workspace.json"
@@ -417,6 +483,7 @@ class Desktop:
         self.picker = picker
         self.drop_store = drop_store
         self.index = None
+        self._icon_cache = IconCache(max_entries=icon_cache_entries, max_bytes=icon_cache_bytes)
         self.lock = threading.RLock()
 
     def _validate_state(self, obj):
@@ -623,18 +690,20 @@ class Desktop:
                         raise Failure("IO_ERROR")
                     old = (self.index or {}).get(key)
                     if old and old[2] == stamp:
-                        icon = old[3]
                         cached_lnk = old[4] if len(old) > 4 else None
                     else:
+                        cached_lnk = None
+                    hit, icon = self._icon_cache.get(key, stamp)
+                    if not hit:
                         try:
                             icon = self.shell.icon(path)
                         except Exception:
                             icon = None
-                        cached_lnk = None
+                        self._icon_cache.put(key, stamp, icon)
                     kind, category, target_ext, lnk_missing, lnk_info = self._classify_path(
                         path, is_dir=stamp[-1], cached_lnk_info=cached_lnk
                     )
-                    entries[key] = source, path, stamp, icon, lnk_info
+                    entries[key] = source, path, stamp, None, lnk_info
                     item = dict(
                         id=key,
                         name=path.name,
@@ -681,18 +750,20 @@ class Desktop:
 
                 old = (self.index or {}).get(key)
                 if old and old[2] == stamp:
-                    icon = old[3]
                     cached_lnk = old[4] if len(old) > 4 else None
                 else:
+                    cached_lnk = None
+                hit, icon = self._icon_cache.get(key, stamp)
+                if not hit:
                     try:
                         icon = self.shell.icon(epath)
                     except Exception:
                         icon = None
-                    cached_lnk = None
+                    self._icon_cache.put(key, stamp, icon)
                 kind, category, target_ext, lnk_missing, lnk_info = self._classify_path(
                     epath, is_dir=stamp[-1], cached_lnk_info=cached_lnk
                 )
-                entries[key] = ("external", epath, stamp, icon, lnk_info)
+                entries[key] = ("external", epath, stamp, None, lnk_info)
                 item = dict(
                     id=key,
                     name=epath.name,
@@ -710,6 +781,7 @@ class Desktop:
                 items.append(item)
 
             self.index = entries
+            self._icon_cache.prune(entries)
             items.sort(
                 key=lambda i: (
                     not i["pinned"],
