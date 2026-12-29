@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import {
   ArrowUpRight,
   Compass,
@@ -32,7 +32,7 @@ const MATCH_LABEL: Record<MatchType, string> = {
   fuzzy: '模糊',
 }
 
-export function TelemetrySearchBar({
+export const TelemetrySearchBar = memo(function TelemetrySearchBar({
   inputRef,
   activeMain,
   workspace,
@@ -67,6 +67,7 @@ export function TelemetrySearchBar({
   }, [query])
 
   useEffect(() => {
+    if (!dropdownOpen) return
     function handleOutsideClick(e: MouseEvent) {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setDropdownOpen(false)
@@ -74,7 +75,7 @@ export function TelemetrySearchBar({
     }
     document.addEventListener('click', handleOutsideClick)
     return () => document.removeEventListener('click', handleOutsideClick)
-  }, [])
+  }, [dropdownOpen])
 
   function activateHit(hit: WorkspaceSearchHit) {
     if (hit.kind === 'target') {
@@ -225,7 +226,15 @@ export function TelemetrySearchBar({
                     >
                       <span className={`search-hit-icon ${hit.item.kind}`}>
                         {hit.item.iconUrl ? (
-                          <img src={hit.item.iconUrl} alt="" draggable={false} />
+                          <img
+                            src={hit.item.iconUrl}
+                            alt=""
+                            width={18}
+                            height={18}
+                            loading="lazy"
+                            decoding="async"
+                            draggable={false}
+                          />
                         ) : (
                           <Icon size={15} />
                         )}
@@ -289,4 +298,4 @@ export function TelemetrySearchBar({
       )}
     </div>
   )
-}
+})

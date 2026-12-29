@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -27,9 +28,11 @@ import {
   isInternalItemTransfer,
   resolveCompatibleDropEffect,
 } from './dragClassify'
+import { createMotionScheduler, type MotionPhase } from './motionScheduler'
 import { StarEmblem } from './StarEmblem'
 import {
   createEmptyStarfield,
+  MAX_STARFIELD_DPR,
   syncStarfieldViewport,
   type StarfieldSnapshot,
 } from './starfieldState'
@@ -49,6 +52,7 @@ type Props = {
   externalDragActive: boolean
   dragOverTargetId: string | null
   shockwaveTick: number
+  onMotionPhaseChange?: (phase: MotionPhase) => void
   onSelectMain: (mainId: string) => void
   onSelectSatellite: (satId: string) => void
   onDragEnterTarget: (targetId: string, kind: 'main' | 'satellite', isExternal?: boolean) => void
@@ -62,6 +66,46 @@ type CanvasController = {
   syncLoop: () => void
 }
 
+type LayoutMetrics = {
+  cx: number
+  cy: number
+  arenaW: number
+  arenaH: number
+}
+
+const TAU = Math.PI * 2
+const ALPHA_LEVELS = [0.22, 0.36, 0.52, 0.68, 0.86] as const
+const ALPHA_BIN_COUNT = ALPHA_LEVELS.length
+
+// Pre-cached fillStyle strings per RGB color to eliminate per-particle template allocations
+const colorAlphaStyleCache = new Map<string, readonly string[]>()
+function getAlphaStyles(rgb: string): readonly string[] {
+  let table = colorAlphaStyleCache.get(rgb)
+  if (!table) {
+    table = ALPHA_LEVELS.map(a => `rgba(${rgb}, ${a})`)
+    colorAlphaStyleCache.set(rgb, table)
+  }
+  return table
+}
+
+function quantizeAlphaBin(alpha: number): number {
+  if (alpha <= 0.28) return 0
+  if (alpha <= 0.44) return 1
+  if (alpha <= 0.60) return 2
+  if (alpha <= 0.77) return 3
+  return 4
+}
+
+type DrawBucket = {
+  style: string
+  // Flat packed triplets: [x, y, r, ...]
+  arcCoords: number[]
+  arcLen: number
+  // Flat packed triplets for sub-1.15px micro-stars: [x, y, d, ...]
+  rectCoords: number[]
+  rectLen: number
+}
+
 function readDraggedItemId(e: DragEvent): string | null {
   const custom = e.dataTransfer?.getData(INTERNAL_DRAG_MIME)
   if (custom && custom.trim()) return custom.trim()
@@ -70,14 +114,20 @@ function readDraggedItemId(e: DragEvent): string | null {
   return null
 }
 
-function canAcceptDrag(e: DragEvent, draggingItemId: string | null, externalDragActive: boolean): 'internal' | 'external' | null {
+function canAcceptDrag(
+  e: DragEvent,
+  draggingItemId: string | null,
+  externalDragActive: boolean,
+): 'internal' | 'external' | null {
   if (isExternalFileTransfer(e.dataTransfer)) return 'external'
   if (isInternalItemTransfer(e.dataTransfer, draggingItemId)) return 'internal'
   if (externalDragActive) return 'external'
   return null
 }
 
-export function OrbitStage({
+const DEFAULT_TILT = 'perspective(950px) rotateY(0deg) rotateX(0deg)'
+
+export const OrbitStage = memo(function OrbitStage({
   bridgeWrapRef,
   canvasRef,
   mainStar,
@@ -90,6 +140,7 @@ export function OrbitStage({
   externalDragActive,
   dragOverTargetId,
   shockwaveTick,
+  onMotionPhaseChange,
   onSelectMain,
   onSelectSatellite,
   onDragEnterTarget,
@@ -105,7 +156,6 @@ export function OrbitStage({
   const controllerRef = useRef<CanvasController | null>(null)
   const hoveredSatRef = useRef<string | null>(null)
   const [hoveredSatId, setHoveredSatId] = useState<string | null>(null)
-  const [tiltStyle, setTiltStyle] = useState<string>('perspective(950px) rotateY(0deg) rotateX(0deg)')
   const [arenaSize, setArenaSize] = useState<{ w: number; h: number }>({ w: 660, h: 480 })
 
   const motionActiveRef = useRef(motionActive)
@@ -118,6 +168,9 @@ export function OrbitStage({
   externalDragRef.current = externalDragActive
   const appearanceRef = useRef<AppearanceSettings>(appearance)
   appearanceRef.current = appearance
+  const onPhaseChangeRef = useRef(onMotionPhaseChange)
+  onPhaseChangeRef.current = onMotionPhaseChange
+  const tiltRafRef = useRef<number | null>(null)
 
   const planetType = useMemo(
     () => getPlanetVisualType(mainStar?.planetTheme, mainStar?.id),
@@ -151,14 +204,18 @@ export function OrbitStage({
     hoveredSatRef.current = hoveredSatId
   }, [hoveredSatId])
 
-  // Track arena dimensions for crisp initial & resize satellite positioning
+  // Track arena dimensions for crisp initial & resize satellite icon sizing
   useEffect(() => {
     const arena = arenaRef.current
     if (!arena) return
     const updateSize = () => {
       const rect = arena.getBoundingClientRect()
       if (rect.width > 0 && rect.height > 0) {
-        setArenaSize({ w: rect.width, h: rect.height })
+        setArenaSize(prev =>
+          Math.abs(prev.w - rect.width) < 0.5 && Math.abs(prev.h - rect.height) < 0.5
+            ? prev
+            : { w: rect.width, h: rect.height },
+        )
       }
     }
     updateSize()
@@ -171,23 +228,117 @@ export function OrbitStage({
     return () => window.removeEventListener('resize', updateSize)
   }, [])
 
-  // Effect 1: Canvas lifecycle & resize ONLY.
+  // Effect 1: Canvas lifecycle, offscreen static cache, adaptive motion scheduler & resize ONLY.
   // Strictly isolated from hoveredSatId / dragOverTargetId / draggingItemId / motionActive
   // so hovering or switching drop targets NEVER resets canvas dimensions or particles (BUG-M2-QA-03).
   useEffect(() => {
     const canvas = canvasRef.current
     const wrap = bridgeWrapRef.current
     if (!canvas || !wrap) return
-    const ctx = canvas.getContext('2d')
+    const ctx = canvas.getContext('2d', { alpha: true })
     if (!ctx) return
 
-    let rafId = 0
     let disposed = false
+    const layoutMetrics: LayoutMetrics = { cx: 0, cy: 0, arenaW: 0, arenaH: 0 }
+
+    // Offscreen static layer caching radial glow + 5 elliptical tracks (zero per-frame redraw)
+    const staticLayer = document.createElement('canvas')
+    const staticCtx = staticLayer.getContext('2d', { alpha: true })
+    let staticCacheKey = ''
+
+    // Reusable draw buckets keyed by "rgb|bin" -> zero per-frame object/array allocations
+    const bucketMap = new Map<string, DrawBucket>()
+    const activeBuckets: DrawBucket[] = []
+
+    function getBucket(rgb: string, alphaBin: number): DrawBucket {
+      const key = `${rgb}|${alphaBin}`
+      let bucket = bucketMap.get(key)
+      if (!bucket) {
+        bucket = {
+          style: getAlphaStyles(rgb)[alphaBin],
+          arcCoords: [],
+          arcLen: 0,
+          rectCoords: [],
+          rectLen: 0,
+        }
+        bucketMap.set(key, bucket)
+      }
+      if (bucket.arcLen === 0 && bucket.rectLen === 0) {
+        activeBuckets.push(bucket)
+      }
+      return bucket
+    }
+
+    function pushParticle(rgb: string, alpha: number, x: number, y: number, radius: number) {
+      const bin = quantizeAlphaBin(alpha)
+      const bucket = getBucket(rgb, bin)
+      if (radius < 1.15) {
+        const idx = bucket.rectLen
+        bucket.rectCoords[idx] = x - radius
+        bucket.rectCoords[idx + 1] = y - radius
+        bucket.rectCoords[idx + 2] = radius * 2
+        bucket.rectLen = idx + 3
+      } else {
+        const idx = bucket.arcLen
+        bucket.arcCoords[idx] = x
+        bucket.arcCoords[idx + 1] = y
+        bucket.arcCoords[idx + 2] = radius
+        bucket.arcLen = idx + 3
+      }
+    }
+
+    function flushBuckets() {
+      if (!ctx) return
+      for (let i = 0; i < activeBuckets.length; i++) {
+        const b = activeBuckets[i]
+        ctx.fillStyle = b.style
+        if (b.rectLen > 0) {
+          const rc = b.rectCoords
+          for (let j = 0; j < b.rectLen; j += 3) {
+            ctx.fillRect(rc[j], rc[j + 1], rc[j + 2], rc[j + 2])
+          }
+          b.rectLen = 0
+        }
+        if (b.arcLen > 0) {
+          const ac = b.arcCoords
+          ctx.beginPath()
+          for (let j = 0; j < b.arcLen; j += 3) {
+            const x = ac[j]
+            const y = ac[j + 1]
+            const r = ac[j + 2]
+            ctx.moveTo(x + r, y)
+            ctx.arc(x, y, r, 0, TAU)
+          }
+          ctx.fill()
+          b.arcLen = 0
+        }
+      }
+      activeBuckets.length = 0
+    }
+
+    function refreshLayoutMetrics() {
+      if (!wrap) return
+      const sf = starfieldRef.current
+      const wrapRect = wrap.getBoundingClientRect()
+      const sRect = stageRef.current?.getBoundingClientRect()
+      const aRect = arenaRef.current?.getBoundingClientRect()
+      if (sRect && sRect.width > 0) {
+        layoutMetrics.cx = sRect.left - wrapRect.left + sRect.width / 2
+        layoutMetrics.cy = sRect.top - wrapRect.top + sRect.height / 2
+      } else {
+        layoutMetrics.cx = sf.cw * 0.42
+        layoutMetrics.cy = sf.ch * 0.48
+      }
+      if (aRect && aRect.width > 0 && aRect.height > 0) {
+        layoutMetrics.arenaW = aRect.width
+        layoutMetrics.arenaH = aRect.height
+      }
+    }
 
     function syncViewport() {
       if (!canvas || !wrap || !ctx) return
       const rect = wrap.getBoundingClientRect()
-      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      const dpr = Math.min(window.devicePixelRatio || 1, MAX_STARFIELD_DPR)
       const { snapshot, resized } = syncStarfieldViewport(
         starfieldRef.current,
         rect.width,
@@ -199,241 +350,252 @@ export function OrbitStage({
         canvas.width = snapshot.pixelWidth
         canvas.height = snapshot.pixelHeight
         ctx.setTransform(snapshot.dpr, 0, 0, snapshot.dpr, 0, 0)
+        staticLayer.width = snapshot.pixelWidth
+        staticLayer.height = snapshot.pixelHeight
+        staticCtx?.setTransform(snapshot.dpr, 0, 0, snapshot.dpr, 0, 0)
+        staticCacheKey = ''
       }
+      refreshLayoutMetrics()
     }
 
-    function getCoreCenter(): { cx: number; cy: number } {
+    function ensureStaticLayer(resolvedApp: ReturnType<typeof resolveAppearance>) {
       const sf = starfieldRef.current
-      if (!wrap) return { cx: sf.cw * 0.42, cy: sf.ch * 0.48 }
-      const wrapRect = wrap.getBoundingClientRect()
-      const sRect = stageRef.current?.getBoundingClientRect()
-      if (sRect && sRect.width > 0) {
-        return {
-          cx: sRect.left - wrapRect.left + sRect.width / 2,
-          cy: sRect.top - wrapRect.top + sRect.height / 2,
+      if (!staticCtx || sf.cw <= 0 || sf.ch <= 0) return
+
+      const specs = satSpecsRef.current
+      const activeDragId = dragOverRef.current
+      const activeHoverId = hoveredSatRef.current
+      let occupiedMask = 0
+      let dropTrackIdx = -1
+      let hoverTrackIdx = -1
+      for (let i = 0; i < specs.length; i++) {
+        const s = specs[i]
+        occupiedMask |= 1 << s.track.index
+        if (s.sat.id === activeDragId) dropTrackIdx = s.track.index
+        if (s.sat.id === activeHoverId) hoverTrackIdx = s.track.index
+      }
+
+      const key = `${sf.pixelWidth}|${sf.pixelHeight}|${layoutMetrics.cx.toFixed(1)}|${layoutMetrics.cy.toFixed(1)}|${layoutMetrics.arenaW.toFixed(1)}|${layoutMetrics.arenaH.toFixed(1)}|${resolvedApp.canvasGlowInner}|${resolvedApp.canvasGlowMid}|${occupiedMask}|${hoverTrackIdx}|${dropTrackIdx}`
+      if (key === staticCacheKey) return
+      staticCacheKey = key
+
+      const cw = sf.cw
+      const ch = sf.ch
+      const { cx, cy, arenaW, arenaH } = layoutMetrics
+      staticCtx.clearRect(0, 0, cw, ch)
+
+      const glow = staticCtx.createRadialGradient(cx, cy, 16, cx, cy, Math.max(cw, ch) * 0.52)
+      glow.addColorStop(0, resolvedApp.canvasGlowInner)
+      glow.addColorStop(0.45, resolvedApp.canvasGlowMid)
+      glow.addColorStop(1, resolvedApp.canvasGlowOuter)
+      staticCtx.fillStyle = glow
+      staticCtx.fillRect(0, 0, cw, ch)
+
+      if (arenaW > 0 && arenaH > 0) {
+        for (let i = 0; i < BRIDGE_ORBIT_TRACKS.length; i++) {
+          const track = BRIDGE_ORBIT_TRACKS[i]
+          const { rx, ry } = computeEllipticalOrbitRadii(track.radius, arenaW, arenaH)
+          const occupied = (occupiedMask & (1 << track.index)) !== 0
+          const isDropTrack = dropTrackIdx === track.index
+          const isHoverTrack = hoverTrackIdx === track.index
+
+          staticCtx.save()
+          staticCtx.beginPath()
+          staticCtx.ellipse(cx, cy, rx, ry, 0, 0, TAU)
+          if (isDropTrack) {
+            staticCtx.setLineDash([])
+            staticCtx.strokeStyle = 'rgba(45, 212, 191, 0.78)'
+            staticCtx.lineWidth = 2.0
+            staticCtx.shadowColor = 'rgba(56, 189, 248, 0.75)'
+            staticCtx.shadowBlur = 12
+          } else if (occupied) {
+            staticCtx.setLineDash(track.displayIndex % 2 === 0 ? [5, 7] : [])
+            staticCtx.strokeStyle = isHoverTrack
+              ? 'rgba(186, 230, 253, 0.46)'
+              : 'rgba(148, 163, 184, 0.18)'
+            staticCtx.lineWidth = isHoverTrack ? 1.4 : 0.95
+          } else {
+            staticCtx.setLineDash([2, 8])
+            staticCtx.strokeStyle = 'rgba(148, 163, 184, 0.11)'
+            staticCtx.lineWidth = 0.9
+          }
+          staticCtx.stroke()
+          staticCtx.restore()
         }
       }
-      return { cx: sf.cw * 0.42, cy: sf.ch * 0.48 }
     }
 
-    function updateSatellitesDom() {
-      const arena = arenaRef.current
-      if (!arena) return
-      const rect = arena.getBoundingClientRect()
-      if (rect.width <= 0 || rect.height <= 0) return
-      const cx = rect.width / 2
-      const cy = rect.height / 2
+    function updateSatellitesDom(stepScale: number) {
+      const { arenaW, arenaH } = layoutMetrics
+      if (arenaW <= 0 || arenaH <= 0) return
+      const cx = arenaW / 2
+      const cy = arenaH / 2
       const canOrbit =
-        motionActiveRef.current && draggingRef.current === null && !externalDragRef.current
+        stepScale > 0 &&
+        motionActiveRef.current &&
+        draggingRef.current === null &&
+        !externalDragRef.current
 
-      for (const spec of satSpecsRef.current) {
+      const specs = satSpecsRef.current
+      for (let i = 0; i < specs.length; i++) {
+        const spec = specs[i]
         let angle = anglesRef.current.get(spec.sat.id) ?? spec.initialAngle
         if (canOrbit && hoveredSatRef.current !== spec.sat.id) {
-          angle = (angle + spec.speed + 360) % 360
+          angle = (angle + spec.speed * stepScale + 360) % 360
           anglesRef.current.set(spec.sat.id, angle)
         }
         const el = satDomRefs.current.get(spec.sat.id)
         if (!el) continue
         const rad = (angle * Math.PI) / 180
-        const { rx, ry } = computeEllipticalOrbitRadii(spec.orbitRadius, rect.width, rect.height)
-        el.style.left = `${cx + Math.cos(rad) * rx}px`
-        el.style.top = `${cy + Math.sin(rad) * ry}px`
+        const { rx, ry } = computeEllipticalOrbitRadii(spec.orbitRadius, arenaW, arenaH)
+        const x = cx + Math.cos(rad) * rx
+        const y = cy + Math.sin(rad) * ry
+        // Compositor-only transform: ZERO main-thread layout/reflow!
+        el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -50%)`
       }
     }
 
     let frozenTimestamp = performance.now()
 
-    function drawFrame(now: number, advanceMotion: boolean) {
+    function drawFrame(now: number, stepScale: number, phase: MotionPhase) {
       const sf = starfieldRef.current
       if (!ctx || sf.cw <= 0 || sf.ch <= 0) return
 
       const cw = sf.cw
       const ch = sf.ch
-      ctx.clearRect(0, 0, cw, ch)
-      const { cx, cy } = getCoreCenter()
       const currentAppearance = appearanceRef.current
       const resolvedApp = resolveAppearance(currentAppearance)
+
+      ensureStaticLayer(resolvedApp)
+      ctx.clearRect(0, 0, cw, ch)
+      if (staticCtx) {
+        ctx.drawImage(staticLayer, 0, 0, cw, ch)
+      }
+
       const stardust = computeStardustCounts(
         currentAppearance.stardust_density,
         sf.deepStars.length,
         sf.ringParticles.length,
       )
       const softMotion = currentAppearance.soft_motion
-
-      const glow = ctx.createRadialGradient(cx, cy, 16, cx, cy, Math.max(cw, ch) * 0.52)
-      glow.addColorStop(0, resolvedApp.canvasGlowInner)
-      glow.addColorStop(0.45, resolvedApp.canvasGlowMid)
-      glow.addColorStop(1, resolvedApp.canvasGlowOuter)
-      ctx.fillStyle = glow
-      ctx.fillRect(0, 0, cw, ch)
-
-      const move = advanceMotion && motionActiveRef.current ? 1 : 0
-      if (move === 1) {
+      const moveScale = motionActiveRef.current ? stepScale : 0
+      if (moveScale > 0) {
         frozenTimestamp = now
       }
-      const pulseTime = move === 1 ? now : frozenTimestamp
+      const pulseTime = moveScale > 0 ? now : frozenTimestamp
+      const { cx, cy } = layoutMetrics
+      const isIdlePhase = phase === 'idle'
 
+      // Deep background stars (drift + optional twinkle skipped in idle for extra CPU savings)
+      const deepStars = sf.deepStars
+      const deepLen = deepStars.length
       for (let i = 0; i < stardust.deepCount; i++) {
-        const st = sf.deepStars[i]
-        st.x += 0.12 * st.z * move
-        if (st.x > cw) st.x = 0
-        const pulse = softMotion
-          ? st.alpha * (0.65 + 0.35 * Math.sin(pulseTime * 0.002 + st.phase))
-          : st.alpha * 0.85
+        const st = deepStars[i]
+        if (moveScale > 0) {
+          st.x += 0.12 * st.z * moveScale
+          if (st.x > cw) st.x -= cw
+        }
+        const pulse =
+          softMotion && !isIdlePhase
+            ? st.alpha * (0.65 + 0.35 * Math.sin(pulseTime * 0.002 + st.phase))
+            : st.alpha * 0.85
         const color = resolvedApp.isDefaultDeepSpace
           ? st.color
-          : resolvedApp.deepStarPalette[i % resolvedApp.deepStarPalette.length]
-        ctx.beginPath()
-        ctx.arc(st.x, st.y, st.size, 0, Math.PI * 2)
-        ctx.fillStyle = `rgba(${color}, ${pulse.toFixed(3)})`
-        ctx.fill()
+          : resolvedApp.deepStarPalette[i & 1]
+        pushParticle(color, pulse, st.x, st.y, st.size)
       }
 
-      // Deterministic extra stardust above default density 50 without allocating or resizing canvas
-      if (stardust.extraDeepCount > 0 && sf.deepStars.length > 0) {
+      if (stardust.extraDeepCount > 0 && deepLen > 0) {
+        const safeCw = Math.max(1, cw)
+        const safeCh = Math.max(1, ch)
         for (let i = 0; i < stardust.extraDeepCount; i++) {
-          const base = sf.deepStars[i % sf.deepStars.length]
-          const ex = (base.x + ((i * 137.5) % Math.max(1, cw))) % Math.max(1, cw)
-          const ey = (base.y + ((i * 83.2) % Math.max(1, ch))) % Math.max(1, ch)
-          const pulse = softMotion
-            ? base.alpha * 0.78 * (0.65 + 0.35 * Math.sin(pulseTime * 0.0018 + base.phase + i))
-            : base.alpha * 0.68
+          const base = deepStars[i % deepLen]
+          const ex = (base.x + ((i * 137.5) % safeCw)) % safeCw
+          const ey = (base.y + ((i * 83.2) % safeCh)) % safeCh
+          const pulse =
+            softMotion && !isIdlePhase
+              ? base.alpha * 0.78 * (0.65 + 0.35 * Math.sin(pulseTime * 0.0018 + base.phase + i))
+              : base.alpha * 0.68
           const color = resolvedApp.isDefaultDeepSpace
             ? base.color
-            : resolvedApp.deepStarPalette[(i + 1) % resolvedApp.deepStarPalette.length]
-          ctx.beginPath()
-          ctx.arc(ex, ey, Math.max(0.4, base.size * 0.88), 0, Math.PI * 2)
-          ctx.fillStyle = `rgba(${color}, ${pulse.toFixed(3)})`
-          ctx.fill()
+            : resolvedApp.deepStarPalette[(i + 1) & 1]
+          pushParticle(color, pulse, ex, ey, Math.max(0.4, base.size * 0.88))
         }
       }
 
       const ringScale = Math.min(1, Math.max(0.42, Math.min(cw, ch) / 560))
+      const ringParticles = sf.ringParticles
+      const ringLen = ringParticles.length
+      const ringPaletteLen = resolvedApp.ringPalette.length
       for (let i = 0; i < stardust.ringCount; i++) {
-        const p = sf.ringParticles[i]
-        p.theta += p.speed * move
-
+        const p = ringParticles[i]
+        if (moveScale > 0) {
+          p.theta += p.speed * moveScale
+        }
         const scaledRadius = p.radius * ringScale
         const x3d = Math.cos(p.theta) * scaledRadius
         const z3d = Math.sin(p.theta) * scaledRadius
         const y3d = z3d * p.tiltX + p.yOffset * ringScale
 
-        const cosZ = Math.cos(p.tiltZ)
-        const sinZ = Math.sin(p.tiltZ)
-        const projX = cx + (x3d * cosZ - y3d * sinZ)
-        const projY = cy + (x3d * sinZ + y3d * cosZ)
+        const projX = cx + (x3d * p.cosZ - y3d * p.sinZ)
+        const projY = cy + (x3d * p.sinZ + y3d * p.cosZ)
 
         const depthNorm = (z3d / scaledRadius + 1) * 0.5
         const radiusScale = 0.65 + depthNorm * 0.65
         const alpha = 0.18 + depthNorm * 0.74
         const color = resolvedApp.isDefaultDeepSpace
           ? p.color
-          : resolvedApp.ringPalette[i % resolvedApp.ringPalette.length]
+          : resolvedApp.ringPalette[i % ringPaletteLen]
 
-        ctx.beginPath()
-        ctx.arc(projX, projY, p.size * radiusScale, 0, Math.PI * 2)
-        ctx.fillStyle = `rgba(${color}, ${alpha.toFixed(3)})`
-        ctx.fill()
+        pushParticle(color, alpha, projX, projY, p.size * radiusScale)
       }
 
-      if (stardust.extraRingCount > 0 && sf.ringParticles.length > 0) {
+      if (stardust.extraRingCount > 0 && ringLen > 0) {
         for (let i = 0; i < stardust.extraRingCount; i++) {
-          const p = sf.ringParticles[i % sf.ringParticles.length]
+          const p = ringParticles[i % ringLen]
           const theta = p.theta + Math.PI * 0.618 + (i % 7) * 0.25
           const scaledRadius = (p.radius + ((i % 5) - 2) * 5) * ringScale
           const x3d = Math.cos(theta) * scaledRadius
           const z3d = Math.sin(theta) * scaledRadius
-          const y3d = z3d * p.tiltX + (p.yOffset * -0.8) * ringScale
+          const y3d = z3d * p.tiltX + p.yOffset * -0.8 * ringScale
 
-          const cosZ = Math.cos(p.tiltZ)
-          const sinZ = Math.sin(p.tiltZ)
-          const projX = cx + (x3d * cosZ - y3d * sinZ)
-          const projY = cy + (x3d * sinZ + y3d * cosZ)
+          const projX = cx + (x3d * p.cosZ - y3d * p.sinZ)
+          const projY = cy + (x3d * p.sinZ + y3d * p.cosZ)
 
           const depthNorm = (z3d / scaledRadius + 1) * 0.5
           const radiusScale = 0.58 + depthNorm * 0.58
           const alpha = 0.14 + depthNorm * 0.58
           const color = resolvedApp.isDefaultDeepSpace
             ? p.color
-            : resolvedApp.ringPalette[(i + 1) % resolvedApp.ringPalette.length]
+            : resolvedApp.ringPalette[(i + 1) % ringPaletteLen]
 
-          ctx.beginPath()
-          ctx.arc(projX, projY, p.size * 0.86 * radiusScale, 0, Math.PI * 2)
-          ctx.fillStyle = `rgba(${color}, ${alpha.toFixed(3)})`
-          ctx.fill()
+          pushParticle(color, alpha, projX, projY, p.size * 0.86 * radiusScale)
         }
       }
 
-      // 5 concentric elliptical orbital tracks (brighter on occupied, hovered, or drag-over orbits)
-      const arena = arenaRef.current
-      const arenaRect = arena?.getBoundingClientRect()
-      if (arenaRect && arenaRect.width > 0) {
-        const specs = satSpecsRef.current
-        const activeDragId = dragOverRef.current
-        const activeHoverId = hoveredSatRef.current
-        for (const track of BRIDGE_ORBIT_TRACKS) {
-          const { rx, ry } = computeEllipticalOrbitRadii(
-            track.radius,
-            arenaRect.width,
-            arenaRect.height,
-          )
-          const satsOnTrack = specs.filter(s => s.track.index === track.index)
-          const isDropTrack = satsOnTrack.some(s => s.sat.id === activeDragId)
-          const isHoverTrack = satsOnTrack.some(s => s.sat.id === activeHoverId)
-
-          ctx.save()
-          ctx.beginPath()
-          ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
-          if (isDropTrack) {
-            ctx.setLineDash([])
-            ctx.strokeStyle = 'rgba(45, 212, 191, 0.78)'
-            ctx.lineWidth = 2.0
-            ctx.shadowColor = 'rgba(56, 189, 248, 0.75)'
-            ctx.shadowBlur = 12
-          } else if (satsOnTrack.length > 0) {
-            ctx.setLineDash(track.displayIndex % 2 === 0 ? [5, 7] : [])
-            ctx.strokeStyle = isHoverTrack
-              ? 'rgba(186, 230, 253, 0.46)'
-              : 'rgba(148, 163, 184, 0.18)'
-            ctx.lineWidth = isHoverTrack ? 1.4 : 0.95
-          } else {
-            ctx.setLineDash([2, 8])
-            ctx.strokeStyle = 'rgba(148, 163, 184, 0.11)'
-            ctx.lineWidth = 0.9
-          }
-          ctx.stroke()
-          ctx.restore()
-        }
-      }
-
-      updateSatellitesDom()
+      flushBuckets()
+      updateSatellitesDom(moveScale)
     }
 
-    function loop(now: number) {
-      if (disposed) return
-      drawFrame(now, true)
-      if (motionActiveRef.current) {
-        rafId = requestAnimationFrame(loop)
-      } else {
-        rafId = 0
-      }
-    }
+    const scheduler = createMotionScheduler({
+      onTick: (now, stepScale, phase) => {
+        if (disposed) return
+        drawFrame(now, stepScale, phase)
+      },
+      onPhaseChange: phase => {
+        if (disposed) return
+        onPhaseChangeRef.current?.(phase)
+      },
+    })
 
     function syncLoop() {
       if (disposed) return
-      if (motionActiveRef.current) {
-        if (!rafId) {
-          rafId = requestAnimationFrame(loop)
-        }
-      } else if (rafId) {
-        cancelAnimationFrame(rafId)
-        rafId = 0
-      }
+      scheduler.setEnabled(motionActiveRef.current)
     }
 
     function drawNow() {
       if (disposed) return
-      drawFrame(performance.now(), false)
+      drawFrame(performance.now(), 0, scheduler.getPhase())
     }
 
     controllerRef.current = { drawNow, syncLoop }
@@ -447,24 +609,42 @@ export function OrbitStage({
       drawNow()
     }
 
+    const onUserActivity = () => {
+      scheduler.noteActivity()
+    }
+
     let ro: ResizeObserver | null = null
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(onResize)
       ro.observe(wrap)
       if (arenaRef.current) ro.observe(arenaRef.current)
     }
-    window.addEventListener('resize', onResize)
+    window.addEventListener('resize', onResize, { passive: true })
+    window.addEventListener('pointermove', onUserActivity, { passive: true })
+    window.addEventListener('pointerdown', onUserActivity, { passive: true })
+    window.addEventListener('wheel', onUserActivity, { passive: true })
+    window.addEventListener('keydown', onUserActivity, { passive: true })
+    window.addEventListener('focus', onUserActivity, { passive: true })
 
     return () => {
       disposed = true
       controllerRef.current = null
-      if (rafId) cancelAnimationFrame(rafId)
+      scheduler.dispose()
+      if (tiltRafRef.current !== null) {
+        cancelAnimationFrame(tiltRafRef.current)
+        tiltRafRef.current = null
+      }
       ro?.disconnect()
       window.removeEventListener('resize', onResize)
+      window.removeEventListener('pointermove', onUserActivity)
+      window.removeEventListener('pointerdown', onUserActivity)
+      window.removeEventListener('wheel', onUserActivity)
+      window.removeEventListener('keydown', onUserActivity)
+      window.removeEventListener('focus', onUserActivity)
     }
   }, [bridgeWrapRef, canvasRef])
 
-  // Effect 2: Redraw & start/stop rAF when hover/drag/motion/satellites change — ZERO canvas resize or particle rebuild!
+  // Effect 2: Redraw & start/stop scheduler when hover/drag/motion/satellites change — ZERO canvas resize or particle rebuild!
   useEffect(() => {
     const controller = controllerRef.current
     if (!controller) return
@@ -475,8 +655,8 @@ export function OrbitStage({
   // Effect 3: Redraw canvas immediately on appearance live-preview changes without resizing canvas or unpausing rAF.
   useEffect(() => {
     controllerRef.current?.drawNow()
-    if (!appearance.soft_motion) {
-      setTiltStyle('perspective(950px) rotateY(0deg) rotateX(0deg)')
+    if (!appearance.soft_motion && stageRef.current) {
+      stageRef.current.style.transform = DEFAULT_TILT
     }
   }, [appearance])
 
@@ -486,16 +666,40 @@ export function OrbitStage({
   const isMainDropActive = Boolean(anyDragActive && dragOverTargetId === mainId)
   const isMainOpen = openDrawerTarget?.type === 'main' && openDrawerTarget.id === mainId
 
+  useEffect(() => {
+    if (anyDragActive && stageRef.current) {
+      stageRef.current.style.transform = 'none'
+    } else if (stageRef.current && stageRef.current.style.transform === 'none') {
+      stageRef.current.style.transform = DEFAULT_TILT
+    }
+  }, [anyDragActive])
+
   function handleMainMouseMove(e: MouseEvent<HTMLDivElement>) {
     if (!motionActive || anyDragActive || !appearanceRef.current.soft_motion) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    const nx = (e.clientX - rect.left) / rect.width - 0.5
-    const ny = (e.clientY - rect.top) / rect.height - 0.5
-    setTiltStyle(`perspective(950px) rotateY(${nx * 14}deg) rotateX(${-ny * 14}deg)`)
+    const target = e.currentTarget
+    const clientX = e.clientX
+    const clientY = e.clientY
+    if (tiltRafRef.current !== null) return
+    tiltRafRef.current = requestAnimationFrame(() => {
+      tiltRafRef.current = null
+      const el = stageRef.current
+      if (!el || !motionActiveRef.current || draggingRef.current || externalDragRef.current) return
+      const rect = target.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return
+      const nx = (clientX - rect.left) / rect.width - 0.5
+      const ny = (clientY - rect.top) / rect.height - 0.5
+      el.style.transform = `perspective(950px) rotateY(${(nx * 14).toFixed(2)}deg) rotateX(${(-ny * 14).toFixed(2)}deg)`
+    })
   }
 
   function handleMainMouseLeave() {
-    setTiltStyle('perspective(950px) rotateY(0deg) rotateX(0deg)')
+    if (tiltRafRef.current !== null) {
+      cancelAnimationFrame(tiltRafRef.current)
+      tiltRafRef.current = null
+    }
+    if (stageRef.current) {
+      stageRef.current.style.transform = anyDragActive ? 'none' : DEFAULT_TILT
+    }
   }
 
   const satIconSize = arenaSize.w <= 360 || arenaSize.h <= 230 ? 24 : 34
@@ -513,7 +717,7 @@ export function OrbitStage({
         tabIndex={0}
         aria-label={`主星球 ${mainStar?.name ?? '主星球'}，当前 ${mainCount} 项，点击展开或拖入归类`}
         aria-pressed={isMainOpen}
-        style={{ transform: anyDragActive ? 'none' : tiltStyle }}
+        style={{ transform: anyDragActive ? 'none' : DEFAULT_TILT }}
         onClick={() => onSelectMain(mainId)}
         onKeyDown={e => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -688,9 +892,9 @@ export function OrbitStage({
               aria-label={`卫星 ${spec.sat.name}，${satCount} 项，点击展开或拖入归类`}
               aria-pressed={isOpen}
               style={{
-                left: `${initLeft}px`,
-                top: `${initTop}px`,
-                transform: 'translate(-50%, -50%)',
+                left: '0px',
+                top: '0px',
+                transform: `translate3d(${initLeft.toFixed(1)}px, ${initTop.toFixed(1)}px, 0) translate(-50%, -50%)`,
               }}
               onMouseEnter={() => setHoveredSatId(satId)}
               onMouseLeave={() => setHoveredSatId(prev => (prev === satId ? null : prev))}
@@ -760,4 +964,4 @@ export function OrbitStage({
       </div>
     </div>
   )
-}
+})

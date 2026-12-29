@@ -155,6 +155,7 @@ export function isInternalItemTransfer(
 export type OrbitMotionControlInput = {
   userMotionEnabled: boolean
   windowVisible: boolean
+  docVisible?: boolean
   draggingItemId: string | null
   externalDragActive?: boolean
   reducedMotion?: boolean
@@ -162,6 +163,7 @@ export type OrbitMotionControlInput = {
 
 /**
  * Determines whether orbital revolution should actively advance.
+ * Requires BOTH host visibility (`windowVisible`) and document visibility (`docVisible`).
  * While dragging any internal item OR native OS external file/folder,
  * motion is ALWAYS frozen so planets & satellites remain completely stationary
  * under the pointer. Once dragging ends or cancels, the user's prior
@@ -170,6 +172,7 @@ export type OrbitMotionControlInput = {
 export function isOrbitMotionActive(input: OrbitMotionControlInput): boolean {
   if (!input.userMotionEnabled) return false
   if (!input.windowVisible) return false
+  if (input.docVisible === false) return false
   if (input.reducedMotion) return false
   if (input.draggingItemId !== null) return false
   if (input.externalDragActive) return false

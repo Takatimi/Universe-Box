@@ -440,8 +440,15 @@ export type ResolvedAppearance = {
   cssVars: Record<string, string>
 }
 
+const resolvedAppearanceCache = new Map<string, ResolvedAppearance>()
+const MAX_APPEARANCE_CACHE = 32
+
 export function resolveAppearance(appearance: AppearanceSettings): ResolvedAppearance {
   const normalized = normalizeAppearance(appearance)
+  const cacheKey = `${normalized.theme}|${normalized.accent ?? ''}`
+  const cached = resolvedAppearanceCache.get(cacheKey)
+  if (cached) return cached
+
   const preset = getThemePreset(normalized.theme)
   const isDefaultDeepSpace = normalized.theme === 'deep_space' && normalized.accent === null
   const effectiveAccent = normalized.accent ?? preset.defaultAccent
@@ -501,7 +508,7 @@ export function resolveAppearance(appearance: AppearanceSettings): ResolvedAppea
     '--ub-modal-bg': preset.modalBg,
   }
 
-  return {
+  const resolved: ResolvedAppearance = {
     preset,
     isDefaultDeepSpace,
     effectiveAccent,
@@ -517,6 +524,13 @@ export function resolveAppearance(appearance: AppearanceSettings): ResolvedAppea
     ringPalette,
     cssVars,
   }
+
+  if (resolvedAppearanceCache.size >= MAX_APPEARANCE_CACHE) {
+    const oldestKey = resolvedAppearanceCache.keys().next().value
+    if (oldestKey !== undefined) resolvedAppearanceCache.delete(oldestKey)
+  }
+  resolvedAppearanceCache.set(cacheKey, resolved)
+  return resolved
 }
 
 export type SettingsApiAdapter = {

@@ -131,9 +131,23 @@ const CHAR_PINYIN_OVERRIDES: Record<string, readonly string[]> = {
   制: ['zhi'], 台: ['tai'], 统: ['tong'],
 }
 
-const zhCollator = new Intl.Collator('zh-Hans-CN', { sensitivity: 'base' })
-const sortedBoundaries = [...PINYIN_BOUNDARIES].sort((a, b) => zhCollator.compare(a[1], b[1]))
+let zhCollator: Intl.Collator | null = null
+let sortedBoundaries: (readonly [string, string])[] | null = null
 const charCache = new Map<string, readonly string[]>()
+const indexCache = new Map<string, PinyinIndex>()
+const MAX_INDEX_CACHE = 1024
+
+function ensureBoundaries(): {
+  collator: Intl.Collator
+  boundaries: (readonly [string, string])[]
+} {
+  if (!zhCollator || !sortedBoundaries) {
+    zhCollator = new Intl.Collator('zh-Hans-CN', { sensitivity: 'base' })
+    const col = zhCollator
+    sortedBoundaries = [...PINYIN_BOUNDARIES].sort((a, b) => col.compare(a[1], b[1]))
+  }
+  return { collator: zhCollator, boundaries: sortedBoundaries }
+}
 
 function isCjkChar(char: string): boolean {
   const code = char.charCodeAt(0)
@@ -157,12 +171,13 @@ export function getCharPinyins(char: string): readonly string[] {
     return res
   }
 
+  const { collator, boundaries } = ensureBoundaries()
   let lo = 0
-  let hi = sortedBoundaries.length - 1
+  let hi = boundaries.length - 1
   let best = 0
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1
-    const cmp = zhCollator.compare(char, sortedBoundaries[mid][1])
+    const cmp = collator.compare(char, boundaries[mid][1])
     if (cmp >= 0) {
       best = mid
       lo = mid + 1
@@ -171,7 +186,7 @@ export function getCharPinyins(char: string): readonly string[] {
     }
   }
 
-  const res = [sortedBoundaries[best][0]]
+  const res = [boundaries[best][0]]
   charCache.set(char, res)
   return res
 }
@@ -186,6 +201,12 @@ export type PinyinIndex = {
 const MAX_VARIANTS = 8
 
 export function buildPinyinIndex(text: string, extraPinyinKeys?: readonly string[]): PinyinIndex {
+  const extraKeySig =
+    extraPinyinKeys && extraPinyinKeys.length > 0 ? extraPinyinKeys.join('\u0001') : ''
+  const cacheKey = extraKeySig ? `${text}\u0000${extraKeySig}` : text
+  const cached = indexCache.get(cacheKey)
+  if (cached) return cached
+
   const rawLower = text.toLowerCase()
   let fullVariants = ['']
   let initialVariants = ['']
@@ -220,12 +241,18 @@ export function buildPinyinIndex(text: string, extraPinyinKeys?: readonly string
     .map(k => k.trim().toLowerCase())
     .filter(k => k.length > 0)
 
-  return {
+  const built: PinyinIndex = {
     rawLower,
     fullVariants,
     initialVariants,
     extraKeys,
   }
+  if (indexCache.size >= MAX_INDEX_CACHE) {
+    const oldest = indexCache.keys().next().value
+    if (oldest !== undefined) indexCache.delete(oldest)
+  }
+  indexCache.set(cacheKey, built)
+  return built
 }
 
 function isOrderedSubsequence(haystack: string, needle: string): boolean {

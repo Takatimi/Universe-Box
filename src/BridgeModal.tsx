@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { memo, useEffect, useState, type FormEvent } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -54,7 +54,7 @@ type Props = {
   onPickExternal: (targetId: string | null, pickMode: PickMode) => void
 }
 
-export function BridgeModal({
+export const BridgeModal = memo(function BridgeModal({
   mode,
   activeMain,
   allTargets,
@@ -547,4 +547,4 @@ export function BridgeModal({
       </div>
     </div>
   )
-}
+})

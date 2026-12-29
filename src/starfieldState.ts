@@ -17,6 +17,8 @@ export type RingParticle = {
   color: string
   tiltX: number
   tiltZ: number
+  cosZ: number
+  sinZ: number
 }
 
 export type StarfieldSnapshot = {
@@ -61,6 +63,7 @@ export function createParticlesForSize(
   const ringParticles: RingParticle[] = Array.from({ length: 280 }, (_, i) => {
     const band = i % 3
     const baseRadius = band === 0 ? 136 : band === 1 ? 172 : 208
+    const tiltZ = band === 0 ? -0.32 : band === 1 ? -0.24 : -0.36
     return {
       theta: rng() * Math.PI * 2,
       radius: baseRadius + (rng() - 0.5) * 22,
@@ -69,7 +72,9 @@ export function createParticlesForSize(
       size: rng() * 1.8 + 0.65,
       color: palette[i % palette.length],
       tiltX: band === 0 ? 0.34 : band === 1 ? 0.28 : 0.38,
-      tiltZ: band === 0 ? -0.32 : band === 1 ? -0.24 : -0.36,
+      tiltZ,
+      cosZ: Math.cos(tiltZ),
+      sinZ: Math.sin(tiltZ),
     }
   })
 
@@ -81,6 +86,8 @@ export function createParticlesForSize(
  * dimensions actually change. Hover/drag target switches never trigger a resize
  * or particle regeneration, eliminating BUG-M2-QA-03 canvas flicker.
  */
+export const MAX_STARFIELD_DPR = 1.5
+
 export function syncStarfieldViewport(
   current: StarfieldSnapshot,
   nextCw: number,
@@ -91,7 +98,7 @@ export function syncStarfieldViewport(
   if (nextCw <= 0 || nextCh <= 0) {
     return { snapshot: current, resized: false }
   }
-  const safeDpr = Math.min(dpr || 1, 2)
+  const safeDpr = Math.min(dpr || 1, MAX_STARFIELD_DPR)
   const pixelWidth = Math.floor(nextCw * safeDpr)
   const pixelHeight = Math.floor(nextCh * safeDpr)
 

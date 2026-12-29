@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -16,6 +16,7 @@ import type { DesktopItem, Target } from './native/types'
 import { decodeSatelliteTheme, getPlanetVisualType, getSatPalette } from './bridgeTheme'
 import { INTERNAL_DRAG_MIME, resolveItemCategory } from './dragClassify'
 import type { OpenDrawerTarget } from './OrbitStage'
+import { computeVirtualWindow } from './virtualList'
 import { getSatellitesForMain } from './workspaceModel'
 
 type Props = {
@@ -54,7 +55,11 @@ function itemSubtitle(item: DesktopItem): string {
   return item.source === 'public' ? '公共桌面文件' : '桌面文件'
 }
 
-export function OrbitDrawer({
+const DRAWER_VIRTUAL_THRESHOLD = 80
+const DRAWER_ROW_HEIGHT_PX = 64
+const DRAWER_ROW_GAP_PX = 8
+
+export const OrbitDrawer = memo(function OrbitDrawer({
   openDrawerTarget,
   activeMain,
   allTargets,
@@ -80,13 +85,116 @@ export function OrbitDrawer({
   const suppressClickUntilRef = useRef(0)
   const suppressClickItemIdRef = useRef<string | null>(null)
   const draggingCardRef = useRef(false)
+  const gridRef = useRef<HTMLDivElement>(null)
+  const scrollRafRef = useRef<number | null>(null)
   const [dragPassthrough, setDragPassthrough] = useState(false)
+  const [activeMoveItemId, setActiveMoveItemId] = useState<string | null>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [gridMetrics, setGridMetrics] = useState({
+    h: 204,
+    cols: 3,
+    rowHeight: DRAWER_ROW_HEIGHT_PX,
+    rowGap: DRAWER_ROW_GAP_PX,
+  })
+
+  const satellitesByMain = useMemo(() => {
+    const map = new Map<string, Target[]>()
+    for (const star of mainStars) {
+      map.set(star.id, getSatellitesForMain(allTargets, star.id))
+    }
+    return map
+  }, [allTargets, mainStars])
 
   useEffect(() => {
     suppressClickUntilRef.current = 0
     suppressClickItemIdRef.current = null
     draggingCardRef.current = false
+    setActiveMoveItemId(null)
+    setScrollTop(0)
+    if (gridRef.current) gridRef.current.scrollTop = 0
   }, [openDrawerTarget?.id])
+
+  const hasItems = items.length > 0
+  const isVirtualized = items.length > DRAWER_VIRTUAL_THRESHOLD
+
+  useEffect(() => {
+    const el = gridRef.current
+    if (!el || !openDrawerTarget) return
+    const updateMetrics = () => {
+      const w = el.clientWidth
+      const h = el.clientHeight || 204
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
+      const templateCols = style?.gridTemplateColumns?.trim() ?? ''
+      const computedCols =
+        templateCols && templateCols !== 'none'
+          ? templateCols.split(/\s+/).filter(Boolean).length
+          : 0
+      const cols = computedCols > 0 ? computedCols : w <= 340 ? 1 : w <= 520 ? 2 : 3
+      const parsedGap = style ? parseFloat(style.rowGap || style.gap || '') : NaN
+      const rowGap = Number.isFinite(parsedGap) && parsedGap >= 0 ? parsedGap : DRAWER_ROW_GAP_PX
+      const sampleCard = el.querySelector<HTMLElement>('[data-drawer-item-id]')
+      const scaleY =
+        el.offsetHeight > 0 ? el.getBoundingClientRect().height / el.offsetHeight : 1
+      const sampleH = sampleCard
+        ? sampleCard.getBoundingClientRect().height / (scaleY > 0.1 ? scaleY : 1)
+        : 0
+      const rowHeight = sampleH > 16 ? sampleH + rowGap : DRAWER_ROW_HEIGHT_PX
+      setGridMetrics(prev =>
+        prev.cols === cols &&
+        Math.abs(prev.h - h) < 1 &&
+        Math.abs(prev.rowHeight - rowHeight) < 0.25 &&
+        Math.abs(prev.rowGap - rowGap) < 0.25
+          ? prev
+          : { h, cols, rowHeight, rowGap },
+      )
+    }
+    updateMetrics()
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(updateMetrics)
+      ro.observe(el)
+      return () => {
+        ro.disconnect()
+        if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
+      }
+    }
+    return () => {
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
+    }
+  }, [openDrawerTarget?.id, hasItems])
+
+  useEffect(() => {
+    if (!isVirtualized) {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current)
+        scrollRafRef.current = null
+      }
+      return
+    }
+    const el = gridRef.current
+    if (el) {
+      setScrollTop(prev => (Math.abs(prev - el.scrollTop) < 0.5 ? prev : el.scrollTop))
+    }
+  }, [isVirtualized])
+
+  const virtualWin = useMemo(
+    () =>
+      computeVirtualWindow({
+        totalCount: items.length,
+        scrollTop,
+        viewportHeight: gridMetrics.h,
+        rowHeight: gridMetrics.rowHeight,
+        rowGap: gridMetrics.rowGap,
+        columns: gridMetrics.cols,
+        overscanRows: 4,
+        threshold: DRAWER_VIRTUAL_THRESHOLD,
+      }),
+    [items.length, scrollTop, gridMetrics.h, gridMetrics.cols, gridMetrics.rowHeight, gridMetrics.rowGap],
+  )
+
+  const visibleItems = useMemo(
+    () => (virtualWin.virtualized ? items.slice(virtualWin.startIndex, virtualWin.endIndex) : items),
+    [items, virtualWin.virtualized, virtualWin.startIndex, virtualWin.endIndex],
+  )
 
   useEffect(() => {
     if (!draggingItemId) {
@@ -200,162 +308,208 @@ export function OrbitDrawer({
         </div>
       </div>
 
-      <div id="drawerGrid" className="drawer-grid custom-scroll">
+      <div
+        id="drawerGrid"
+        ref={gridRef}
+        className="drawer-grid custom-scroll"
+        onScroll={() => {
+          if (items.length <= DRAWER_VIRTUAL_THRESHOLD) return
+          if (scrollRafRef.current !== null) return
+          scrollRafRef.current = requestAnimationFrame(() => {
+            scrollRafRef.current = null
+            const el = gridRef.current
+            if (el) setScrollTop(el.scrollTop)
+          })
+        }}
+      >
         {items.length === 0 ? (
           <div className="drawer-empty">
             该轨道暂无项目，从桌面待整理区拖拽即可放入
           </div>
         ) : (
-          items.map(item => {
-            const category = resolveItemCategory(item)
-            const Icon =
-              category === 'folder'
-                ? Folder
-                : category === 'app' || category === 'other'
-                  ? ArrowUpRight
-                  : File
-            const iconClass =
-              category === 'folder'
-                ? 'folder'
-                : category === 'app' || category === 'other'
-                  ? 'shortcut'
-                  : 'file'
-            const isMissing = Boolean(item.missing)
-            const isDragging = draggingItemId === item.id
+          (() => {
+            const renderedCards = visibleItems.map(item => {
+              const category = resolveItemCategory(item)
+              const Icon =
+                category === 'folder'
+                  ? Folder
+                  : category === 'app' || category === 'other'
+                    ? ArrowUpRight
+                    : File
+              const iconClass =
+                category === 'folder'
+                  ? 'folder'
+                  : category === 'app' || category === 'other'
+                    ? 'shortcut'
+                    : 'file'
+              const isMissing = Boolean(item.missing)
+              const isDragging = draggingItemId === item.id
+              const moveExpanded = activeMoveItemId === item.id
 
-            return (
-              <div
-                key={item.id}
-                draggable={true}
-                data-drawer-item-id={item.id}
-                data-dragging={isDragging ? 'true' : 'false'}
-                title={`${item.name} — 点击启动，或按住左键拖到其他星球/卫星`}
-                className={`drawer-item-card${isMissing ? ' is-missing' : ''}${isDragging ? ' is-dragging' : ''}`}
-                onClick={() => {
-                  if (
-                    draggingCardRef.current ||
-                    (suppressClickItemIdRef.current === item.id &&
-                      Date.now() < suppressClickUntilRef.current)
-                  ) {
-                    return
-                  }
-                  onLaunchItem(item)
-                }}
-                onDragStart={e => {
-                  const sourceEl = e.target as HTMLElement | null
-                  if (sourceEl?.closest('.drawer-item-actions')) {
-                    e.preventDefault()
-                    return
-                  }
-                  draggingCardRef.current = true
-                  suppressClickItemIdRef.current = item.id
-                  suppressClickUntilRef.current = Date.now() + 450
-                  e.dataTransfer.effectAllowed = 'move'
-                  e.dataTransfer.setData(INTERNAL_DRAG_MIME, item.id)
-                  e.dataTransfer.setData('text/plain', item.id)
-                  try {
-                    e.dataTransfer.setDragImage?.(e.currentTarget, 24, 20)
-                  } catch {
-                    // Ignore synthetic DataTransfer environments
-                  }
-                  onDragStartItem(item.id)
-                }}
-                onDragEnd={() => {
-                  draggingCardRef.current = false
-                  suppressClickItemIdRef.current = item.id
-                  suppressClickUntilRef.current = Date.now() + 450
-                  onDragEndItem()
-                }}
-              >
-                <div className={`drawer-item-icon ${iconClass}`}>
-                  {item.iconUrl ? (
-                    <img src={item.iconUrl} alt="" draggable={false} />
-                  ) : isMissing ? (
-                    <AlertTriangle size={16} className="text-amber-300" />
-                  ) : (
-                    <Icon size={16} />
-                  )}
-                </div>
-
-                <div className="drawer-item-body">
-                  <div className="drawer-item-name truncate">
-                    {item.name}
-                  </div>
-                  <div
-                    className={`drawer-item-meta truncate${item.source === 'external' ? ' is-external' : ''}${isMissing ? ' is-missing' : ''}`}
-                  >
-                    {itemSubtitle(item)}
-                  </div>
-                </div>
-
+              return (
                 <div
-                  className="drawer-item-actions"
-                  draggable={false}
-                  onClick={e => e.stopPropagation()}
+                  key={item.id}
+                  draggable={true}
+                  data-drawer-item-id={item.id}
+                  data-dragging={isDragging ? 'true' : 'false'}
+                  title={`${item.name} — 点击启动，或按住左键拖到其他星球/卫星`}
+                  className={`drawer-item-card${isMissing ? ' is-missing' : ''}${isDragging ? ' is-dragging' : ''}`}
+                  onClick={() => {
+                    if (
+                      draggingCardRef.current ||
+                      (suppressClickItemIdRef.current === item.id &&
+                        Date.now() < suppressClickUntilRef.current)
+                    ) {
+                      return
+                    }
+                    onLaunchItem(item)
+                  }}
                   onDragStart={e => {
-                    e.preventDefault()
-                    e.stopPropagation()
+                    const sourceEl = e.target as HTMLElement | null
+                    if (sourceEl?.closest('.drawer-item-actions')) {
+                      e.preventDefault()
+                      return
+                    }
+                    draggingCardRef.current = true
+                    suppressClickItemIdRef.current = item.id
+                    suppressClickUntilRef.current = Date.now() + 450
+                    e.dataTransfer.effectAllowed = 'move'
+                    e.dataTransfer.setData(INTERNAL_DRAG_MIME, item.id)
+                    e.dataTransfer.setData('text/plain', item.id)
+                    try {
+                      e.dataTransfer.setDragImage?.(e.currentTarget, 24, 20)
+                    } catch {
+                      // Ignore synthetic DataTransfer environments
+                    }
+                    onDragStartItem(item.id)
+                  }}
+                  onDragEnd={() => {
+                    draggingCardRef.current = false
+                    suppressClickItemIdRef.current = item.id
+                    suppressClickUntilRef.current = Date.now() + 450
+                    onDragEndItem()
                   }}
                 >
-                  {canPin && (
-                    <button
-                      type="button"
-                      className={`drawer-icon-btn${item.pinned ? ' is-pinned' : ''}`}
-                      title={item.pinned ? '取消置顶' : '置顶到底部指挥坞'}
-                      aria-label={item.pinned ? `取消置顶 ${item.name}` : `置顶 ${item.name}`}
-                      onClick={() => onTogglePinItem(item)}
-                    >
-                      <Pin size={13} />
-                    </button>
-                  )}
+                  <div className={`drawer-item-icon ${iconClass}`}>
+                    {item.iconUrl ? (
+                      <img
+                        src={item.iconUrl}
+                        alt=""
+                        width={20}
+                        height={20}
+                        loading="lazy"
+                        decoding="async"
+                        draggable={false}
+                      />
+                    ) : isMissing ? (
+                      <AlertTriangle size={16} className="text-amber-300" />
+                    ) : (
+                      <Icon size={16} />
+                    )}
+                  </div>
 
-                  <select
-                    className="drawer-move-select"
-                    aria-label={`跨星球移动 ${item.name}`}
-                    title="移动到其他星球或卫星"
-                    value={currentTarget.id}
-                    onChange={e => onAssignItem(item.id, e.target.value || null)}
+                  <div className="drawer-item-body">
+                    <div className="drawer-item-name truncate">
+                      {item.name}
+                    </div>
+                    <div
+                      className={`drawer-item-meta truncate${item.source === 'external' ? ' is-external' : ''}${isMissing ? ' is-missing' : ''}`}
+                    >
+                      {itemSubtitle(item)}
+                    </div>
+                  </div>
+
+                  <div
+                    className="drawer-item-actions"
+                    draggable={false}
+                    onClick={e => e.stopPropagation()}
+                    onDragStart={e => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                    }}
                   >
-                    <option value="">待整理区</option>
-                    {mainStars.map(star => (
-                      <optgroup key={star.id} label={star.name}>
-                        <option value={star.id}>{star.name}（主星）</option>
-                        {getSatellitesForMain(allTargets, star.id).map(sat => (
-                          <option key={sat.id} value={sat.id}>
-                            └ {sat.name}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
+                    {canPin && (
+                      <button
+                        type="button"
+                        className={`drawer-icon-btn${item.pinned ? ' is-pinned' : ''}`}
+                        title={item.pinned ? '取消置顶' : '置顶到底部指挥坞'}
+                        aria-label={item.pinned ? `取消置顶 ${item.name}` : `置顶 ${item.name}`}
+                        onClick={() => onTogglePinItem(item)}
+                      >
+                        <Pin size={13} />
+                      </button>
+                    )}
 
-                  {item.source === 'external' && canRemoveExternal ? (
-                    <button
-                      type="button"
-                      className="drawer-icon-btn danger"
-                      title="移除外部快捷方式（原文件不受影响）"
-                      aria-label={`移除外部快捷方式 ${item.name}`}
-                      onClick={() => onRemoveExternal(item)}
+                    <select
+                      className="drawer-move-select"
+                      aria-label={`跨星球移动 ${item.name}`}
+                      title="移动到其他星球或卫星"
+                      value={currentTarget.id}
+                      onMouseEnter={() => setActiveMoveItemId(item.id)}
+                      onPointerDown={() => setActiveMoveItemId(item.id)}
+                      onFocus={() => setActiveMoveItemId(item.id)}
+                      onBlur={() => setActiveMoveItemId(prev => (prev === item.id ? null : prev))}
+                      onChange={e => onAssignItem(item.id, e.target.value || null)}
                     >
-                      <Trash2 size={13} />
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="drawer-icon-btn danger"
-                      title="移回桌面待整理区"
-                      aria-label={`移回桌面待整理区 ${item.name}`}
-                      onClick={() => onAssignItem(item.id, null)}
-                    >
-                      <CornerUpRight size={13} />
-                    </button>
-                  )}
+                      <option value="">待整理区</option>
+                      {moveExpanded ? (
+                        mainStars.map(star => (
+                          <optgroup key={star.id} label={star.name}>
+                            <option value={star.id}>{star.name}（主星）</option>
+                            {(satellitesByMain.get(star.id) ?? []).map(sat => (
+                              <option key={sat.id} value={sat.id}>
+                                └ {sat.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))
+                      ) : (
+                        <option value={currentTarget.id}>{currentTarget.name}</option>
+                      )}
+                    </select>
+
+                    {item.source === 'external' && canRemoveExternal ? (
+                      <button
+                        type="button"
+                        className="drawer-icon-btn danger"
+                        title="移除外部快捷方式（原文件不受影响）"
+                        aria-label={`移除外部快捷方式 ${item.name}`}
+                        onClick={() => onRemoveExternal(item)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="drawer-icon-btn danger"
+                        title="移回桌面待整理区"
+                        aria-label={`移回桌面待整理区 ${item.name}`}
+                        onClick={() => onAssignItem(item.id, null)}
+                      >
+                        <CornerUpRight size={13} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            })
+            if (!virtualWin.virtualized) return renderedCards
+            return (
+              <div
+                className="drawer-virtual-runway"
+                style={{ height: `${virtualWin.totalHeightPx}px` }}
+              >
+                <div
+                  className="drawer-virtual-window"
+                  style={{ top: `${virtualWin.offsetY}px` }}
+                >
+                  {renderedCards}
                 </div>
               </div>
             )
-          })
+          })()
         )}
       </div>
     </div>
   )
-}
+})
