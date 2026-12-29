@@ -72,7 +72,8 @@ function stagingSubtitle(item: DesktopItem): string {
 }
 
 const STAGING_VIRTUAL_THRESHOLD = 80
-const STAGING_ROW_HEIGHT_PX = 62
+const STAGING_ROW_HEIGHT_PX = 64
+const STAGING_ROW_GAP_PX = 8
 
 export const StagingBay = memo(function StagingBay({
   items,
@@ -101,7 +102,11 @@ export const StagingBay = memo(function StagingBay({
   const [extActiveIdx, setExtActiveIdx] = useState(0)
   const [activePickerItemId, setActivePickerItemId] = useState<string | null>(null)
   const [scrollTop, setScrollTop] = useState(0)
-  const [listViewportH, setListViewportH] = useState(520)
+  const [listMetrics, setListMetrics] = useState({
+    h: 520,
+    rowHeight: STAGING_ROW_HEIGHT_PX,
+    rowGap: STAGING_ROW_GAP_PX,
+  })
   const extComboRef = useRef<HTMLDivElement>(null)
   const extInputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
@@ -151,16 +156,35 @@ export const StagingBay = memo(function StagingBay({
     }
   }, [filter, fileExtQuery, fileExtExact])
 
+  const hasFilteredItems = filtered.length > 0
+  const isVirtualized = filtered.length > STAGING_VIRTUAL_THRESHOLD
+
   useEffect(() => {
     const el = listRef.current
     if (!el) return
-    const updateH = () => {
+    const updateMetrics = () => {
       const h = el.clientHeight
-      if (h > 0) setListViewportH(prev => (Math.abs(prev - h) < 2 ? prev : h))
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
+      const parsedGap = style ? parseFloat(style.rowGap || style.gap || '') : NaN
+      const rowGap = Number.isFinite(parsedGap) && parsedGap >= 0 ? parsedGap : STAGING_ROW_GAP_PX
+      const sampleRow = el.querySelector<HTMLElement>('[data-staging-item-id]')
+      const sampleH = sampleRow ? sampleRow.getBoundingClientRect().height : 0
+      const rowHeight = sampleH > 16 ? sampleH + rowGap : STAGING_ROW_HEIGHT_PX
+      setListMetrics(prev => {
+        const nextH = h > 0 ? h : prev.h
+        if (
+          Math.abs(prev.h - nextH) < 1 &&
+          Math.abs(prev.rowHeight - rowHeight) < 0.25 &&
+          Math.abs(prev.rowGap - rowGap) < 0.25
+        ) {
+          return prev
+        }
+        return { h: nextH, rowHeight, rowGap }
+      })
     }
-    updateH()
+    updateMetrics()
     if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver(updateH)
+      const ro = new ResizeObserver(updateMetrics)
       ro.observe(el)
       return () => {
         ro.disconnect()
@@ -170,19 +194,34 @@ export const StagingBay = memo(function StagingBay({
     return () => {
       if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
     }
-  }, [])
+  }, [hasFilteredItems])
+
+  useEffect(() => {
+    if (!isVirtualized) {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current)
+        scrollRafRef.current = null
+      }
+      return
+    }
+    const el = listRef.current
+    if (el) {
+      setScrollTop(prev => (Math.abs(prev - el.scrollTop) < 0.5 ? prev : el.scrollTop))
+    }
+  }, [isVirtualized])
 
   const virtualWin = useMemo(
     () =>
       computeVirtualWindow({
         totalCount: filtered.length,
         scrollTop,
-        viewportHeight: listViewportH,
-        rowHeight: STAGING_ROW_HEIGHT_PX,
+        viewportHeight: listMetrics.h,
+        rowHeight: listMetrics.rowHeight,
+        rowGap: listMetrics.rowGap,
         overscanRows: 5,
         threshold: STAGING_VIRTUAL_THRESHOLD,
       }),
-    [filtered.length, scrollTop, listViewportH],
+    [filtered.length, scrollTop, listMetrics.h, listMetrics.rowHeight, listMetrics.rowGap],
   )
 
   const visibleItems = useMemo(
@@ -442,13 +481,13 @@ export const StagingBay = memo(function StagingBay({
         id="desktopList"
         ref={listRef}
         className="staging-list custom-scroll"
-        onScroll={e => {
+        onScroll={() => {
           if (filtered.length <= STAGING_VIRTUAL_THRESHOLD) return
-          const nextTop = e.currentTarget.scrollTop
           if (scrollRafRef.current !== null) return
           scrollRafRef.current = requestAnimationFrame(() => {
             scrollRafRef.current = null
-            setScrollTop(nextTop)
+            const el = listRef.current
+            if (el) setScrollTop(el.scrollTop)
           })
         }}
       >
@@ -469,15 +508,8 @@ export const StagingBay = memo(function StagingBay({
             </div>
           </div>
         ) : (
-          <>
-            {virtualWin.topSpacerPx > 0 && (
-              <div
-                className="staging-virtual-spacer"
-                style={{ height: `${virtualWin.topSpacerPx}px` }}
-                aria-hidden="true"
-              />
-            )}
-            {visibleItems.map(item => {
+          (() => {
+            const renderedRows = visibleItems.map(item => {
               const category = resolveItemCategory(item)
               const Icon =
                 category === 'folder'
@@ -600,15 +632,22 @@ export const StagingBay = memo(function StagingBay({
                   </div>
                 </div>
               )
-            })}
-            {virtualWin.bottomSpacerPx > 0 && (
+            })
+            if (!virtualWin.virtualized) return renderedRows
+            return (
               <div
-                className="staging-virtual-spacer"
-                style={{ height: `${virtualWin.bottomSpacerPx}px` }}
-                aria-hidden="true"
-              />
-            )}
-          </>
+                className="staging-virtual-runway"
+                style={{ height: `${virtualWin.totalHeightPx}px` }}
+              >
+                <div
+                  className="staging-virtual-window"
+                  style={{ top: `${virtualWin.offsetY}px` }}
+                >
+                  {renderedRows}
+                </div>
+              </div>
+            )
+          })()
         )}
       </div>
     </aside>

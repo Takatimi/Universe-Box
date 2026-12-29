@@ -370,6 +370,99 @@ test('virtualList: keeps <=80 item lists unvirtualized (including QA 48-51 items
   assert.ok(grid.bottomSpacerPx > 0)
 })
 
+test('virtualList regression (81 & 240 items): gap-compensated spacers keep scrollHeight invariant at head/middle/tail and clamp shrunk scrollTop', () => {
+  const itemHeight = 56.3333
+  const rowGap = 8
+  const rowStride = itemHeight + rowGap
+
+  function simulateScrollHeight(totalCount, columns, win) {
+    const renderedRows = Math.ceil((win.endIndex - win.startIndex) / columns)
+    let height = renderedRows * itemHeight + Math.max(0, renderedRows - 1) * rowGap
+    if (win.topSpacerPx > 0) height += win.topSpacerPx + rowGap
+    if (win.bottomSpacerPx > 0) height += win.bottomSpacerPx + rowGap
+    return height
+  }
+
+  for (const [totalCount, columns, viewportHeight, overscanRows] of [
+    [81, 1, 570, 5],
+    [240, 1, 570, 5],
+    [81, 3, 204, 4],
+    [240, 3, 204, 4],
+  ]) {
+    const totalRows = Math.ceil(totalCount / columns)
+    const exactFullHeight = totalRows * itemHeight + (totalRows - 1) * rowGap
+    const maxScroll = Math.max(0, exactFullHeight - viewportHeight)
+
+    for (const ratio of [0, 0.25, 0.5, 0.75, 1]) {
+      const targetScroll = maxScroll * ratio
+      const win = computeVirtualWindow({
+        totalCount,
+        scrollTop: targetScroll,
+        viewportHeight,
+        rowHeight: rowStride,
+        rowGap,
+        columns,
+        overscanRows,
+        threshold: 80,
+      })
+      assert.equal(win.virtualized, true)
+      assert.ok(win.endIndex > win.startIndex, `${totalCount}/${columns}@${ratio} must render visible rows`)
+
+      const renderedHeight = simulateScrollHeight(totalCount, columns, win)
+      assert.ok(
+        Math.abs(renderedHeight - exactFullHeight) < 1e-6,
+        `${totalCount}/${columns}@${ratio}: scrollHeight drift ${renderedHeight} vs ${exactFullHeight}`,
+      )
+
+      // Middle jump must mount the actual middle items (never jump to tail)
+      if (ratio === 0.5) {
+        const expectedMidItem = Math.floor((targetScroll / rowStride) * columns)
+        assert.ok(
+          win.startIndex <= expectedMidItem && expectedMidItem < win.endIndex,
+          `${totalCount}/${columns}@0.5: expected item ${expectedMidItem} inside [${win.startIndex}, ${win.endIndex})`,
+        )
+      }
+    }
+
+    // Stale oversized scrollTop after list shrinks must clamp and keep tail rows mounted
+    const shrunk = computeVirtualWindow({
+      totalCount,
+      scrollTop: exactFullHeight * 3,
+      viewportHeight,
+      rowHeight: rowStride,
+      rowGap,
+      columns,
+      overscanRows,
+      threshold: 80,
+    })
+    assert.equal(shrunk.endIndex, totalCount)
+    assert.ok(shrunk.startIndex < totalCount, 'overshoot scrollTop must still render tail rows')
+  }
+})
+
+test('virtualized scroll containers use fixed-height runway, disable overflow-anchor, and read live scrollTop inside rAF', () => {
+  const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8')
+  const staging = readFileSync(new URL('./StagingBay.tsx', import.meta.url), 'utf8')
+  const drawer = readFileSync(new URL('./OrbitDrawer.tsx', import.meta.url), 'utf8')
+
+  assert.match(css, /\.staging-list\s*\{[^}]*overflow-anchor:\s*none;/)
+  assert.match(css, /\.drawer-grid\s*\{[^}]*overflow-anchor:\s*none;/)
+  assert.match(css, /\.staging-virtual-runway\s*\{[^}]*overflow-anchor:\s*none;/)
+  assert.match(css, /\.drawer-virtual-runway\s*\{[^}]*overflow-anchor:\s*none;/)
+
+  assert.match(staging, /staging-virtual-runway/)
+  assert.match(staging, /virtualWin\.totalHeightPx/)
+  assert.match(staging, /virtualWin\.offsetY/)
+  assert.match(staging, /const el = listRef\.current[\s\S]*if \(el\) setScrollTop\(el\.scrollTop\)/)
+  assert.match(staging, /rowGap:\s*listMetrics\.rowGap/)
+
+  assert.match(drawer, /drawer-virtual-runway/)
+  assert.match(drawer, /virtualWin\.totalHeightPx/)
+  assert.match(drawer, /virtualWin\.offsetY/)
+  assert.match(drawer, /const el = gridRef\.current[\s\S]*if \(el\) setScrollTop\(el\.scrollTop\)/)
+  assert.match(drawer, /rowGap:\s*gridMetrics\.rowGap/)
+})
+
 test('pinyinSearch: caches repeated index builds while preserving exact search ranking', () => {
   const idx1 = buildPinyinIndex('项目文档_001.pdf', ['xmwd'])
   const idx2 = buildPinyinIndex('项目文档_001.pdf', ['xmwd'])

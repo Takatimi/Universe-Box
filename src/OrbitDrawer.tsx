@@ -56,7 +56,8 @@ function itemSubtitle(item: DesktopItem): string {
 }
 
 const DRAWER_VIRTUAL_THRESHOLD = 80
-const DRAWER_ROW_HEIGHT_PX = 62
+const DRAWER_ROW_HEIGHT_PX = 64
+const DRAWER_ROW_GAP_PX = 8
 
 export const OrbitDrawer = memo(function OrbitDrawer({
   openDrawerTarget,
@@ -89,7 +90,12 @@ export const OrbitDrawer = memo(function OrbitDrawer({
   const [dragPassthrough, setDragPassthrough] = useState(false)
   const [activeMoveItemId, setActiveMoveItemId] = useState<string | null>(null)
   const [scrollTop, setScrollTop] = useState(0)
-  const [gridMetrics, setGridMetrics] = useState<{ h: number; cols: number }>({ h: 204, cols: 3 })
+  const [gridMetrics, setGridMetrics] = useState({
+    h: 204,
+    cols: 3,
+    rowHeight: DRAWER_ROW_HEIGHT_PX,
+    rowGap: DRAWER_ROW_GAP_PX,
+  })
 
   const satellitesByMain = useMemo(() => {
     const map = new Map<string, Target[]>()
@@ -108,14 +114,39 @@ export const OrbitDrawer = memo(function OrbitDrawer({
     if (gridRef.current) gridRef.current.scrollTop = 0
   }, [openDrawerTarget?.id])
 
+  const hasItems = items.length > 0
+  const isVirtualized = items.length > DRAWER_VIRTUAL_THRESHOLD
+
   useEffect(() => {
     const el = gridRef.current
     if (!el || !openDrawerTarget) return
     const updateMetrics = () => {
       const w = el.clientWidth
       const h = el.clientHeight || 204
-      const cols = w <= 340 ? 1 : w <= 520 ? 2 : 3
-      setGridMetrics(prev => (prev.cols === cols && Math.abs(prev.h - h) < 2 ? prev : { h, cols }))
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
+      const templateCols = style?.gridTemplateColumns?.trim() ?? ''
+      const computedCols =
+        templateCols && templateCols !== 'none'
+          ? templateCols.split(/\s+/).filter(Boolean).length
+          : 0
+      const cols = computedCols > 0 ? computedCols : w <= 340 ? 1 : w <= 520 ? 2 : 3
+      const parsedGap = style ? parseFloat(style.rowGap || style.gap || '') : NaN
+      const rowGap = Number.isFinite(parsedGap) && parsedGap >= 0 ? parsedGap : DRAWER_ROW_GAP_PX
+      const sampleCard = el.querySelector<HTMLElement>('[data-drawer-item-id]')
+      const scaleY =
+        el.offsetHeight > 0 ? el.getBoundingClientRect().height / el.offsetHeight : 1
+      const sampleH = sampleCard
+        ? sampleCard.getBoundingClientRect().height / (scaleY > 0.1 ? scaleY : 1)
+        : 0
+      const rowHeight = sampleH > 16 ? sampleH + rowGap : DRAWER_ROW_HEIGHT_PX
+      setGridMetrics(prev =>
+        prev.cols === cols &&
+        Math.abs(prev.h - h) < 1 &&
+        Math.abs(prev.rowHeight - rowHeight) < 0.25 &&
+        Math.abs(prev.rowGap - rowGap) < 0.25
+          ? prev
+          : { h, cols, rowHeight, rowGap },
+      )
     }
     updateMetrics()
     if (typeof ResizeObserver !== 'undefined') {
@@ -129,7 +160,21 @@ export const OrbitDrawer = memo(function OrbitDrawer({
     return () => {
       if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
     }
-  }, [openDrawerTarget?.id])
+  }, [openDrawerTarget?.id, hasItems])
+
+  useEffect(() => {
+    if (!isVirtualized) {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current)
+        scrollRafRef.current = null
+      }
+      return
+    }
+    const el = gridRef.current
+    if (el) {
+      setScrollTop(prev => (Math.abs(prev - el.scrollTop) < 0.5 ? prev : el.scrollTop))
+    }
+  }, [isVirtualized])
 
   const virtualWin = useMemo(
     () =>
@@ -137,12 +182,13 @@ export const OrbitDrawer = memo(function OrbitDrawer({
         totalCount: items.length,
         scrollTop,
         viewportHeight: gridMetrics.h,
-        rowHeight: DRAWER_ROW_HEIGHT_PX,
+        rowHeight: gridMetrics.rowHeight,
+        rowGap: gridMetrics.rowGap,
         columns: gridMetrics.cols,
         overscanRows: 4,
         threshold: DRAWER_VIRTUAL_THRESHOLD,
       }),
-    [items.length, scrollTop, gridMetrics.h, gridMetrics.cols],
+    [items.length, scrollTop, gridMetrics.h, gridMetrics.cols, gridMetrics.rowHeight, gridMetrics.rowGap],
   )
 
   const visibleItems = useMemo(
@@ -266,13 +312,13 @@ export const OrbitDrawer = memo(function OrbitDrawer({
         id="drawerGrid"
         ref={gridRef}
         className="drawer-grid custom-scroll"
-        onScroll={e => {
+        onScroll={() => {
           if (items.length <= DRAWER_VIRTUAL_THRESHOLD) return
-          const nextTop = e.currentTarget.scrollTop
           if (scrollRafRef.current !== null) return
           scrollRafRef.current = requestAnimationFrame(() => {
             scrollRafRef.current = null
-            setScrollTop(nextTop)
+            const el = gridRef.current
+            if (el) setScrollTop(el.scrollTop)
           })
         }}
       >
@@ -281,15 +327,8 @@ export const OrbitDrawer = memo(function OrbitDrawer({
             该轨道暂无项目，从桌面待整理区拖拽即可放入
           </div>
         ) : (
-          <>
-            {virtualWin.topSpacerPx > 0 && (
-              <div
-                className="drawer-virtual-spacer"
-                style={{ height: `${virtualWin.topSpacerPx}px` }}
-                aria-hidden="true"
-              />
-            )}
-            {visibleItems.map(item => {
+          (() => {
+            const renderedCards = visibleItems.map(item => {
               const category = resolveItemCategory(item)
               const Icon =
                 category === 'folder'
@@ -453,15 +492,22 @@ export const OrbitDrawer = memo(function OrbitDrawer({
                   </div>
                 </div>
               )
-            })}
-            {virtualWin.bottomSpacerPx > 0 && (
+            })
+            if (!virtualWin.virtualized) return renderedCards
+            return (
               <div
-                className="drawer-virtual-spacer"
-                style={{ height: `${virtualWin.bottomSpacerPx}px` }}
-                aria-hidden="true"
-              />
-            )}
-          </>
+                className="drawer-virtual-runway"
+                style={{ height: `${virtualWin.totalHeightPx}px` }}
+              >
+                <div
+                  className="drawer-virtual-window"
+                  style={{ top: `${virtualWin.offsetY}px` }}
+                >
+                  {renderedCards}
+                </div>
+              </div>
+            )
+          })()
         )}
       </div>
     </div>

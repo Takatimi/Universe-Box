@@ -1246,6 +1246,7 @@ input {
   gap: 8px;
   max-height: 204px;
   overflow-y: auto;
+  overflow-anchor: none;
   padding-right: 2px;
 }
 
@@ -1807,6 +1808,7 @@ input {
 .staging-list {
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 10px;
   display: flex;
   flex-direction: column;
@@ -1828,15 +1830,37 @@ input {
   color: #64748b;
 }
 
-.drawer-virtual-spacer {
+.drawer-virtual-runway {
   grid-column: 1 / -1;
-  pointer-events: none;
+  position: relative;
+  width: 100%;
   flex-shrink: 0;
+  overflow-anchor: none;
 }
 
-.staging-virtual-spacer {
-  pointer-events: none;
+.drawer-virtual-window {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.staging-virtual-runway {
+  position: relative;
+  width: 100%;
   flex-shrink: 0;
+  overflow-anchor: none;
+}
+
+.staging-virtual-window {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .staging-item-row {
@@ -3084,6 +3108,10 @@ input {
     gap: 6px;
   }
 
+  .staging-virtual-window {
+    gap: 6px;
+  }
+
   .staging-item-row {
     padding: 7px 9px;
     border-radius: 10px;
@@ -3098,6 +3126,10 @@ input {
   .drawer-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     max-height: 148px;
+  }
+
+  .drawer-virtual-window {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .command-dock {
@@ -3164,6 +3196,10 @@ input {
   }
 
   .drawer-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .drawer-virtual-window {
     grid-template-columns: 1fr;
   }
 }
@@ -3396,6 +3432,10 @@ input {
 
   .staging-list {
     padding: 6px 8px;
+    gap: 5px;
+  }
+
+  .staging-virtual-window {
     gap: 5px;
   }
 
