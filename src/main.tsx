@@ -1473,7 +1473,7 @@ function mount(api: Adapter, demo: boolean) {
               hasData={Boolean(data)}
               onChangeFilter={filter => set({ desktopFilter: filter })}
               onChangeFileExt={(query, exact) => set({ fileExtQuery: query, fileExtExact: exact })}
-              onRefresh={() => (data ? void session.update(api.getWorkspace) : void session.start())}
+              onRefresh={() => (data ? void session.refresh() : void session.start())}
               onDragStartItem={beginInternalDrag}
               onDragEndItem={clearDragState}
               onDragEnterStaging={() => {

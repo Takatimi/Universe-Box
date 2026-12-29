@@ -149,13 +149,15 @@ class Debounce:
             return True
 
 
-def watch(roots, changed):
+def watch(roots, changed, invalidate=None):
     from watchdog.events import FileSystemEventHandler
     from watchdog.observers import Observer
 
     class Handler(FileSystemEventHandler):
         def on_any_event(self, event):
             if event.event_type in ("created", "deleted", "modified", "moved"):
+                if invalidate and event.event_type != "modified":
+                    invalidate(event)
                 changed()
 
     observer = Observer()

@@ -50,10 +50,10 @@ def extract_lnk_aumid(link):
     return value if isinstance(value, str) else None
 
 
-def inspect_lnk(path):
+def inspect_lnk(path, *, include_icon=False):
     """Read-only 1-hop .lnk inspection without calling Resolve() or touching network paths.
 
-    Returns (raw_target_path, is_dir_attr, is_uwp, valid_lnk).
+    Returns (raw_target_path, is_dir_attr, is_uwp, valid_lnk), optionally with a local icon hint.
     """
     try:
         check_lnk_header(path)
@@ -74,14 +74,20 @@ def inspect_lnk(path):
             # STGM_READ = 0: strictly read-only, never modifies .lnk or triggers Resolve().
             link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path), 0)
             target, find_data = link.GetPath(0)
+            icon = ()
+            if include_icon:
+                try:
+                    icon = (link.GetIconLocation()[0] or None,)
+                except Exception:
+                    pass
             attrs = int(find_data[0]) if find_data and len(find_data) > 0 else 0
             is_dir_attr = bool(attrs & stat.FILE_ATTRIBUTE_DIRECTORY)
             if isinstance(target, str) and target.strip():
-                return target.strip(), is_dir_attr, False, True
+                return (target.strip(), is_dir_attr, False, True) + icon
             aumid = extract_lnk_aumid(link)
             try:
                 check_aumid(aumid)
-                return None, False, True, True
+                return (None, False, True, True) + icon
             except ValueError:
                 return None, False, False, False
         except Exception:
@@ -140,7 +146,7 @@ class WindowsShell:
                                          ("public", shellcon.CSIDL_COMMON_DESKTOPDIRECTORY))}
 
     def inspect_lnk(self, path):
-        return inspect_lnk(path)
+        return inspect_lnk(path, include_icon=True)
 
     def check(self, path):
         if path.is_dir():

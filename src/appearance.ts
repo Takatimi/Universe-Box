@@ -620,32 +620,50 @@ export function createSettingsController(
     return snapshot
   }
 
+  let inFlightLoad: { promise: Promise<boolean>; silent: boolean } | null = null
+
   async function load(silentNotReady = false): Promise<boolean> {
     if (!api.getSettings) return false
-    try {
-      await syncFromBackend(true)
-      emit({
-        ...state,
-        autostartError: null,
-        appearanceError: null,
-      })
-      return true
-    } catch (err) {
-      const code =
-        err && typeof err === 'object' && 'code' in err
-          ? String((err as { code?: unknown }).code)
-          : ''
-      if (silentNotReady && (code === 'NOT_READY' || code === 'PYWEBVIEW_UNAVAILABLE')) {
-        return false
-      }
-      const msg = formatSettingsError(err, '读取设置失败，请稍后重试')
-      emit({
-        ...state,
-        autostartError: msg,
-        appearanceError: msg,
-      })
-      return false
+    if (inFlightLoad) {
+      if (!silentNotReady) inFlightLoad.silent = false
+      return inFlightLoad.promise
     }
+    const entry = {
+      silent: silentNotReady,
+      promise: Promise.resolve(false),
+    }
+    entry.promise = (async () => {
+      try {
+        await syncFromBackend(true)
+        emit({
+          ...state,
+          autostartError: null,
+          appearanceError: null,
+        })
+        return true
+      } catch (err) {
+        const code =
+          err && typeof err === 'object' && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : ''
+        if (entry.silent && (code === 'NOT_READY' || code === 'PYWEBVIEW_UNAVAILABLE')) {
+          return false
+        }
+        const msg = formatSettingsError(err, '读取设置失败，请稍后重试')
+        emit({
+          ...state,
+          autostartError: msg,
+          appearanceError: msg,
+        })
+        return false
+      } finally {
+        if (inFlightLoad === entry) {
+          inFlightLoad = null
+        }
+      }
+    })()
+    inFlightLoad = entry
+    return entry.promise
   }
 
   function open(tab: 'general' | 'appearance' = 'general') {
