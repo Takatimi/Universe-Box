@@ -486,6 +486,8 @@ export function describeHotkeyStatus(
 export type EscapePriorityContext = {
   isDragging: boolean
   isRecordingHotkey: boolean
+  launchConfirmOpen?: boolean
+  launchConfigOpen?: boolean
   settingsOpen: boolean
   modalOpen: boolean
   drawerOpen: boolean
@@ -495,6 +497,8 @@ export type EscapePriorityContext = {
 export type EscapePriorityAction =
   | 'cancel-drag'
   | 'cancel-hotkey-recording'
+  | 'close-launch-confirm'
+  | 'close-launch-config'
   | 'close-settings'
   | 'close-modal'
   | 'close-drawer'
@@ -505,13 +509,16 @@ export type EscapePriorityAction =
  * Strict Escape priority for window-wide quick hide to tray:
  * 0. Active drag -> cancel drag (preserve existing drag-and-drop safety)
  * 1. Recording hotkey -> cancel recording only
- * 2. Settings / modal / drawer open -> close overlay only
- * 3. Search box has query -> first Esc clears search query
- * 4. No overlay and search is empty -> hide window to system tray
+ * 2. Confirm / launch-config / settings / modal open -> close overlay only
+ * 3. Planet/satellite drawer open -> close drawer only
+ * 4. Search box has query -> first Esc clears search query
+ * 5. No overlay and search is empty -> hide window to system tray
  */
 export function resolveEscapeAction(ctx: EscapePriorityContext): EscapePriorityAction {
   if (ctx.isDragging) return 'cancel-drag'
   if (ctx.isRecordingHotkey) return 'cancel-hotkey-recording'
+  if (ctx.launchConfirmOpen) return 'close-launch-confirm'
+  if (ctx.launchConfigOpen) return 'close-launch-config'
   if (ctx.settingsOpen) return 'close-settings'
   if (ctx.modalOpen) return 'close-modal'
   if (ctx.drawerOpen) return 'close-drawer'

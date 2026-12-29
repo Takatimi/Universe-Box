@@ -6,8 +6,15 @@
   HideToTrayResult,
   HotkeySettingsPayload,
   HotkeySettingsState,
+  LaunchGroupItemResult,
+  LaunchGroupResult,
+  LaunchProfileEntry,
+  LaunchProfilesState,
+  LaunchTargetGroupPayload,
   PickMode,
   PinKind,
+  SetLaunchProfilePayload,
+  SetLaunchProfileResult,
   SettingsSnapshot,
   Target,
   TargetPatch,
@@ -15,6 +22,7 @@
   Workspace,
 } from './native/types'
 import { DEFAULT_HOTKEY_ACCELERATOR, normalizeAccelerator } from './hotkey.ts'
+import { sortItems } from './workspaceModel.ts'
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/
 const THEME_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/
@@ -203,6 +211,33 @@ let mockAutostart: AutostartStatus = createDefaultAutostart()
 let mockHotkey: HotkeySettingsState = createDefaultHotkey()
 let mockConflictAccelerators = new Set<string>()
 
+function createDefaultLaunchProfiles(): LaunchProfilesState {
+  return {
+    version: 1,
+    default_delay_ms: 250,
+    targets: {},
+  }
+}
+
+let mockLaunchProfiles: LaunchProfilesState = createDefaultLaunchProfiles()
+let mockLaunchBusy = false
+let mockLaunchFailItemIds = new Set<string>()
+
+function cloneLaunchProfiles(): LaunchProfilesState {
+  const clonedTargets: Record<string, LaunchProfileEntry> = {}
+  for (const [key, entry] of Object.entries(mockLaunchProfiles.targets)) {
+    clonedTargets[key] = {
+      item_ids: [...entry.item_ids],
+      delay_ms: entry.delay_ms,
+    }
+  }
+  return {
+    version: mockLaunchProfiles.version,
+    default_delay_ms: mockLaunchProfiles.default_delay_ms,
+    targets: clonedTargets,
+  }
+}
+
 function cloneSettings(): SettingsSnapshot {
   return {
     appearance: { ...mockAppearance },
@@ -247,6 +282,27 @@ export function resetMockWorkspace() {
   nextTargetSeq = 1
   nextExternalSeq = 1
   nextPinOrder = 10
+  mockLaunchProfiles = createDefaultLaunchProfiles()
+  mockLaunchBusy = false
+  mockLaunchFailItemIds = new Set<string>()
+}
+
+export function resetMockLaunchProfiles() {
+  mockLaunchProfiles = createDefaultLaunchProfiles()
+  mockLaunchBusy = false
+  mockLaunchFailItemIds = new Set<string>()
+}
+
+export function configureMockLaunchForTest(options: {
+  busy?: boolean
+  failItemIds?: string[]
+}) {
+  if (options.busy !== undefined) {
+    mockLaunchBusy = options.busy
+  }
+  if (options.failItemIds !== undefined) {
+    mockLaunchFailItemIds = new Set(options.failItemIds)
+  }
 }
 
 export function resetMockSettings() {
@@ -678,4 +734,168 @@ export async function setHotkeySettings(
 
 export async function hideToTray(): Promise<HideToTrayResult> {
   return { ok: true }
+}
+
+export async function getLaunchProfiles(): Promise<LaunchProfilesState> {
+  return cloneLaunchProfiles()
+}
+
+export async function setLaunchProfile(
+  payload: SetLaunchProfilePayload,
+): Promise<SetLaunchProfileResult> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw makeError('INVALID_ARGUMENT', '场景启动配置参数无效')
+  }
+  const targetId = typeof payload.target_id === 'string' ? payload.target_id.trim() : ''
+  if (!targetId) {
+    throw makeError('INVALID_ARGUMENT', '目标星球 ID 不能为空')
+  }
+  if (!targets.some(t => t.id === targetId)) {
+    throw makeError('TARGET_NOT_FOUND', '目标星球不存在')
+  }
+
+  let delayMs = mockLaunchProfiles.default_delay_ms
+  if (payload.delay_ms !== undefined) {
+    if (
+      typeof payload.delay_ms !== 'number' ||
+      !Number.isInteger(payload.delay_ms) ||
+      payload.delay_ms < 0 ||
+      payload.delay_ms > 30000
+    ) {
+      throw makeError('INVALID_ARGUMENT', '启动间隔需为 0 到 30000 之间的整数毫秒')
+    }
+    delayMs = payload.delay_ms
+  }
+
+  if (payload.item_ids === null) {
+    delete mockLaunchProfiles.targets[targetId]
+    return {
+      target_id: targetId,
+      configured: false,
+      item_ids: null,
+      delay_ms: mockLaunchProfiles.default_delay_ms,
+      profiles: cloneLaunchProfiles(),
+    }
+  }
+
+  if (!Array.isArray(payload.item_ids)) {
+    throw makeError('INVALID_ARGUMENT', 'item_ids 必须为字符串数组或 null')
+  }
+
+  const seen = new Set<string>()
+  const cleanedIds: string[] = []
+  for (const raw of payload.item_ids) {
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+      throw makeError('INVALID_ARGUMENT', 'item_ids 包含无效条目 ID')
+    }
+    const id = raw.trim()
+    if (seen.has(id)) continue
+    seen.add(id)
+    cleanedIds.push(id)
+  }
+
+  mockLaunchProfiles.targets[targetId] = {
+    item_ids: cleanedIds,
+    delay_ms: delayMs,
+  }
+
+  return {
+    target_id: targetId,
+    configured: true,
+    item_ids: [...cleanedIds],
+    delay_ms: delayMs,
+    profiles: cloneLaunchProfiles(),
+  }
+}
+
+export async function launchTargetGroup(
+  payload: LaunchTargetGroupPayload,
+): Promise<LaunchGroupResult> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw makeError('INVALID_ARGUMENT', '一键启动参数无效')
+  }
+  const targetId = typeof payload.target_id === 'string' ? payload.target_id.trim() : ''
+  if (!targetId) {
+    throw makeError('INVALID_ARGUMENT', '目标星球 ID 不能为空')
+  }
+  if (!targets.some(t => t.id === targetId)) {
+    throw makeError('TARGET_NOT_FOUND', '目标星球不存在')
+  }
+  if (mockLaunchBusy) {
+    throw makeError('BUSY', '当前已有星球一键启动任务正在执行，请稍候再试')
+  }
+
+  const targetItems = sortItems(items.filter(item => item.targetId === targetId))
+  const byId = new Map(targetItems.map(item => [item.id, item]))
+  const profile = mockLaunchProfiles.targets[targetId]
+
+  let orderedItems: DesktopItem[]
+  if (payload.item_ids !== undefined) {
+    if (!Array.isArray(payload.item_ids)) {
+      throw makeError('INVALID_ARGUMENT', 'item_ids 必须为字符串数组')
+    }
+    const seen = new Set<string>()
+    orderedItems = []
+    for (const id of payload.item_ids) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      const found = byId.get(id)
+      if (found) orderedItems.push(found)
+    }
+  } else if (profile) {
+    const seen = new Set<string>()
+    orderedItems = []
+    for (const id of profile.item_ids) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      const found = byId.get(id)
+      if (found) orderedItems.push(found)
+    }
+  } else {
+    orderedItems = targetItems
+  }
+
+  const results: LaunchGroupItemResult[] = []
+  let launched = 0
+  let skippedMissing = 0
+  let failed = 0
+
+  for (const item of orderedItems) {
+    if (item.missing) {
+      skippedMissing++
+      results.push({
+        id: item.id,
+        name: item.name,
+        status: 'skipped_missing',
+        error: '原件或目标已失联',
+      })
+      continue
+    }
+    if (mockLaunchFailItemIds.has(item.id)) {
+      failed++
+      results.push({
+        id: item.id,
+        name: item.name,
+        status: 'failed',
+        error: '模拟启动失败',
+      })
+      continue
+    }
+    launched++
+    results.push({
+      id: item.id,
+      name: item.name,
+      status: 'launched',
+      error: null,
+    })
+  }
+
+  return {
+    target_id: targetId,
+    total: orderedItems.length,
+    launched,
+    skipped_missing: skippedMissing,
+    failed,
+    results,
+  }
 }

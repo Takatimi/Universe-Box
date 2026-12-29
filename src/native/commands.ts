@@ -6,9 +6,14 @@ import {
   type HideToTrayResult,
   type HotkeySettingsPayload,
   type HotkeySettingsState,
+  type LaunchGroupResult,
+  type LaunchProfilesState,
+  type LaunchTargetGroupPayload,
   type PickMode,
   type PinKind,
   type PyWebviewApi,
+  type SetLaunchProfilePayload,
+  type SetLaunchProfileResult,
   type SettingsSnapshot,
   type TargetPatch,
   type TargetRole,
@@ -19,11 +24,13 @@ import {
   assertValidAutostartEnabled,
   assertValidHotkeySettingsPayload,
   assertValidItemId,
+  assertValidLaunchTargetGroupPayload,
   assertValidNonEmptyTargetId,
   assertValidOrderedIds,
   assertValidPickMode,
   assertValidPinKind,
   assertValidPinned,
+  assertValidSetLaunchProfilePayload,
   assertValidTargetId,
   assertValidTargetName,
   assertValidTargetPatch,
@@ -31,7 +38,10 @@ import {
   unwrapEnvelope,
   validateHideToTrayResult,
   validateHotkeySettingsState,
+  validateLaunchGroupResult,
+  validateLaunchProfilesState,
   validateLaunchResult,
+  validateSetLaunchProfileResult,
   validateSettingsSnapshot,
   validateWorkspace,
 } from './validators';
@@ -234,4 +244,28 @@ export async function hideToTray(): Promise<HideToTrayResult> {
   const command = NATIVE_COMMANDS.HIDE_TO_TRAY;
   const data = await invokePyWebviewMethod(command);
   return validateHideToTrayResult(data, command);
+}
+
+export async function getLaunchProfiles(): Promise<LaunchProfilesState> {
+  const command = NATIVE_COMMANDS.GET_LAUNCH_PROFILES;
+  const data = await invokePyWebviewMethod(command);
+  return validateLaunchProfilesState(data, command);
+}
+
+export async function setLaunchProfile(
+  payload: SetLaunchProfilePayload,
+): Promise<SetLaunchProfileResult> {
+  const command = NATIVE_COMMANDS.SET_LAUNCH_PROFILE;
+  const sanitized = assertValidSetLaunchProfilePayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateSetLaunchProfileResult(data, command);
+}
+
+export async function launchTargetGroup(
+  payload: LaunchTargetGroupPayload,
+): Promise<LaunchGroupResult> {
+  const command = NATIVE_COMMANDS.LAUNCH_TARGET_GROUP;
+  const sanitized = assertValidLaunchTargetGroupPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateLaunchGroupResult(data, command);
 }
