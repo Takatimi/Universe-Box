@@ -34,7 +34,10 @@ function getReadyApi(
     typeof api.open_item_as_admin === 'function' ||
     typeof api.copy_item_path === 'function' ||
     typeof api.relocate_missing_item === 'function' ||
-    typeof api.cleanup_missing_items === 'function'
+    typeof api.cleanup_missing_items === 'function' ||
+    typeof api.get_usage_stats === 'function' ||
+    typeof api.set_sort_mode === 'function' ||
+    typeof api.clear_usage_stats === 'function'
   ) {
     return api;
   }

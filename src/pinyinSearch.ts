@@ -1,4 +1,17 @@
-import type { DesktopItem, ItemMetaEntry, Target, Workspace } from './native/types'
+import type {
+  DesktopItem,
+  ItemMetaEntry,
+  Target,
+  UsageStatEntry,
+  Workspace,
+} from './native/types'
+import {
+  getItemUsageStat,
+  sortItemsByUsage,
+  type SearchSortMode,
+  type UsageStatsMap,
+} from './usageStats.ts'
+import { sortItems } from './workspaceModel.ts'
 
 /**
  * Standard Mandarin pinyin syllable boundary anchors sorted in zh-Hans-CN
@@ -338,15 +351,49 @@ export type WorkspaceSearchHit =
       matchedBy?: ItemSearchMatchField
     }
 
+export type SearchWorkspaceOptions = {
+  usageStatsMap?: UsageStatsMap | null
+  sortMode?: SearchSortMode
+}
+
+function getHitUsage(
+  hit: WorkspaceSearchHit,
+  usageStatsMap?: UsageStatsMap | null,
+): UsageStatEntry {
+  if (hit.kind !== 'item' || !usageStatsMap) {
+    return { launch_count: 0, last_opened_at: 0 }
+  }
+  return getItemUsageStat(usageStatsMap, hit.item.id) ?? { launch_count: 0, last_opened_at: 0 }
+}
+
+function compareHitNames(
+  a: WorkspaceSearchHit,
+  b: WorkspaceSearchHit,
+  itemMetaMap?: Readonly<Record<string, ItemMetaEntry>>,
+): number {
+  const nameA =
+    a.kind === 'target'
+      ? a.target.name
+      : itemMetaMap?.[a.item.id]?.alias?.trim() || a.item.name
+  const nameB =
+    b.kind === 'target'
+      ? b.target.name
+      : itemMetaMap?.[b.item.id]?.alias?.trim() || b.item.name
+  return nameA.localeCompare(nameB, 'zh-Hans-CN')
+}
+
 export function searchWorkspace(
   workspace: Workspace,
   query: string,
   limit = 24,
   itemMetaMap?: Readonly<Record<string, ItemMetaEntry>>,
+  options?: SearchWorkspaceOptions,
 ): WorkspaceSearchHit[] {
   const q = query.trim()
   if (!q) return []
 
+  const usageStatsMap = options?.usageStatsMap ?? null
+  const sortMode: SearchSortMode = options?.sortMode ?? 'relevance'
   const targetNameById = new Map(workspace.targets.map(t => [t.id, t.name]))
   const hits: WorkspaceSearchHit[] = []
 
@@ -409,18 +456,76 @@ export function searchWorkspace(
   }
 
   hits.sort((a, b) => {
+    const usageA = getHitUsage(a, usageStatsMap)
+    const usageB = getHitUsage(b, usageStatsMap)
+
+    if (sortMode === 'most_used') {
+      if (usageB.launch_count !== usageA.launch_count) {
+        return usageB.launch_count - usageA.launch_count
+      }
+      if (usageB.last_opened_at !== usageA.last_opened_at) {
+        return usageB.last_opened_at - usageA.last_opened_at
+      }
+      if (b.score !== a.score) return b.score - a.score
+      if (a.kind !== b.kind) return a.kind === 'target' ? -1 : 1
+      return compareHitNames(a, b, itemMetaMap)
+    }
+
+    if (sortMode === 'recent') {
+      if (usageB.last_opened_at !== usageA.last_opened_at) {
+        return usageB.last_opened_at - usageA.last_opened_at
+      }
+      if (usageB.launch_count !== usageA.launch_count) {
+        return usageB.launch_count - usageA.launch_count
+      }
+      if (b.score !== a.score) return b.score - a.score
+      if (a.kind !== b.kind) return a.kind === 'target' ? -1 : 1
+      return compareHitNames(a, b, itemMetaMap)
+    }
+
+    // Default 'relevance' mode: keep strict relevance score first,
+    // and boost higher-frequency / more-recent items under equal relevance score.
     if (b.score !== a.score) return b.score - a.score
     if (a.kind !== b.kind) return a.kind === 'target' ? -1 : 1
-    const nameA =
-      a.kind === 'target'
-        ? a.target.name
-        : itemMetaMap?.[a.item.id]?.alias?.trim() || a.item.name
-    const nameB =
-      b.kind === 'target'
-        ? b.target.name
-        : itemMetaMap?.[b.item.id]?.alias?.trim() || b.item.name
-    return nameA.localeCompare(nameB, 'zh-Hans-CN')
+    if (a.kind === 'item' && b.kind === 'item') {
+      if (usageB.launch_count !== usageA.launch_count) {
+        return usageB.launch_count - usageA.launch_count
+      }
+      if (usageB.last_opened_at !== usageA.last_opened_at) {
+        return usageB.last_opened_at - usageA.last_opened_at
+      }
+    }
+    return compareHitNames(a, b, itemMetaMap)
   })
 
   return hits.slice(0, limit)
+}
+
+/**
+ * Builds quick-access hits when Ctrl+K search query is empty and local usage stats exist.
+ * Ordered strictly by preferredMode ('most_used' or 'recent').
+ */
+export function buildQuickUsageSearchHits(
+  workspace: Workspace,
+  usageStatsMap: UsageStatsMap | null | undefined,
+  preferredMode: 'most_used' | 'recent' = 'most_used',
+  limit = 12,
+): WorkspaceSearchHit[] {
+  if (!usageStatsMap) return []
+  const trackedItems = sortItems(
+    workspace.items.filter(item => getItemUsageStat(usageStatsMap, item.id) !== null),
+  )
+  if (trackedItems.length === 0) return []
+
+  const ordered = sortItemsByUsage(trackedItems, preferredMode, usageStatsMap)
+  const targetNameById = new Map(workspace.targets.map(t => [t.id, t.name]))
+
+  return ordered.slice(0, limit).map(item => ({
+    kind: 'item',
+    item,
+    targetName: item.targetId ? (targetNameById.get(item.targetId) ?? '待整理') : '待整理',
+    score: 0,
+    matchType: 'name',
+    matchedBy: 'name',
+  }))
 }

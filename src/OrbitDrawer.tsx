@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CornerUpRight,
+  Eraser,
   File,
   Folder,
   Link2,
@@ -15,7 +16,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import type { DesktopItem, Target } from './native/types'
+import type { DesktopItem, Target, UsageSortMode } from './native/types'
 import { decodeSatelliteTheme, getPlanetVisualType, getSatPalette } from './bridgeTheme'
 import { INTERNAL_DRAG_MIME, resolveItemCategory } from './dragClassify'
 import {
@@ -27,6 +28,14 @@ import {
 } from './itemMeta'
 import type { TargetLaunchPlan } from './launchProfiles'
 import type { OpenDrawerTarget } from './OrbitStage'
+import {
+  formatRelativeTimeHint,
+  formatUsageCountBadge,
+  formatUsageTooltipSummary,
+  getItemUsageStat,
+  USAGE_SORT_MODE_OPTIONS,
+  type UsageStatsMap,
+} from './usageStats'
 import { computeVirtualWindow } from './virtualList'
 import { getSatellitesForMain } from './workspaceModel'
 
@@ -37,6 +46,10 @@ type Props = {
   mainStars: Target[]
   items: DesktopItem[]
   itemMetaMap?: ItemMetaMap
+  sortMode?: UsageSortMode
+  usageStatsMap?: UsageStatsMap
+  hasUsageStats?: boolean
+  busyClearingUsage?: boolean
   draggingItemId: string | null
   canPin: boolean
   canUpdateTarget: boolean
@@ -47,6 +60,8 @@ type Props = {
   isLaunchingThisTarget: boolean
   isAnyLaunching: boolean
   onClose: () => void
+  onChangeSortMode?: (mode: UsageSortMode) => void
+  onRequestClearUsage?: () => void
   onLaunchItem: (item: DesktopItem) => void
   onContextMenuItem?: (item: DesktopItem, x: number, y: number) => void
   onOpenMissingCleanup?: (items: DesktopItem[]) => void
@@ -86,6 +101,10 @@ export const OrbitDrawer = memo(function OrbitDrawer({
   mainStars,
   items,
   itemMetaMap,
+  sortMode = 'default',
+  usageStatsMap,
+  hasUsageStats = false,
+  busyClearingUsage = false,
   draggingItemId,
   canPin,
   canUpdateTarget,
@@ -96,6 +115,8 @@ export const OrbitDrawer = memo(function OrbitDrawer({
   isLaunchingThisTarget,
   isAnyLaunching,
   onClose,
+  onChangeSortMode,
+  onRequestClearUsage,
   onLaunchItem,
   onContextMenuItem,
   onOpenMissingCleanup,
@@ -141,7 +162,7 @@ export const OrbitDrawer = memo(function OrbitDrawer({
     setActiveMoveItemId(null)
     setScrollTop(0)
     if (gridRef.current) gridRef.current.scrollTop = 0
-  }, [openDrawerTarget?.id])
+  }, [openDrawerTarget?.id, sortMode])
 
   const hasItems = items.length > 0
   const isVirtualized = items.length > DRAWER_VIRTUAL_THRESHOLD
@@ -299,6 +320,47 @@ export const OrbitDrawer = memo(function OrbitDrawer({
         </div>
 
         <div className="drawer-header-actions">
+          {onChangeSortMode && (
+            <div className="drawer-sort-cluster">
+              <div
+                id="drawerSortControl"
+                className="usage-sort-group is-drawer"
+                role="group"
+                aria-label="星球抽屉排序方式"
+              >
+                {USAGE_SORT_MODE_OPTIONS.map(opt => {
+                  const active = sortMode === opt.id
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-drawer-sort={opt.id}
+                      aria-pressed={active}
+                      title={opt.title}
+                      className={`usage-sort-btn${active ? ' is-active' : ''}`}
+                      onClick={() => onChangeSortMode(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  )
+                })}
+              </div>
+              {onRequestClearUsage && hasUsageStats && (
+                <button
+                  id="btnClearUsageStatsDrawer"
+                  type="button"
+                  className="usage-clear-btn is-drawer"
+                  disabled={busyClearingUsage}
+                  title="清空本地使用频次与最近打开记录（不删除任何文件）"
+                  aria-label="清空使用统计"
+                  onClick={onRequestClearUsage}
+                >
+                  <Eraser size={11} aria-hidden="true" />
+                  <span>清空统计</span>
+                </button>
+              )}
+            </div>
+          )}
           {drawerMissingExternalItems.length > 0 && onOpenMissingCleanup && (
             <button
               type="button"
@@ -436,13 +498,22 @@ export const OrbitDrawer = memo(function OrbitDrawer({
               const moveExpanded = activeMoveItemId === item.id
               const displayName = resolveItemDisplayName(item, itemMetaMap)
               const singleLineNote = resolveItemSingleLineNote(item, itemMetaMap)
+              const usageStat = getItemUsageStat(usageStatsMap, item.id)
+              const showUsageHint = sortMode !== 'default' && usageStat !== null
+              const usageCountBadge = showUsageHint ? formatUsageCountBadge(usageStat) : null
+              const usageRelTime =
+                showUsageHint && usageStat ? formatRelativeTimeHint(usageStat.last_opened_at) : null
+              const usageSummary = formatUsageTooltipSummary(usageStat)
               const baseMeta = itemSubtitle(item)
-              const metaLine = singleLineNote ? `${baseMeta} · ${singleLineNote}` : baseMeta
-              const cardTooltip = buildItemTooltip(
-                item,
-                itemMetaMap,
-                '点击启动，按住左键拖到其他星球/卫星，右键打开实用菜单',
-              )
+              const metaWithNote = singleLineNote ? `${baseMeta} · ${singleLineNote}` : baseMeta
+              const metaLine =
+                sortMode === 'recent' && usageRelTime
+                  ? `${usageRelTime} · ${metaWithNote}`
+                  : metaWithNote
+              const tooltipHint = usageSummary
+                ? `${usageSummary} · 点击启动，按住左键拖到其他星球/卫星，右键打开实用菜单`
+                : '点击启动，按住左键拖到其他星球/卫星，右键打开实用菜单'
+              const cardTooltip = buildItemTooltip(item, itemMetaMap, tooltipHint)
 
               return (
                 <div
@@ -532,6 +603,15 @@ export const OrbitDrawer = memo(function OrbitDrawer({
                       e.stopPropagation()
                     }}
                   >
+                    {usageCountBadge && (
+                      <span
+                        className="usage-count-badge"
+                        data-usage-badge="true"
+                        title={usageSummary ?? undefined}
+                      >
+                        {usageCountBadge}
+                      </span>
+                    )}
                     {canPin && (
                       <button
                         type="button"

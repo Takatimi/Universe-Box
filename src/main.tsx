@@ -88,6 +88,7 @@ import type {
   AppearanceSettings,
   CleanupMissingItemsPayload,
   CleanupMissingItemsResult,
+  ClearUsageStatsPayload,
   CopyItemPathResult,
   DesktopItem,
   HotkeySettingsPayload,
@@ -106,10 +107,13 @@ import type {
   SetItemMetaResult,
   SetLaunchProfilePayload,
   SetLaunchProfileResult,
+  SetSortModePayload,
   SettingsSnapshot,
   Target,
   TargetPatch,
   TargetRole,
+  UsageSortMode,
+  UsageStatsState,
   Workspace,
 } from './native/types'
 import type { MotionPhase } from './motionScheduler'
@@ -119,6 +123,14 @@ import { createSession } from './session'
 import { SettingsPanel } from './SettingsPanel'
 import { StagingBay } from './StagingBay'
 import { TelemetrySearchBar } from './TelemetrySearchBar'
+import { UsageClearModal } from './UsageClearModal'
+import {
+  countTrackedUsageItems,
+  createUsageStatsController,
+  hasAnyUsageStats,
+  sortItemsByUsage,
+  type UsageStatsControllerState,
+} from './usageStats'
 import {
   getMainStars,
   getSatellitesForMain,
@@ -158,6 +170,9 @@ type Adapter = {
   copyItemPath?(itemId: string): Promise<CopyItemPathResult>
   relocateMissingItem?(payload: RelocateMissingItemPayload): Promise<RelocateMissingItemResult>
   cleanupMissingItems?(payload?: CleanupMissingItemsPayload): Promise<CleanupMissingItemsResult>
+  getUsageStats?(): Promise<UsageStatsState>
+  setSortMode?(payload: SetSortModePayload): Promise<UsageStatsState>
+  clearUsageStats?(payload?: ClearUsageStatsPayload): Promise<UsageStatsState>
   onDesktopChanged(callback: () => void): Promise<() => void>
   onWindowVisibilityChanged(callback: (visible: boolean) => void): Promise<() => void>
 }
@@ -178,6 +193,7 @@ type State = {
   fileExtQuery: string
   fileExtExact: boolean
   searchQuery: string
+  searchOpenSignal: number
   userMotionEnabled: boolean
   windowVisible: boolean
   drag: DragClassifyState
@@ -188,6 +204,8 @@ type State = {
   launchConfirmTargetId: string | null
   launchConfigError: string | null
   itemMeta: ItemMetaControllerState
+  usageStats: UsageStatsControllerState
+  usageClearConfirmOpen: boolean
   contextMenu: ContextMenuRequest | null
   itemMetaEditId: string | null
   itemMetaError: string | null
@@ -314,6 +332,10 @@ function mount(api: Adapter, demo: boolean) {
     set({ itemMeta: nextItemMeta })
   })
 
+  const usageStatsController = createUsageStatsController(api, nextUsageStats => {
+    set({ usageStats: nextUsageStats })
+  })
+
   const useStore = create<State>(() => ({
     activeMainId: null,
     openDrawerTarget: null,
@@ -321,6 +343,7 @@ function mount(api: Adapter, demo: boolean) {
     fileExtQuery: ALL_FILE_EXTENSIONS,
     fileExtExact: false,
     searchQuery: '',
+    searchOpenSignal: 0,
     userMotionEnabled: true,
     windowVisible: demo,
     drag: INITIAL_DRAG_STATE,
@@ -331,6 +354,8 @@ function mount(api: Adapter, demo: boolean) {
     launchConfirmTargetId: null,
     launchConfigError: null,
     itemMeta: itemMetaController.getState(),
+    usageStats: usageStatsController.getState(),
+    usageClearConfirmOpen: false,
     contextMenu: null,
     itemMetaEditId: null,
     itemMetaError: null,
@@ -467,6 +492,13 @@ function mount(api: Adapter, demo: boolean) {
         itemMetaController.getState().supported
       ) {
         void itemMetaController.load(true)
+      }
+      if (
+        api.getUsageStats &&
+        !usageStatsController.getState().loaded &&
+        usageStatsController.getState().supported
+      ) {
+        void usageStatsController.load(true)
       }
     },
     visible => {
@@ -662,10 +694,35 @@ function mount(api: Adapter, demo: boolean) {
     api
       .launchItem(item.id)
       .then(() => {
+        void usageStatsController.recordLaunch(item.id)
         triggerShockwave()
         showToast(demo ? `正在极速启动：${label}` : `已请求启动：${label}`, 'info')
       })
       .catch(fail)
+  }
+
+  function handleChangeSortMode(nextMode: UsageSortMode) {
+    void usageStatsController.setSortMode(nextMode).then(outcome => {
+      if (!outcome.ok) {
+        showToast(outcome.message, 'error')
+      }
+    })
+  }
+
+  function handleConfirmClearUsage() {
+    void usageStatsController.clearStats().then(outcome => {
+      if (outcome.ok) {
+        set({ usageClearConfirmOpen: false })
+        showToast(
+          demo
+            ? '已清空预览模式下的使用统计记录'
+            : '已清空本地使用频次与最近打开记录',
+          'info',
+        )
+      } else {
+        showToast(outcome.message, 'error')
+      }
+    })
   }
 
   function applyWorkspaceSnapshotOrRefresh(snapshot?: Workspace) {
@@ -723,6 +780,9 @@ function mount(api: Adapter, demo: boolean) {
       }
       set({ missingCleanupIds: null })
       await applyWorkspaceSnapshotOrRefresh(outcome.result.snapshot)
+      if (api.getUsageStats && usageStatsController.getState().supported) {
+        void usageStatsController.load(true)
+      }
       showToast(outcome.feedback.text, outcome.feedback.tone)
     })
   }
@@ -741,6 +801,7 @@ function mount(api: Adapter, demo: boolean) {
     if (action === 'run-as-admin') {
       void itemMetaController.openAsAdmin(item, { demo }).then(outcome => {
         if (outcome.ok && !outcome.cancelled) {
+          void usageStatsController.recordLaunch(item.id)
           triggerShockwave()
         }
         showToast(outcome.feedback.text, outcome.feedback.tone)
@@ -775,6 +836,9 @@ function mount(api: Adapter, demo: boolean) {
         if (api.getItemMeta) {
           void itemMetaController.load(true)
         }
+        if (api.getUsageStats && usageStatsController.getState().supported) {
+          void usageStatsController.load(true)
+        }
         if (outcome.feedback) {
           showToast(outcome.feedback.text, outcome.feedback.tone)
         }
@@ -792,6 +856,12 @@ function mount(api: Adapter, demo: boolean) {
   function executeLaunchTargetGroup(target: Target) {
     void launchController.launchTarget(target.id).then(outcome => {
       if (outcome.ok) {
+        const launchedIds = outcome.result.results
+          .filter(entry => entry.status === 'launched')
+          .map(entry => entry.id)
+        if (launchedIds.length > 0) {
+          void usageStatsController.recordLaunches(launchedIds)
+        }
         if (outcome.result.launched > 0) {
           triggerShockwave()
         }
@@ -989,7 +1059,13 @@ function mount(api: Adapter, demo: boolean) {
       return
     }
     void runMutation(
-      () => api.removeExternalItem!(item.id),
+      async () => {
+        const next = await api.removeExternalItem!(item.id)
+        if (api.getUsageStats && usageStatsController.getState().supported) {
+          void usageStatsController.load(true)
+        }
+        return next
+      },
       `已移除外部快捷方式「${item.name}」（原文件未受影响）`,
     )
   }
@@ -1075,6 +1151,7 @@ function mount(api: Adapter, demo: boolean) {
     const fileExtQuery = useStore(s => s.fileExtQuery)
     const fileExtExact = useStore(s => s.fileExtExact)
     const searchQuery = useStore(s => s.searchQuery)
+    const searchOpenSignal = useStore(s => s.searchOpenSignal)
     const userMotionEnabled = useStore(s => s.userMotionEnabled)
     const windowVisible = useStore(s => s.windowVisible)
     const drag = useStore(s => s.drag)
@@ -1085,6 +1162,8 @@ function mount(api: Adapter, demo: boolean) {
     const launchConfirmTargetId = useStore(s => s.launchConfirmTargetId)
     const launchConfigError = useStore(s => s.launchConfigError)
     const itemMeta = useStore(s => s.itemMeta)
+    const usageStats = useStore(s => s.usageStats)
+    const usageClearConfirmOpen = useStore(s => s.usageClearConfirmOpen)
     const contextMenu = useStore(s => s.contextMenu)
     const itemMetaEditId = useStore(s => s.itemMetaEditId)
     const itemMetaError = useStore(s => s.itemMetaError)
@@ -1207,7 +1286,8 @@ function mount(api: Adapter, demo: boolean) {
               st.launchConfigTargetId ||
               st.launchConfirmTargetId ||
               st.itemMetaEditId ||
-              st.missingCleanupIds,
+              st.missingCleanupIds ||
+              st.usageClearConfirmOpen,
           ),
           input: searchInputRef.current,
         }
@@ -1225,7 +1305,8 @@ function mount(api: Adapter, demo: boolean) {
             st.launchConfigTargetId ||
             st.launchConfirmTargetId ||
             st.itemMetaEditId ||
-            st.missingCleanupIds
+            st.missingCleanupIds ||
+            st.usageClearConfirmOpen
           ) {
             return
           }
@@ -1233,6 +1314,7 @@ function mount(api: Adapter, demo: boolean) {
             set({ contextMenu: null })
           }
           e.preventDefault()
+          set(s => ({ searchOpenSignal: s.searchOpenSignal + 1 }))
           searchInputRef.current?.focus()
           searchInputRef.current?.select()
           return
@@ -1246,6 +1328,7 @@ function mount(api: Adapter, demo: boolean) {
             contextMenuOpen: Boolean(st.contextMenu),
             itemMetaModalOpen: Boolean(st.itemMetaEditId),
             missingCleanupOpen: Boolean(st.missingCleanupIds),
+            usageClearConfirmOpen: st.usageClearConfirmOpen,
             launchConfirmOpen: Boolean(st.launchConfirmTargetId),
             launchConfigOpen: Boolean(st.launchConfigTargetId),
             settingsOpen: st.settings.open,
@@ -1284,6 +1367,13 @@ function mount(api: Adapter, demo: boolean) {
             e.preventDefault()
             if (!st.itemMeta.busyCleanup) {
               set({ missingCleanupIds: null })
+            }
+            return
+          }
+          if (action === 'close-usage-clear-confirm') {
+            e.preventDefault()
+            if (!st.usageStats.busyClearing) {
+              set({ usageClearConfirmOpen: false })
             }
             return
           }
@@ -1347,7 +1437,8 @@ function mount(api: Adapter, demo: boolean) {
             st.launchConfigTargetId ||
             st.launchConfirmTargetId ||
             st.itemMetaEditId ||
-            st.missingCleanupIds
+            st.missingCleanupIds ||
+            st.usageClearConfirmOpen
           ) {
             return
           }
@@ -1497,11 +1588,18 @@ function mount(api: Adapter, demo: boolean) {
       return sortItems(scoped)
     }, [items, activeSystemIds])
 
-    // Drawer items sorted by pinned + pinOrder + name
+    // Drawer items sorted by default (pinned + pinOrder + name) and then active usage sort mode
     const drawerItems = useMemo(() => {
       if (!openDrawerTarget) return []
-      return sortItems(items.filter(i => i.targetId === openDrawerTarget.id))
-    }, [items, openDrawerTarget])
+      const base = sortItems(items.filter(i => i.targetId === openDrawerTarget.id))
+      return sortItemsByUsage(base, usageStats.sortMode, usageStats.items)
+    }, [items, openDrawerTarget, usageStats.sortMode, usageStats.items])
+
+    const trackedUsageCount = useMemo(
+      () => countTrackedUsageItems(usageStats.items),
+      [usageStats.items],
+    )
+    const hasUsageStats = trackedUsageCount > 0
 
     const activeMainLaunchPlan = useMemo(
       () =>
@@ -1732,6 +1830,16 @@ function mount(api: Adapter, demo: boolean) {
         contextMenu: null,
         missingCleanupIds: ids,
       })
+    }, [])
+    const handleRequestClearUsage = useCallback(() => {
+      if (!hasAnyUsageStats(useStore.getState().usageStats.items)) return
+      set({
+        contextMenu: null,
+        usageClearConfirmOpen: true,
+      })
+    }, [])
+    const handleSelectSortMode = useCallback((mode: UsageSortMode) => {
+      handleChangeSortMode(mode)
     }, [])
 
     // Quick-put destination: open drawer target if any, else active main planet
@@ -2006,6 +2114,7 @@ function mount(api: Adapter, demo: boolean) {
                       itemMetaEditId: null,
                       itemMetaError: null,
                       missingCleanupIds: null,
+                      usageClearConfirmOpen: false,
                     })
                     settingsController.open('general')
                     if (api.getSettings || api.getHotkeySettings) {
@@ -2090,9 +2199,12 @@ function mount(api: Adapter, demo: boolean) {
                 inputRef={searchInputRef}
                 query={searchQuery}
                 onQueryChange={handleSearchQueryChange}
+                openSignal={searchOpenSignal}
                 activeMain={activeMain}
                 workspace={data}
                 itemMetaMap={itemMeta.items}
+                usageStatsMap={usageStats.items}
+                globalSortMode={usageStats.sortMode}
                 onEditPlanet={() => {
                   if (activeMain) {
                     set({ modalMode: { type: 'edit-planet', targetId: activeMain.id } })
@@ -2173,6 +2285,10 @@ function mount(api: Adapter, demo: boolean) {
                 mainStars={mainStars}
                 items={drawerItems}
                 itemMetaMap={itemMeta.items}
+                sortMode={usageStats.sortMode}
+                usageStatsMap={usageStats.items}
+                hasUsageStats={hasUsageStats}
+                busyClearingUsage={usageStats.busyClearing}
                 draggingItemId={drag.draggingItemId}
                 canPin={Boolean(api.setPinned)}
                 canUpdateTarget={Boolean(api.updateTarget)}
@@ -2185,6 +2301,8 @@ function mount(api: Adapter, demo: boolean) {
                 )}
                 isAnyLaunching={launchProfiles.busyTargetId !== null}
                 onClose={handleCloseDrawer}
+                onChangeSortMode={handleSelectSortMode}
+                onRequestClearUsage={handleRequestClearUsage}
                 onLaunchItem={launch}
                 onContextMenuItem={handleOpenItemContextMenu}
                 onOpenMissingCleanup={handleOpenMissingCleanup}
@@ -2294,6 +2412,10 @@ function mount(api: Adapter, demo: boolean) {
             <StagingBay
               items={items}
               itemMetaMap={itemMeta.items}
+              sortMode={usageStats.sortMode}
+              usageStatsMap={usageStats.items}
+              hasUsageStats={hasUsageStats}
+              busyClearingUsage={usageStats.busyClearing}
               filter={desktopFilter}
               fileExtQuery={fileExtQuery}
               fileExtExact={fileExtExact}
@@ -2311,6 +2433,8 @@ function mount(api: Adapter, demo: boolean) {
               busyCleanup={itemMeta.busyCleanup}
               onChangeFilter={handleChangeFilter}
               onChangeFileExt={handleChangeFileExt}
+              onChangeSortMode={handleSelectSortMode}
+              onRequestClearUsage={handleRequestClearUsage}
               onRefresh={handleRefreshStaging}
               onDragStartItem={beginInternalDrag}
               onDragEndItem={clearDragState}
@@ -2435,6 +2559,15 @@ function mount(api: Adapter, demo: boolean) {
           onConfirm={handleConfirmMissingCleanup}
         />
 
+        <UsageClearModal
+          open={usageClearConfirmOpen}
+          trackedCount={trackedUsageCount}
+          busyClearing={usageStats.busyClearing}
+          demo={demo}
+          onClose={() => set({ usageClearConfirmOpen: false })}
+          onConfirm={handleConfirmClearUsage}
+        />
+
         {/* Compact Settings Panel (General: Autostart + Global Hotkey; Appearance: Live Preview) */}
         <SettingsPanel
           state={settings}
@@ -2520,6 +2653,9 @@ function mount(api: Adapter, demo: boolean) {
   }
   if (api.getItemMeta) {
     void itemMetaController.load(true)
+  }
+  if (api.getUsageStats) {
+    void usageStatsController.load(true)
   }
   window.addEventListener('pagehide', session.stop)
   function restore(event: PageTransitionEvent) {

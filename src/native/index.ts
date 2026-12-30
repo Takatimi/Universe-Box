@@ -1,6 +1,7 @@
 export {
   assignItem,
   cleanupMissingItems,
+  clearUsageStats,
   commitExternalDrop,
   copyItemPath,
   createTarget,
@@ -9,6 +10,7 @@ export {
   getItemMeta,
   getLaunchProfiles,
   getSettings,
+  getUsageStats,
   getWorkspace,
   hideToTray,
   launchItem,
@@ -26,6 +28,7 @@ export {
   setItemMeta,
   setLaunchProfile,
   setPinned,
+  setSortMode,
   updateTarget,
 } from './commands';
 export { onDesktopChanged, onWindowVisibilityChanged } from './events';
@@ -50,6 +53,7 @@ export {
   type AutostartStatus,
   type CleanupMissingItemsPayload,
   type CleanupMissingItemsResult,
+  type ClearUsageStatsPayload,
   type CopyItemPathResult,
   type DesktopChanged,
   type DesktopItem,
@@ -85,11 +89,15 @@ export {
   type SetItemMetaResult,
   type SetLaunchProfilePayload,
   type SetLaunchProfileResult,
+  type SetSortModePayload,
   type SettingsSnapshot,
   type Target,
   type TargetPatch,
   type TargetRole,
   type UnlistenFn,
+  type UsageSortMode,
+  type UsageStatEntry,
+  type UsageStatsState,
   type WindowVisibilityChanged,
   type Workspace,
 } from './types';

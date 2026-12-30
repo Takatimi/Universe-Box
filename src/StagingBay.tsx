@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   CheckCircle2,
   ChevronDown,
+  Eraser,
   File,
   Filter,
   Folder,
@@ -12,7 +13,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import type { DesktopItem, Target } from './native/types'
+import type { DesktopItem, Target, UsageSortMode } from './native/types'
 import {
   ALL_FILE_EXTENSIONS,
   collectFileExtensionOptions,
@@ -32,12 +33,25 @@ import {
   resolveItemSingleLineNote,
   type ItemMetaMap,
 } from './itemMeta'
+import {
+  formatRelativeTimeHint,
+  formatUsageCountBadge,
+  formatUsageTooltipSummary,
+  getItemUsageStat,
+  sortItemsByUsage,
+  USAGE_SORT_MODE_OPTIONS,
+  type UsageStatsMap,
+} from './usageStats'
 import { computeVirtualWindow } from './virtualList'
 import { getSatellitesForMain } from './workspaceModel'
 
 type Props = {
   items: DesktopItem[]
   itemMetaMap?: ItemMetaMap
+  sortMode?: UsageSortMode
+  usageStatsMap?: UsageStatsMap
+  hasUsageStats?: boolean
+  busyClearingUsage?: boolean
   filter: StagingFilter
   fileExtQuery: string
   fileExtExact: boolean
@@ -51,6 +65,8 @@ type Props = {
   busyCleanup?: boolean
   onChangeFilter: (filter: StagingFilter) => void
   onChangeFileExt: (query: string, exact: boolean) => void
+  onChangeSortMode?: (mode: UsageSortMode) => void
+  onRequestClearUsage?: () => void
   onRefresh: () => void
   onDragStartItem: (itemId: string) => void
   onDragEndItem: () => void
@@ -90,6 +106,10 @@ const STAGING_ROW_GAP_PX = 8
 export const StagingBay = memo(function StagingBay({
   items,
   itemMetaMap,
+  sortMode = 'default',
+  usageStatsMap,
+  hasUsageStats = false,
+  busyClearingUsage = false,
   filter,
   fileExtQuery,
   fileExtExact,
@@ -103,6 +123,8 @@ export const StagingBay = memo(function StagingBay({
   busyCleanup = false,
   onChangeFilter,
   onChangeFileExt,
+  onChangeSortMode,
+  onRequestClearUsage,
   onRefresh,
   onDragStartItem,
   onDragEndItem,
@@ -138,12 +160,16 @@ export const StagingBay = memo(function StagingBay({
 
   const allUnassigned = useMemo(() => filterStagingItems(items, 'all'), [items])
   const missingExternalItems = useMemo(() => getMissingExternalItems(items), [items])
-  const filtered = useMemo(
+  const filteredBase = useMemo(
     () =>
       filterStagingItems(items, filter, filter === 'file' ? fileExtQuery : undefined, {
         exactExtension: filter === 'file' ? fileExtExact : false,
       }),
     [items, filter, fileExtQuery, fileExtExact],
+  )
+  const filtered = useMemo(
+    () => sortItemsByUsage(filteredBase, sortMode, usageStatsMap),
+    [filteredBase, sortMode, usageStatsMap],
   )
   const extensionOptions = useMemo(() => collectFileExtensionOptions(items), [items])
 
@@ -171,7 +197,7 @@ export const StagingBay = memo(function StagingBay({
     if (listRef.current) {
       listRef.current.scrollTop = 0
     }
-  }, [filter, fileExtQuery, fileExtExact])
+  }, [filter, fileExtQuery, fileExtExact, sortMode])
 
   const hasFilteredItems = filtered.length > 0
   const isVirtualized = filtered.length > STAGING_VIRTUAL_THRESHOLD
@@ -386,6 +412,53 @@ export const StagingBay = memo(function StagingBay({
         ))}
       </div>
 
+      {/* Compact sort switcher (默认 / 最常用 / 最近) + clear stats trigger */}
+      {onChangeSortMode && (
+        <div className="staging-sort-bar">
+          <div
+            id="stagingSortControl"
+            className="usage-sort-group"
+            role="group"
+            aria-label="待整理区排序方式"
+          >
+            {USAGE_SORT_MODE_OPTIONS.map(opt => {
+              const active = sortMode === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-staging-sort={opt.id}
+                  aria-pressed={active}
+                  title={opt.title}
+                  className={`usage-sort-btn${active ? ' is-active' : ''}`}
+                  onClick={() => onChangeSortMode(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
+          </div>
+          {onRequestClearUsage && (
+            <button
+              id="btnClearUsageStatsStaging"
+              type="button"
+              className="usage-clear-btn"
+              disabled={!hasUsageStats || busyClearingUsage}
+              title={
+                hasUsageStats
+                  ? '清空本地使用频次与最近打开记录（不删除任何文件）'
+                  : '暂无使用统计可清空'
+              }
+              aria-label="清空使用统计"
+              onClick={onRequestClearUsage}
+            >
+              <Eraser size={11} aria-hidden="true" />
+              <span>清空统计</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* File extension dropdown + arbitrary case-insensitive search (visible when "文件" tab is active) */}
       {filter === 'file' && (
         <div className="staging-ext-bar" ref={extComboRef}>
@@ -568,13 +641,22 @@ export const StagingBay = memo(function StagingBay({
               const pickerExpanded = activePickerItemId === item.id
               const displayName = resolveItemDisplayName(item, itemMetaMap)
               const singleLineNote = resolveItemSingleLineNote(item, itemMetaMap)
+              const usageStat = getItemUsageStat(usageStatsMap, item.id)
+              const showUsageHint = sortMode !== 'default' && usageStat !== null
+              const usageCountBadge = showUsageHint ? formatUsageCountBadge(usageStat) : null
+              const usageRelTime =
+                showUsageHint && usageStat ? formatRelativeTimeHint(usageStat.last_opened_at) : null
+              const usageSummary = formatUsageTooltipSummary(usageStat)
               const baseSub = stagingSubtitle(item)
-              const subLine = singleLineNote ? `${baseSub} · ${singleLineNote}` : baseSub
-              const rowTooltip = buildItemTooltip(
-                item,
-                itemMetaMap,
-                '按住左键拖到主星或卫星归类，双击启动，右键打开实用菜单',
-              )
+              const subWithNote = singleLineNote ? `${baseSub} · ${singleLineNote}` : baseSub
+              const subLine =
+                sortMode === 'recent' && usageRelTime
+                  ? `${usageRelTime} · ${subWithNote}`
+                  : subWithNote
+              const tooltipHint = usageSummary
+                ? `${usageSummary} · 按住左键拖到主星或卫星归类，双击启动，右键打开实用菜单`
+                : '按住左键拖到主星或卫星归类，双击启动，右键打开实用菜单'
+              const rowTooltip = buildItemTooltip(item, itemMetaMap, tooltipHint)
 
               return (
                 <div
@@ -644,6 +726,15 @@ export const StagingBay = memo(function StagingBay({
                       e.stopPropagation()
                     }}
                   >
+                    {usageCountBadge && (
+                      <span
+                        className="usage-count-badge"
+                        data-usage-badge="true"
+                        title={usageSummary ?? undefined}
+                      >
+                        {usageCountBadge}
+                      </span>
+                    )}
                     {quickAssignTargetId && (
                       <button
                         type="button"

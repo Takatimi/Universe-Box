@@ -10,19 +10,36 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import type { DesktopItem, Target, Workspace } from './native/types'
+import type { DesktopItem, Target, UsageSortMode, Workspace } from './native/types'
 import {
   buildItemTooltip,
   resolveItemDisplayName,
   resolveItemSingleLineNote,
   type ItemMetaMap,
 } from './itemMeta'
-import { searchWorkspace, type MatchType, type WorkspaceSearchHit } from './pinyinSearch'
+import {
+  buildQuickUsageSearchHits,
+  searchWorkspace,
+  type MatchType,
+  type WorkspaceSearchHit,
+} from './pinyinSearch'
+import {
+  formatRelativeTimeHint,
+  formatUsageCountBadge,
+  formatUsageTooltipSummary,
+  getItemUsageStat,
+  resolveEmptySearchUsageMode,
+  SEARCH_SORT_MODE_OPTIONS,
+  type SearchSortMode,
+  type UsageStatsMap,
+} from './usageStats'
 
 type Props = {
   open: boolean
   workspace: Workspace | undefined
   itemMetaMap?: ItemMetaMap
+  usageStatsMap?: UsageStatsMap
+  globalSortMode?: UsageSortMode
   onClose: () => void
   onSelectTarget: (target: Target) => void
   onLaunchItem: (item: DesktopItem) => void
@@ -42,6 +59,8 @@ export function SearchPalette({
   open,
   workspace,
   itemMetaMap,
+  usageStatsMap,
+  globalSortMode = 'default',
   onClose,
   onSelectTarget,
   onLaunchItem,
@@ -51,6 +70,7 @@ export function SearchPalette({
 }: Props) {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
+  const [searchSortMode, setSearchSortMode] = useState<SearchSortMode>('relevance')
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -61,14 +81,23 @@ export function SearchPalette({
     }
   }, [open])
 
+  const isEmptyQuery = query.trim().length === 0
+  const emptyUsageMode = resolveEmptySearchUsageMode(searchSortMode, globalSortMode)
+
   const hits = useMemo<WorkspaceSearchHit[]>(() => {
     if (!open || !workspace) return []
-    return searchWorkspace(workspace, query, 24, itemMetaMap)
-  }, [open, workspace, query, itemMetaMap])
+    if (isEmptyQuery) {
+      return buildQuickUsageSearchHits(workspace, usageStatsMap, emptyUsageMode, 12)
+    }
+    return searchWorkspace(workspace, query, 24, itemMetaMap, {
+      usageStatsMap,
+      sortMode: searchSortMode,
+    })
+  }, [open, workspace, query, isEmptyQuery, itemMetaMap, usageStatsMap, searchSortMode, emptyUsageMode])
 
   useEffect(() => {
     setActiveIndex(0)
-  }, [query])
+  }, [query, searchSortMode])
 
   if (!open) return null
 
@@ -133,12 +162,45 @@ export function SearchPalette({
           </button>
         </div>
 
+        <div className="palette-sort-bar">
+          <span className="palette-sort-label">
+            {isEmptyQuery
+              ? hits.length > 0
+                ? `${emptyUsageMode === 'recent' ? '最近打开' : '最常使用'}快捷列表`
+                : '排序'
+              : `命中 ${hits.length} 项`}
+          </span>
+          <div
+            className="search-sort-group"
+            role="group"
+            aria-label="搜索结果排序"
+          >
+            {SEARCH_SORT_MODE_OPTIONS.map(opt => {
+              const active = searchSortMode === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-search-sort={opt.id}
+                  aria-pressed={active}
+                  title={opt.title}
+                  className={`search-sort-btn${active ? ' is-active' : ''}`}
+                  onMouseDown={e => e.preventDefault()}
+                  onClick={() => setSearchSortMode(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
         <div className="palette-results">
-          {!query.trim() ? (
+          {isEmptyQuery && hits.length === 0 ? (
             <p className="palette-hint">
               支持中文原名、全拼、首字母缩写及模糊检索 · 上下键选择 · Enter 启动/跳转 · Esc 关闭
             </p>
-          ) : hits.length === 0 ? (
+          ) : !isEmptyQuery && hits.length === 0 ? (
             <p className="palette-hint">未找到与“{query.trim()}”匹配的星球或条目</p>
           ) : (
             hits.map((hit, idx) => {
@@ -182,8 +244,17 @@ export function SearchPalette({
               const displayName = resolveItemDisplayName(hit.item, itemMetaMap)
               const singleLineNote = resolveItemSingleLineNote(hit.item, itemMetaMap)
               const isAliased = displayName !== hit.item.name
-              const matchLabel =
-                hit.matchedBy === 'alias'
+              const usageStat = getItemUsageStat(usageStatsMap, hit.item.id)
+              const usageCountBadge = formatUsageCountBadge(usageStat)
+              const usageRelTime = usageStat
+                ? formatRelativeTimeHint(usageStat.last_opened_at)
+                : null
+              const usageSummary = formatUsageTooltipSummary(usageStat)
+              const matchLabel = isEmptyQuery
+                ? emptyUsageMode === 'recent'
+                  ? (usageRelTime ?? '最近')
+                  : (usageCountBadge ?? '常用')
+                : hit.matchedBy === 'alias'
                   ? '别名'
                   : hit.matchedBy === 'note'
                     ? '备注'
@@ -193,7 +264,11 @@ export function SearchPalette({
                 <div
                   key={`i-${hit.item.id}`}
                   className={`palette-row${isActive ? ' active' : ''}${hit.item.missing ? ' is-missing' : ''}`}
-                  title={buildItemTooltip(hit.item, itemMetaMap, '右键打开实用菜单')}
+                  title={buildItemTooltip(
+                    hit.item,
+                    itemMetaMap,
+                    usageSummary ? `${usageSummary} · 右键打开实用菜单` : '右键打开实用菜单',
+                  )}
                   onMouseEnter={() => setActiveIndex(idx)}
                   onContextMenu={e => {
                     if (!onContextMenuItem) return
@@ -223,10 +298,18 @@ export function SearchPalette({
                         {hit.targetName}
                         {isAliased ? ` · 原名：${hit.item.name}` : ''}
                         {singleLineNote ? ` · ${singleLineNote}` : ''}
+                        {usageRelTime && (searchSortMode === 'recent' || isEmptyQuery)
+                          ? ` · ${usageRelTime}`
+                          : ''}
                         {hit.item.source === 'external' ? ' · 外部引用' : ''}
                         {hit.item.missing ? ' · 原件已失联' : ''}
                       </span>
                     </span>
+                    {usageCountBadge && !(isEmptyQuery && emptyUsageMode === 'most_used') && (
+                      <span className="usage-count-badge" data-usage-badge="true">
+                        {usageCountBadge}
+                      </span>
+                    )}
                     <span className="match-tag">{matchLabel}</span>
                   </button>
                   <div className="palette-actions">

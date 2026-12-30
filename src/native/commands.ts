@@ -5,6 +5,7 @@ import {
   type AppearanceSettings,
   type CleanupMissingItemsPayload,
   type CleanupMissingItemsResult,
+  type ClearUsageStatsPayload,
   type CopyItemPathResult,
   type HideToTrayResult,
   type HotkeySettingsPayload,
@@ -24,15 +25,18 @@ import {
   type SetItemMetaResult,
   type SetLaunchProfilePayload,
   type SetLaunchProfileResult,
+  type SetSortModePayload,
   type SettingsSnapshot,
   type TargetPatch,
   type TargetRole,
+  type UsageStatsState,
   type Workspace,
 } from './types';
 import {
   assertValidAppearance,
   assertValidAutostartEnabled,
   assertValidCleanupMissingItemsPayload,
+  assertValidClearUsageStatsPayload,
   assertValidHotkeySettingsPayload,
   assertValidItemId,
   assertValidLaunchTargetGroupPayload,
@@ -44,6 +48,7 @@ import {
   assertValidRelocateMissingItemPayload,
   assertValidSetItemMetaPayload,
   assertValidSetLaunchProfilePayload,
+  assertValidSetSortModePayload,
   assertValidTargetId,
   assertValidTargetName,
   assertValidTargetPatch,
@@ -63,6 +68,7 @@ import {
   validateSetItemMetaResult,
   validateSetLaunchProfileResult,
   validateSettingsSnapshot,
+  validateUsageStatsState,
   validateWorkspace,
 } from './validators';
 
@@ -342,4 +348,26 @@ export async function cleanupMissingItems(
   const sanitized = assertValidCleanupMissingItemsPayload(payload, command);
   const data = await invokePyWebviewMethod(command, sanitized);
   return validateCleanupMissingItemsResult(data, command);
+}
+
+export async function getUsageStats(): Promise<UsageStatsState> {
+  const command = NATIVE_COMMANDS.GET_USAGE_STATS;
+  const data = await invokePyWebviewMethod(command);
+  return validateUsageStatsState(data, command);
+}
+
+export async function setSortMode(payload: SetSortModePayload): Promise<UsageStatsState> {
+  const command = NATIVE_COMMANDS.SET_SORT_MODE;
+  const sanitized = assertValidSetSortModePayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateUsageStatsState(data, command);
+}
+
+export async function clearUsageStats(
+  payload?: ClearUsageStatsPayload,
+): Promise<UsageStatsState> {
+  const command = NATIVE_COMMANDS.CLEAR_USAGE_STATS;
+  const sanitized = assertValidClearUsageStatsPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateUsageStatsState(data, command);
 }

@@ -267,6 +267,27 @@ export type CleanupMissingItemsResult = {
   snapshot?: Workspace;
 };
 
+export type UsageSortMode = 'default' | 'most_used' | 'recent';
+
+export type UsageStatEntry = {
+  launch_count: number;
+  last_opened_at: number;
+};
+
+export type UsageStatsState = {
+  version: number;
+  sort_mode: UsageSortMode;
+  items: Record<string, UsageStatEntry>;
+};
+
+export type SetSortModePayload = {
+  sort_mode: UsageSortMode;
+};
+
+export type ClearUsageStatsPayload = {
+  item_id?: string;
+};
+
 export type PyWebviewApi = {
   get_workspace: () => Promise<unknown> | unknown;
   assign_item: (itemId: string, targetId: string | null) => Promise<unknown> | unknown;
@@ -306,6 +327,9 @@ export type PyWebviewApi = {
   copy_item_path: (itemId: string) => Promise<unknown> | unknown;
   relocate_missing_item: (payload: RelocateMissingItemPayload) => Promise<unknown> | unknown;
   cleanup_missing_items: (payload?: CleanupMissingItemsPayload) => Promise<unknown> | unknown;
+  get_usage_stats: () => Promise<unknown> | unknown;
+  set_sort_mode: (payload: SetSortModePayload) => Promise<unknown> | unknown;
+  clear_usage_stats: (payload?: ClearUsageStatsPayload) => Promise<unknown> | unknown;
 };
 
 export type PyWebviewNamespace = {
@@ -341,6 +365,9 @@ export const NATIVE_COMMANDS = {
   COPY_ITEM_PATH: 'copy_item_path',
   RELOCATE_MISSING_ITEM: 'relocate_missing_item',
   CLEANUP_MISSING_ITEMS: 'cleanup_missing_items',
+  GET_USAGE_STATS: 'get_usage_stats',
+  SET_SORT_MODE: 'set_sort_mode',
+  CLEAR_USAGE_STATS: 'clear_usage_stats',
 } as const;
 
 export const NATIVE_EVENTS = {
