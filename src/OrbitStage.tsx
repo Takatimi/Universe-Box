@@ -55,6 +55,7 @@ type Props = {
   onMotionPhaseChange?: (phase: MotionPhase) => void
   onSelectMain: (mainId: string) => void
   onSelectSatellite: (satId: string) => void
+  onContextMenuTarget?: (target: Target, x: number, y: number) => void
   onDragEnterTarget: (targetId: string, kind: 'main' | 'satellite', isExternal?: boolean) => void
   onDragLeaveTarget: (targetId: string) => void
   onDropOnTarget: (targetId: string, kind: 'main' | 'satellite', transferredId: string | null) => void
@@ -143,6 +144,7 @@ export const OrbitStage = memo(function OrbitStage({
   onMotionPhaseChange,
   onSelectMain,
   onSelectSatellite,
+  onContextMenuTarget,
   onDragEnterTarget,
   onDragLeaveTarget,
   onDropOnTarget,
@@ -719,6 +721,12 @@ export const OrbitStage = memo(function OrbitStage({
         aria-pressed={isMainOpen}
         style={{ transform: anyDragActive ? 'none' : DEFAULT_TILT }}
         onClick={() => onSelectMain(mainId)}
+        onContextMenu={e => {
+          if (!mainStar || !onContextMenuTarget) return
+          e.preventDefault()
+          e.stopPropagation()
+          onContextMenuTarget(mainStar, e.clientX, e.clientY)
+        }}
         onKeyDown={e => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
@@ -903,6 +911,12 @@ export const OrbitStage = memo(function OrbitStage({
               onClick={e => {
                 e.stopPropagation()
                 onSelectSatellite(satId)
+              }}
+              onContextMenu={e => {
+                if (!onContextMenuTarget) return
+                e.preventDefault()
+                e.stopPropagation()
+                onContextMenuTarget(spec.sat, e.clientX, e.clientY)
               }}
               onDragEnter={e => {
                 const mode = canAcceptDrag(e, draggingItemId, externalDragActive)

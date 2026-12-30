@@ -62,6 +62,20 @@ import {
   isSameHotkeyDraft,
   resolveEscapeAction,
 } from './hotkey'
+import {
+  ItemContextMenu,
+  ItemMetaModal,
+  MissingCleanupModal,
+  type ContextMenuRequest,
+} from './ItemContextMenu'
+import {
+  buildItemTooltip,
+  createItemMetaController,
+  getMissingExternalItems,
+  resolveItemDisplayName,
+  type ItemContextActionId,
+  type ItemMetaControllerState,
+} from './itemMeta'
 import { LaunchConfirmModal, LaunchProfileModal } from './LaunchModals'
 import {
   createLaunchProfilesController,
@@ -72,14 +86,24 @@ import {
 import * as mock from './mock'
 import type {
   AppearanceSettings,
+  CleanupMissingItemsPayload,
+  CleanupMissingItemsResult,
+  CopyItemPathResult,
   DesktopItem,
   HotkeySettingsPayload,
   HotkeySettingsState,
+  ItemMetaState,
   LaunchGroupResult,
   LaunchProfilesState,
   LaunchTargetGroupPayload,
+  OpenItemAsAdminResult,
   PickMode,
   PinKind,
+  RelocateMissingItemPayload,
+  RelocateMissingItemResult,
+  RevealItemInExplorerResult,
+  SetItemMetaPayload,
+  SetItemMetaResult,
   SetLaunchProfilePayload,
   SetLaunchProfileResult,
   SettingsSnapshot,
@@ -127,6 +151,13 @@ type Adapter = {
   getLaunchProfiles?(): Promise<LaunchProfilesState>
   setLaunchProfile?(payload: SetLaunchProfilePayload): Promise<SetLaunchProfileResult>
   launchTargetGroup?(payload: LaunchTargetGroupPayload): Promise<LaunchGroupResult>
+  getItemMeta?(): Promise<ItemMetaState>
+  setItemMeta?(payload: SetItemMetaPayload): Promise<SetItemMetaResult>
+  revealItemInExplorer?(itemId: string): Promise<RevealItemInExplorerResult>
+  openItemAsAdmin?(itemId: string): Promise<OpenItemAsAdminResult>
+  copyItemPath?(itemId: string): Promise<CopyItemPathResult>
+  relocateMissingItem?(payload: RelocateMissingItemPayload): Promise<RelocateMissingItemResult>
+  cleanupMissingItems?(payload?: CleanupMissingItemsPayload): Promise<CleanupMissingItemsResult>
   onDesktopChanged(callback: () => void): Promise<() => void>
   onWindowVisibilityChanged(callback: (visible: boolean) => void): Promise<() => void>
 }
@@ -156,6 +187,11 @@ type State = {
   launchConfigTargetId: string | null
   launchConfirmTargetId: string | null
   launchConfigError: string | null
+  itemMeta: ItemMetaControllerState
+  contextMenu: ContextMenuRequest | null
+  itemMetaEditId: string | null
+  itemMetaError: string | null
+  missingCleanupIds: string[] | null
   rollbackStack: RollbackBatch[]
   shockwaveTick: number
   toast: ToastMessage | null
@@ -210,7 +246,8 @@ function formatError(reason: unknown): string {
     }
     if (code === 'TARGET_PROTECTED') return '至少需要保留一个主星球，无法删除'
     if (code === 'TARGET_LIMIT_EXCEEDED') return '星球数量已达上限（64 个）'
-    if (code === 'ITEM_NOT_FOUND') return '项目已变更或失效，请刷新后重试'
+    if (code === 'ITEM_NOT_FOUND' || code === 'NOT_FOUND') return '项目已变更或失效，请刷新后重试'
+    if (code === 'UNSUPPORTED') return '当前条目类型不支持此操作'
     if (code === 'TARGET_NOT_FOUND') return '目标星球或卫星不存在，请刷新'
     if (code === 'IO_ERROR') return '归类数据持久化失败，已保留原状态'
     if (code === 'ACCESS_DENIED') return '权限不足，操作未能完成'
@@ -250,6 +287,9 @@ function mount(api: Adapter, demo: boolean) {
   function beginInternalDrag(itemId: string) {
     const cleaned = itemId.trim()
     if (!cleaned) return
+    if (useStore.getState().contextMenu) {
+      set({ contextMenu: null })
+    }
     draggingItemIdRef = cleaned
     if (dragStartRafId !== null) {
       cancelAnimationFrame(dragStartRafId)
@@ -270,6 +310,10 @@ function mount(api: Adapter, demo: boolean) {
     set({ launchProfiles: nextLaunchProfiles })
   })
 
+  const itemMetaController = createItemMetaController(api, nextItemMeta => {
+    set({ itemMeta: nextItemMeta })
+  })
+
   const useStore = create<State>(() => ({
     activeMainId: null,
     openDrawerTarget: null,
@@ -286,6 +330,11 @@ function mount(api: Adapter, demo: boolean) {
     launchConfigTargetId: null,
     launchConfirmTargetId: null,
     launchConfigError: null,
+    itemMeta: itemMetaController.getState(),
+    contextMenu: null,
+    itemMetaEditId: null,
+    itemMetaError: null,
+    missingCleanupIds: null,
     rollbackStack: [],
     shockwaveTick: 0,
     toast: null,
@@ -363,6 +412,28 @@ function mount(api: Adapter, demo: boolean) {
       const launchConfirmStillValid =
         state.launchConfirmTargetId !== null &&
         data.targets.some(t => t.id === state.launchConfirmTargetId)
+      const itemMetaEditStillValid =
+        state.itemMetaEditId !== null &&
+        data.items.some(i => i.id === state.itemMetaEditId)
+      let nextContextMenu: ContextMenuRequest | null = null
+      const currentMenu = state.contextMenu
+      if (currentMenu?.kind === 'item') {
+        const refreshedItem = data.items.find(i => i.id === currentMenu.item.id)
+        if (refreshedItem) {
+          nextContextMenu = { ...currentMenu, item: refreshedItem }
+        }
+      } else if (currentMenu?.kind === 'target') {
+        const refreshedTarget = data.targets.find(t => t.id === currentMenu.target.id)
+        if (refreshedTarget) {
+          nextContextMenu = { ...currentMenu, target: refreshedTarget }
+        }
+      }
+      let nextCleanupIds: string[] | null = null
+      if (state.missingCleanupIds && state.missingCleanupIds.length > 0) {
+        const validMissingIds = new Set(getMissingExternalItems(data.items).map(i => i.id))
+        const filteredIds = state.missingCleanupIds.filter(id => validMissingIds.has(id))
+        nextCleanupIds = filteredIds.length > 0 ? filteredIds : null
+      }
       set({
         data,
         error: undefined,
@@ -370,6 +441,10 @@ function mount(api: Adapter, demo: boolean) {
         openDrawerTarget: drawerStillValid ? state.openDrawerTarget : null,
         launchConfigTargetId: launchConfigStillValid ? state.launchConfigTargetId : null,
         launchConfirmTargetId: launchConfirmStillValid ? state.launchConfirmTargetId : null,
+        contextMenu: nextContextMenu,
+        itemMetaEditId: itemMetaEditStillValid ? state.itemMetaEditId : null,
+        itemMetaError: itemMetaEditStillValid ? state.itemMetaError : null,
+        missingCleanupIds: nextCleanupIds,
       })
       if (
         (!settingsController.getState().loaded && api.getSettings) ||
@@ -386,12 +461,19 @@ function mount(api: Adapter, demo: boolean) {
       ) {
         void launchController.load(true)
       }
+      if (
+        api.getItemMeta &&
+        !itemMetaController.getState().loaded &&
+        itemMetaController.getState().supported
+      ) {
+        void itemMetaController.load(true)
+      }
     },
     visible => {
       if (!visible) {
         clearToastTimer()
-        if (useStore.getState().toast !== null) {
-          set({ windowVisible: false, toast: null })
+        if (useStore.getState().toast !== null || useStore.getState().contextMenu !== null) {
+          set({ windowVisible: false, toast: null, contextMenu: null })
           return
         }
       }
@@ -567,11 +649,12 @@ function mount(api: Adapter, demo: boolean) {
   }
 
   function launch(item: DesktopItem) {
+    const label = resolveItemDisplayName(item, useStore.getState().itemMeta.items)
     if (item.missing) {
       showToast(
         item.source === 'external'
-          ? `外部引用失联：${item.name}，可点击移除按钮清理引用`
-          : `快捷方式目标已失联：${item.name}，请检查桌面原快捷方式目标`,
+          ? `外部引用失联：${label}，可右键重新定位新路径或清理无效项`
+          : `快捷方式目标已失联：${label}，请检查桌面原快捷方式目标`,
         'error',
       )
       return
@@ -580,9 +663,130 @@ function mount(api: Adapter, demo: boolean) {
       .launchItem(item.id)
       .then(() => {
         triggerShockwave()
-        showToast(demo ? `正在极速启动：${item.name}` : `已请求启动：${item.name}`, 'info')
+        showToast(demo ? `正在极速启动：${label}` : `已请求启动：${label}`, 'info')
       })
       .catch(fail)
+  }
+
+  function applyWorkspaceSnapshotOrRefresh(snapshot?: Workspace) {
+    if (snapshot) {
+      return session.update(async () => snapshot)
+    }
+    return session.refresh()
+  }
+
+  function handleSaveItemMeta(itemId: string, alias: string, note: string) {
+    set({ itemMetaError: null })
+    const item = useStore.getState().data?.items.find(i => i.id === itemId)
+    void itemMetaController
+      .saveMeta({ item_id: itemId, alias, note })
+      .then(outcome => {
+        if (outcome.ok) {
+          set({ itemMetaEditId: null, itemMetaError: null })
+          const finalLabel = outcome.result.alias || item?.name || '条目'
+          showToast(
+            outcome.result.alias || outcome.result.note
+              ? `已更新「${finalLabel}」别名与备注`
+              : `已恢复原名「${item?.name ?? finalLabel}」`,
+            'info',
+          )
+        } else {
+          set({ itemMetaError: outcome.message })
+          showToast(outcome.message, 'error')
+        }
+      })
+  }
+
+  function handleClearItemMeta(itemId: string) {
+    set({ itemMetaError: null })
+    const item = useStore.getState().data?.items.find(i => i.id === itemId)
+    void itemMetaController.clearMeta(itemId).then(outcome => {
+      if (outcome.ok) {
+        set({ itemMetaEditId: null, itemMetaError: null })
+        showToast(`已清空别名与备注，恢复原名「${item?.name ?? ''}」`, 'info')
+      } else {
+        set({ itemMetaError: outcome.message })
+        showToast(outcome.message, 'error')
+      }
+    })
+  }
+
+  function handleConfirmMissingCleanup(itemIds: string[]) {
+    if (itemIds.length === 0) {
+      set({ missingCleanupIds: null })
+      return
+    }
+    void itemMetaController.cleanupMissing(itemIds).then(async outcome => {
+      if (!outcome.ok) {
+        showToast(outcome.feedback.text, outcome.feedback.tone)
+        return
+      }
+      set({ missingCleanupIds: null })
+      await applyWorkspaceSnapshotOrRefresh(outcome.result.snapshot)
+      showToast(outcome.feedback.text, outcome.feedback.tone)
+    })
+  }
+
+  function handleItemContextAction(action: ItemContextActionId, item: DesktopItem) {
+    if (action === 'open') {
+      launch(item)
+      return
+    }
+    if (action === 'reveal') {
+      void itemMetaController.revealInExplorer(item, { demo }).then(outcome => {
+        showToast(outcome.feedback.text, outcome.feedback.tone)
+      })
+      return
+    }
+    if (action === 'run-as-admin') {
+      void itemMetaController.openAsAdmin(item, { demo }).then(outcome => {
+        if (outcome.ok && !outcome.cancelled) {
+          triggerShockwave()
+        }
+        showToast(outcome.feedback.text, outcome.feedback.tone)
+      })
+      return
+    }
+    if (action === 'copy-path') {
+      void itemMetaController.copyPath(item, { demo }).then(outcome => {
+        showToast(outcome.feedback.text, outcome.feedback.tone)
+      })
+      return
+    }
+    if (action === 'edit-meta') {
+      set({
+        contextMenu: null,
+        itemMetaEditId: item.id,
+        itemMetaError: null,
+        modalMode: null,
+      })
+      return
+    }
+    if (action === 'relocate') {
+      void itemMetaController.relocateMissing(item).then(async outcome => {
+        if (!outcome.ok) {
+          showToast(outcome.feedback.text, outcome.feedback.tone)
+          return
+        }
+        if (outcome.result.cancelled) {
+          return
+        }
+        await applyWorkspaceSnapshotOrRefresh(outcome.result.snapshot)
+        if (api.getItemMeta) {
+          void itemMetaController.load(true)
+        }
+        if (outcome.feedback) {
+          showToast(outcome.feedback.text, outcome.feedback.tone)
+        }
+      })
+      return
+    }
+    if (action === 'cleanup-one') {
+      set({
+        contextMenu: null,
+        missingCleanupIds: [item.id],
+      })
+    }
   }
 
   function executeLaunchTargetGroup(target: Target) {
@@ -880,6 +1084,11 @@ function mount(api: Adapter, demo: boolean) {
     const launchConfigTargetId = useStore(s => s.launchConfigTargetId)
     const launchConfirmTargetId = useStore(s => s.launchConfirmTargetId)
     const launchConfigError = useStore(s => s.launchConfigError)
+    const itemMeta = useStore(s => s.itemMeta)
+    const contextMenu = useStore(s => s.contextMenu)
+    const itemMetaEditId = useStore(s => s.itemMetaEditId)
+    const itemMetaError = useStore(s => s.itemMetaError)
+    const missingCleanupIds = useStore(s => s.missingCleanupIds)
     const rollbackStack = useStore(s => s.rollbackStack)
     const shockwaveTick = useStore(s => s.shockwaveTick)
     const error = useStore(s => s.error)
@@ -994,7 +1203,11 @@ function mount(api: Adapter, demo: boolean) {
         return {
           settingsOpen: st.settings.open,
           modalOpen: Boolean(
-            st.modalMode || st.launchConfigTargetId || st.launchConfirmTargetId,
+            st.modalMode ||
+              st.launchConfigTargetId ||
+              st.launchConfirmTargetId ||
+              st.itemMetaEditId ||
+              st.missingCleanupIds,
           ),
           input: searchInputRef.current,
         }
@@ -1010,9 +1223,14 @@ function mount(api: Adapter, demo: boolean) {
             hotkeyRecordingRef.current ||
             st.settings.open ||
             st.launchConfigTargetId ||
-            st.launchConfirmTargetId
+            st.launchConfirmTargetId ||
+            st.itemMetaEditId ||
+            st.missingCleanupIds
           ) {
             return
+          }
+          if (st.contextMenu) {
+            set({ contextMenu: null })
           }
           e.preventDefault()
           searchInputRef.current?.focus()
@@ -1025,6 +1243,9 @@ function mount(api: Adapter, demo: boolean) {
           const action = resolveEscapeAction({
             isDragging: isAnyDragActive(st.drag) || draggingItemIdRef !== null,
             isRecordingHotkey: hotkeyRecordingRef.current,
+            contextMenuOpen: Boolean(st.contextMenu),
+            itemMetaModalOpen: Boolean(st.itemMetaEditId),
+            missingCleanupOpen: Boolean(st.missingCleanupIds),
             launchConfirmOpen: Boolean(st.launchConfirmTargetId),
             launchConfigOpen: Boolean(st.launchConfigTargetId),
             settingsOpen: st.settings.open,
@@ -1045,6 +1266,25 @@ function mount(api: Adapter, demo: boolean) {
           if (action === 'cancel-hotkey-recording') {
             e.preventDefault()
             setHotkeyRecording(false)
+            return
+          }
+          if (action === 'close-context-menu') {
+            e.preventDefault()
+            set({ contextMenu: null })
+            return
+          }
+          if (action === 'close-item-meta-modal') {
+            e.preventDefault()
+            if (!st.itemMeta.busySaving) {
+              set({ itemMetaEditId: null, itemMetaError: null })
+            }
+            return
+          }
+          if (action === 'close-missing-cleanup') {
+            e.preventDefault()
+            if (!st.itemMeta.busyCleanup) {
+              set({ missingCleanupIds: null })
+            }
             return
           }
           if (action === 'close-launch-confirm') {
@@ -1105,7 +1345,9 @@ function mount(api: Adapter, demo: boolean) {
             hotkeyRecordingRef.current ||
             st.settings.open ||
             st.launchConfigTargetId ||
-            st.launchConfirmTargetId
+            st.launchConfirmTargetId ||
+            st.itemMetaEditId ||
+            st.missingCleanupIds
           ) {
             return
           }
@@ -1301,6 +1543,34 @@ function mount(api: Adapter, demo: boolean) {
       [launchConfirmTarget, items, launchProfiles.profiles],
     )
 
+    const itemMetaEditItem = useMemo(
+      () => (itemMetaEditId ? items.find(i => i.id === itemMetaEditId) ?? null : null),
+      [itemMetaEditId, items],
+    )
+
+    const missingCleanupItems = useMemo(() => {
+      if (!missingCleanupIds || missingCleanupIds.length === 0) return null
+      const idSet = new Set(missingCleanupIds)
+      const matched = getMissingExternalItems(items).filter(i => idSet.has(i.id))
+      return matched.length > 0 ? matched : null
+    }, [missingCleanupIds, items])
+
+    const contextTargetLaunchPlan = useMemo(
+      () =>
+        contextMenu?.kind === 'target'
+          ? resolveTargetLaunchPlan(contextMenu.target.id, items, launchProfiles.profiles)
+          : null,
+      [contextMenu, items, launchProfiles.profiles],
+    )
+
+    const contextTargetMissingExternalItems = useMemo(
+      () =>
+        contextMenu?.kind === 'target'
+          ? getMissingExternalItems(items.filter(i => i.targetId === contextMenu.target.id))
+          : [],
+      [contextMenu, items],
+    )
+
     // Motion is active only when user enabled it, BOTH host & document visible, no reduced-motion, AND NOT dragging
     const effectiveVisible = windowVisible && docVisible
     const motionActive = isOrbitMotionActive({
@@ -1437,6 +1707,30 @@ function mount(api: Adapter, demo: boolean) {
         launchConfigTargetId: targetId,
         launchConfigError: null,
         modalMode: null,
+        contextMenu: null,
+      })
+    }, [])
+    const handleOpenItemContextMenu = useCallback(
+      (item: DesktopItem, x: number, y: number) => {
+        set({ contextMenu: { kind: 'item', item, x, y } })
+      },
+      [],
+    )
+    const handleOpenTargetContextMenu = useCallback(
+      (target: Target, x: number, y: number) => {
+        set({ contextMenu: { kind: 'target', target, x, y } })
+      },
+      [],
+    )
+    const handleCloseContextMenu = useCallback(() => {
+      set({ contextMenu: null })
+    }, [])
+    const handleOpenMissingCleanup = useCallback((targetItems: DesktopItem[]) => {
+      const ids = getMissingExternalItems(targetItems).map(i => i.id)
+      if (ids.length === 0) return
+      set({
+        contextMenu: null,
+        missingCleanupIds: ids,
       })
     }, [])
 
@@ -1708,6 +2002,10 @@ function mount(api: Adapter, demo: boolean) {
                       launchConfigTargetId: null,
                       launchConfirmTargetId: null,
                       launchConfigError: null,
+                      contextMenu: null,
+                      itemMetaEditId: null,
+                      itemMetaError: null,
+                      missingCleanupIds: null,
                     })
                     settingsController.open('general')
                     if (api.getSettings || api.getHotkeySettings) {
@@ -1794,6 +2092,7 @@ function mount(api: Adapter, demo: boolean) {
                 onQueryChange={handleSearchQueryChange}
                 activeMain={activeMain}
                 workspace={data}
+                itemMetaMap={itemMeta.items}
                 onEditPlanet={() => {
                   if (activeMain) {
                     set({ modalMode: { type: 'edit-planet', targetId: activeMain.id } })
@@ -1814,7 +2113,10 @@ function mount(api: Adapter, demo: boolean) {
                 onLocateItem={item => {
                   if (!item.targetId) {
                     set({ openDrawerTarget: null, desktopFilter: 'all' })
-                    showToast(`「${item.name}」位于桌面待整理区`, 'info')
+                    showToast(
+                      `「${resolveItemDisplayName(item, itemMeta.items)}」位于桌面待整理区`,
+                      'info',
+                    )
                     return
                   }
                   const target = targets.find(t => t.id === item.targetId)
@@ -1830,6 +2132,7 @@ function mount(api: Adapter, demo: boolean) {
                   })
                 }}
                 onRemoveExternal={removeExternal}
+                onContextMenuItem={handleOpenItemContextMenu}
               />
 
               {error && (
@@ -1855,6 +2158,7 @@ function mount(api: Adapter, demo: boolean) {
                 onMotionPhaseChange={handleMotionPhaseChange}
                 onSelectMain={handleSelectMain}
                 onSelectSatellite={handleSelectSatellite}
+                onContextMenuTarget={handleOpenTargetContextMenu}
                 onDragEnterTarget={handleDragEnterStageTarget}
                 onDragLeaveTarget={handleDragLeaveStageTarget}
                 onDropOnTarget={handleDropOnTarget}
@@ -1868,6 +2172,7 @@ function mount(api: Adapter, demo: boolean) {
                 allTargets={targets}
                 mainStars={mainStars}
                 items={drawerItems}
+                itemMetaMap={itemMeta.items}
                 draggingItemId={drag.draggingItemId}
                 canPin={Boolean(api.setPinned)}
                 canUpdateTarget={Boolean(api.updateTarget)}
@@ -1881,6 +2186,8 @@ function mount(api: Adapter, demo: boolean) {
                 isAnyLaunching={launchProfiles.busyTargetId !== null}
                 onClose={handleCloseDrawer}
                 onLaunchItem={launch}
+                onContextMenuItem={handleOpenItemContextMenu}
+                onOpenMissingCleanup={handleOpenMissingCleanup}
                 onLaunchGroup={handleLaunchGroupFromDrawer}
                 onOpenLaunchConfig={handleOpenLaunchConfig}
                 onTogglePinItem={handleTogglePinItem}
@@ -1916,13 +2223,19 @@ function mount(api: Adapter, demo: boolean) {
                             : item.kind === 'shortcut'
                               ? ArrowUpRight
                               : File
+                        const dockLabel = resolveItemDisplayName(item, itemMeta.items)
                         return (
                           <button
                             key={item.id}
                             type="button"
                             className="dock-pill-btn"
-                            title={item.name}
+                            title={buildItemTooltip(item, itemMeta.items, '点击启动，右键打开实用菜单')}
                             onClick={() => launch(item)}
+                            onContextMenu={e => {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              handleOpenItemContextMenu(item, e.clientX, e.clientY)
+                            }}
                           >
                             {item.iconUrl ? (
                               <img
@@ -1938,7 +2251,7 @@ function mount(api: Adapter, demo: boolean) {
                             ) : (
                               <Icon size={14} className="text-sky-300 shrink-0" />
                             )}
-                            <span className="truncate max-w-[110px]">{item.name}</span>
+                            <span className="truncate max-w-[110px]">{dockLabel}</span>
                           </button>
                         )
                       })
@@ -1980,6 +2293,7 @@ function mount(api: Adapter, demo: boolean) {
             {/* Right Floating Glass Staging Bay (~274px) */}
             <StagingBay
               items={items}
+              itemMetaMap={itemMeta.items}
               filter={desktopFilter}
               fileExtQuery={fileExtQuery}
               fileExtExact={fileExtExact}
@@ -1994,6 +2308,7 @@ function mount(api: Adapter, demo: boolean) {
               quickAssignTargetId={quickAssignTarget?.id ?? null}
               quickAssignLabel={quickAssignTarget?.name ?? '主星球'}
               hasData={Boolean(data)}
+              busyCleanup={itemMeta.busyCleanup}
               onChangeFilter={handleChangeFilter}
               onChangeFileExt={handleChangeFileExt}
               onRefresh={handleRefreshStaging}
@@ -2004,6 +2319,8 @@ function mount(api: Adapter, demo: boolean) {
               onDropToStaging={handleDropToStaging}
               onQuickAssign={handleQuickAssign}
               onLaunchItem={launch}
+              onContextMenuItem={handleOpenItemContextMenu}
+              onOpenMissingCleanup={handleOpenMissingCleanup}
             />
 
             {/* Floating Toast Feedback (isolated store subscription to avoid full-App re-renders) */}
@@ -2034,6 +2351,7 @@ function mount(api: Adapter, demo: boolean) {
         <LaunchProfileModal
           target={launchConfigTarget}
           items={items}
+          itemMetaMap={itemMeta.items}
           profiles={launchProfiles.profiles}
           supported={launchProfiles.supported}
           busySaving={launchProfiles.busySaving}
@@ -2047,12 +2365,74 @@ function mount(api: Adapter, demo: boolean) {
         <LaunchConfirmModal
           target={launchConfirmTarget}
           plan={launchConfirmPlan}
+          itemMetaMap={itemMeta.items}
           busyLaunching={launchProfiles.busyTargetId !== null}
           onClose={() => set({ launchConfirmTargetId: null })}
           onConfirm={target => {
             set({ launchConfirmTargetId: null })
             executeLaunchTargetGroup(target)
           }}
+        />
+
+        {/* Feature 3: Unified Compact Context Menu, Alias/Note Editor & Missing Cleanup Confirm */}
+        <ItemContextMenu
+          request={contextMenu}
+          itemMetaMap={itemMeta.items}
+          targetLaunchPlan={contextTargetLaunchPlan}
+          targetItemCount={
+            contextMenu?.kind === 'target' ? (counts.get(contextMenu.target.id) ?? 0) : 0
+          }
+          targetMissingExternalItems={contextTargetMissingExternalItems}
+          targetDrawerOpen={Boolean(
+            contextMenu?.kind === 'target' && openDrawerTarget?.id === contextMenu.target.id,
+          )}
+          canPin={Boolean(api.setPinned)}
+          canUpdateTarget={Boolean(api.updateTarget)}
+          canPickExternal={Boolean(api.pickExternalItems)}
+          canLaunchGroup={launchProfiles.supported}
+          isAnyLaunching={launchProfiles.busyTargetId !== null}
+          onClose={handleCloseContextMenu}
+          onItemAction={handleItemContextAction}
+          onToggleTargetDrawer={target => {
+            if (resolveTargetRole(target) === 'main') {
+              handleSelectMain(target.id)
+            } else {
+              handleSelectSatellite(target.id)
+            }
+          }}
+          onLaunchTargetGroup={handleLaunchGroupFromDrawer}
+          onOpenTargetLaunchConfig={handleOpenLaunchConfig}
+          onTogglePinTarget={handleTogglePinTarget}
+          onOpenAddExternal={handleOpenAddExternal}
+          onCustomizeTarget={target => {
+            if (resolveTargetRole(target) === 'main') {
+              set({ modalMode: { type: 'edit-planet', targetId: target.id } })
+            } else {
+              handleCustomizeSat(target.id)
+            }
+          }}
+          onCleanupTargetMissing={handleOpenMissingCleanup}
+        />
+
+        <ItemMetaModal
+          item={itemMetaEditItem}
+          itemMetaMap={itemMeta.items}
+          supported={itemMeta.supported}
+          busySaving={itemMeta.busySaving}
+          demo={demo}
+          error={itemMetaError}
+          onClose={() => set({ itemMetaEditId: null, itemMetaError: null })}
+          onSave={handleSaveItemMeta}
+          onClearMeta={handleClearItemMeta}
+        />
+
+        <MissingCleanupModal
+          items={missingCleanupItems}
+          allTargets={targets}
+          itemMetaMap={itemMeta.items}
+          busyCleanup={itemMeta.busyCleanup}
+          onClose={() => set({ missingCleanupIds: null })}
+          onConfirm={handleConfirmMissingCleanup}
         />
 
         {/* Compact Settings Panel (General: Autostart + Global Hotkey; Appearance: Live Preview) */}
@@ -2137,6 +2517,9 @@ function mount(api: Adapter, demo: boolean) {
   }
   if (api.getLaunchProfiles) {
     void launchController.load(true)
+  }
+  if (api.getItemMeta) {
+    void itemMetaController.load(true)
   }
   window.addEventListener('pagehide', session.stop)
   function restore(event: PageTransitionEvent) {

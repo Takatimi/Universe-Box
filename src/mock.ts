@@ -2,17 +2,28 @@
   AppearanceSettings,
   AppearanceTheme,
   AutostartStatus,
+  CleanupMissingItemsPayload,
+  CleanupMissingItemsResult,
+  CopyItemPathResult,
   DesktopItem,
   HideToTrayResult,
   HotkeySettingsPayload,
   HotkeySettingsState,
+  ItemMetaEntry,
+  ItemMetaState,
   LaunchGroupItemResult,
   LaunchGroupResult,
   LaunchProfileEntry,
   LaunchProfilesState,
   LaunchTargetGroupPayload,
+  OpenItemAsAdminResult,
   PickMode,
   PinKind,
+  RelocateMissingItemPayload,
+  RelocateMissingItemResult,
+  RevealItemInExplorerResult,
+  SetItemMetaPayload,
+  SetItemMetaResult,
   SetLaunchProfilePayload,
   SetLaunchProfileResult,
   SettingsSnapshot,
@@ -21,6 +32,7 @@
   TargetRole,
   Workspace,
 } from './native/types'
+import { resolveItemCategory } from './dragClassify.ts'
 import { DEFAULT_HOTKEY_ACCELERATOR, normalizeAccelerator } from './hotkey.ts'
 import { sortItems } from './workspaceModel.ts'
 
@@ -222,6 +234,29 @@ function createDefaultLaunchProfiles(): LaunchProfilesState {
 let mockLaunchProfiles: LaunchProfilesState = createDefaultLaunchProfiles()
 let mockLaunchBusy = false
 let mockLaunchFailItemIds = new Set<string>()
+let mockItemMeta: Record<string, ItemMetaEntry> = {}
+let mockAdminCancelled = false
+let mockRelocateCancelled = false
+let mockCustomPaths: Record<string, string> = {}
+
+function cloneItemMetaMap(): Record<string, ItemMetaEntry> {
+  const cloned: Record<string, ItemMetaEntry> = {}
+  for (const [key, entry] of Object.entries(mockItemMeta)) {
+    cloned[key] = { alias: entry.alias, note: entry.note }
+  }
+  return cloned
+}
+
+function resolveMockItemPath(item: DesktopItem): string {
+  if (mockCustomPaths[item.id]) return mockCustomPaths[item.id]
+  if (item.source === 'external') {
+    return `D:\\Workspace\\External\\${item.name}`
+  }
+  if (item.source === 'public') {
+    return `C:\\Users\\Public\\Desktop\\${item.name}`
+  }
+  return `C:\\Users\\Demo\\Desktop\\${item.name}`
+}
 
 function cloneLaunchProfiles(): LaunchProfilesState {
   const clonedTargets: Record<string, LaunchProfileEntry> = {}
@@ -285,6 +320,29 @@ export function resetMockWorkspace() {
   mockLaunchProfiles = createDefaultLaunchProfiles()
   mockLaunchBusy = false
   mockLaunchFailItemIds = new Set<string>()
+  mockItemMeta = {}
+  mockAdminCancelled = false
+  mockRelocateCancelled = false
+  mockCustomPaths = {}
+}
+
+export function resetMockItemMeta() {
+  mockItemMeta = {}
+  mockAdminCancelled = false
+  mockRelocateCancelled = false
+  mockCustomPaths = {}
+}
+
+export function configureMockContextActionsForTest(options: {
+  adminCancelled?: boolean
+  relocateCancelled?: boolean
+}) {
+  if (options.adminCancelled !== undefined) {
+    mockAdminCancelled = options.adminCancelled
+  }
+  if (options.relocateCancelled !== undefined) {
+    mockRelocateCancelled = options.relocateCancelled
+  }
 }
 
 export function resetMockLaunchProfiles() {
@@ -897,5 +955,187 @@ export async function launchTargetGroup(
     skipped_missing: skippedMissing,
     failed,
     results,
+  }
+}
+
+export async function getItemMeta(): Promise<ItemMetaState> {
+  return {
+    version: 1,
+    items: cloneItemMetaMap(),
+  }
+}
+
+export async function setItemMeta(payload: SetItemMetaPayload): Promise<SetItemMetaResult> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw makeError('INVALID_ARGUMENT', '别名与备注参数无效')
+  }
+  const itemId = typeof payload.item_id === 'string' ? payload.item_id.trim() : ''
+  if (!itemId) {
+    throw makeError('INVALID_ARGUMENT', '条目 ID 不能为空')
+  }
+  if (!items.some(i => i.id === itemId)) {
+    throw makeError('ITEM_NOT_FOUND', '条目已失效')
+  }
+  if (typeof payload.alias !== 'string' || typeof payload.note !== 'string') {
+    throw makeError('INVALID_ARGUMENT', '别名与备注必须为字符串')
+  }
+  const alias = payload.alias.trim()
+  const note = payload.note.trim()
+  if (alias.length > 80) {
+    throw makeError('INVALID_ARGUMENT', '别名长度不能超过 80 个字符')
+  }
+  if (note.length > 200) {
+    throw makeError('INVALID_ARGUMENT', '备注长度不能超过 200 个字符')
+  }
+  if (!alias && !note) {
+    delete mockItemMeta[itemId]
+  } else {
+    mockItemMeta[itemId] = { alias, note }
+  }
+  return {
+    item_id: itemId,
+    alias,
+    note,
+    items: cloneItemMetaMap(),
+  }
+}
+
+export async function revealItemInExplorer(
+  itemId: string,
+): Promise<RevealItemInExplorerResult> {
+  const item = items.find(i => i.id === itemId)
+  if (!item) {
+    throw makeError('NOT_FOUND', '条目已失效')
+  }
+  if (resolveItemCategory(item) === 'other') {
+    throw makeError('UNSUPPORTED', 'UWP 应用无本地目录，无法在资源管理器中打开')
+  }
+  if (item.missing) {
+    throw makeError('NOT_FOUND', '目标文件已失联，无法打开所在目录')
+  }
+  return { path: resolveMockItemPath(item) }
+}
+
+export async function openItemAsAdmin(itemId: string): Promise<OpenItemAsAdminResult> {
+  const item = items.find(i => i.id === itemId)
+  if (!item) {
+    throw makeError('ITEM_NOT_FOUND', '条目已失效')
+  }
+  const category = resolveItemCategory(item)
+  if (item.missing) {
+    throw makeError('NOT_FOUND', '条目已失联，无法以管理员身份运行')
+  }
+  if (category === 'other' || category === 'folder') {
+    throw makeError('UNSUPPORTED', '文件夹或 UWP 应用不支持以管理员身份运行')
+  }
+  if (mockAdminCancelled) {
+    return { ok: false, cancelled: true }
+  }
+  return { ok: true, cancelled: false }
+}
+
+export async function copyItemPath(itemId: string): Promise<CopyItemPathResult> {
+  const item = items.find(i => i.id === itemId)
+  if (!item) {
+    throw makeError('ITEM_NOT_FOUND', '条目已失效')
+  }
+  if (resolveItemCategory(item) === 'other') {
+    throw makeError('UNSUPPORTED', 'UWP 应用无本地文件路径')
+  }
+  const path = resolveMockItemPath(item)
+  let copied = false
+  try {
+    const clip = (globalThis as { navigator?: { clipboard?: { writeText?: (t: string) => Promise<void> } } })
+      .navigator?.clipboard
+    if (clip && typeof clip.writeText === 'function') {
+      await clip.writeText(path)
+      copied = true
+    }
+  } catch {
+    copied = false
+  }
+  return { path, copied }
+}
+
+export async function relocateMissingItem(
+  payload: RelocateMissingItemPayload,
+): Promise<RelocateMissingItemResult> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw makeError('INVALID_ARGUMENT', '重新定位参数无效')
+  }
+  const itemId = typeof payload.item_id === 'string' ? payload.item_id.trim() : ''
+  if (!itemId) {
+    throw makeError('INVALID_ARGUMENT', '条目 ID 不能为空')
+  }
+  const item = items.find(i => i.id === itemId)
+  if (!item) {
+    throw makeError('ITEM_NOT_FOUND', '条目已失效')
+  }
+  if (item.source !== 'external' || !item.missing) {
+    throw makeError('UNSUPPORTED', '仅失联外部引用条目支持重新定位新路径')
+  }
+  if (mockRelocateCancelled) {
+    return { cancelled: true }
+  }
+  const nextPath =
+    typeof payload.new_path === 'string' && payload.new_path.trim().length > 0
+      ? payload.new_path.trim()
+      : `D:\\Workspace\\Relocated\\${item.name}`
+  const baseName = nextPath.split(/[\\/]/).filter(Boolean).pop() || item.name
+  mockCustomPaths[itemId] = nextPath
+  items = items.map(entry =>
+    entry.id === itemId ? { ...entry, name: baseName, missing: false } : entry,
+  )
+  return {
+    cancelled: false,
+    item_id: itemId,
+    path: nextPath,
+    snapshot: cloneWorkspace(),
+  }
+}
+
+export async function cleanupMissingItems(
+  payload?: CleanupMissingItemsPayload,
+): Promise<CleanupMissingItemsResult> {
+  const requestedIds =
+    payload && Array.isArray(payload.item_ids)
+      ? Array.from(new Set(payload.item_ids.map(id => String(id).trim()).filter(Boolean)))
+      : null
+
+  const byId = new Map(items.map(i => [i.id, i]))
+  const removedIds: string[] = []
+  const skippedIds: string[] = []
+
+  if (requestedIds !== null) {
+    for (const id of requestedIds) {
+      const found = byId.get(id)
+      if (found && found.source === 'external' && found.missing) {
+        removedIds.push(id)
+      } else {
+        skippedIds.push(id)
+      }
+    }
+  } else {
+    for (const item of items) {
+      if (item.source === 'external' && item.missing) {
+        removedIds.push(item.id)
+      }
+    }
+  }
+
+  const removedSet = new Set(removedIds)
+  if (removedSet.size > 0) {
+    items = items.filter(i => !removedSet.has(i.id))
+    for (const id of removedIds) {
+      delete mockItemMeta[id]
+      delete mockCustomPaths[id]
+    }
+  }
+
+  return {
+    removed_ids: removedIds,
+    removed_count: removedIds.length,
+    skipped_ids: skippedIds,
+    snapshot: cloneWorkspace(),
   }
 }

@@ -486,6 +486,9 @@ export function describeHotkeyStatus(
 export type EscapePriorityContext = {
   isDragging: boolean
   isRecordingHotkey: boolean
+  contextMenuOpen?: boolean
+  itemMetaModalOpen?: boolean
+  missingCleanupOpen?: boolean
   launchConfirmOpen?: boolean
   launchConfigOpen?: boolean
   settingsOpen: boolean
@@ -497,6 +500,9 @@ export type EscapePriorityContext = {
 export type EscapePriorityAction =
   | 'cancel-drag'
   | 'cancel-hotkey-recording'
+  | 'close-context-menu'
+  | 'close-item-meta-modal'
+  | 'close-missing-cleanup'
   | 'close-launch-confirm'
   | 'close-launch-config'
   | 'close-settings'
@@ -509,7 +515,7 @@ export type EscapePriorityAction =
  * Strict Escape priority for window-wide quick hide to tray:
  * 0. Active drag -> cancel drag (preserve existing drag-and-drop safety)
  * 1. Recording hotkey -> cancel recording only
- * 2. Confirm / launch-config / settings / modal open -> close overlay only
+ * 2. Context menu / alias-note editor / missing cleanup confirm / launch confirm / launch config / settings / modal open -> close overlay only
  * 3. Planet/satellite drawer open -> close drawer only
  * 4. Search box has query -> first Esc clears search query
  * 5. No overlay and search is empty -> hide window to system tray
@@ -517,6 +523,9 @@ export type EscapePriorityAction =
 export function resolveEscapeAction(ctx: EscapePriorityContext): EscapePriorityAction {
   if (ctx.isDragging) return 'cancel-drag'
   if (ctx.isRecordingHotkey) return 'cancel-hotkey-recording'
+  if (ctx.contextMenuOpen) return 'close-context-menu'
+  if (ctx.itemMetaModalOpen) return 'close-item-meta-modal'
+  if (ctx.missingCleanupOpen) return 'close-missing-cleanup'
   if (ctx.launchConfirmOpen) return 'close-launch-confirm'
   if (ctx.launchConfigOpen) return 'close-launch-config'
   if (ctx.settingsOpen) return 'close-settings'

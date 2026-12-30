@@ -67,6 +67,8 @@ export type AppErrorCode =
   | 'TARGET_PROTECTED'
   | 'DUPLICATE_ITEM'
   | 'UNSUPPORTED_FILE'
+  | 'UNSUPPORTED'
+  | 'NOT_FOUND'
   | 'BUSY';
 
 export type AppError = {
@@ -205,6 +207,66 @@ export type LaunchGroupResult = {
   results: LaunchGroupItemResult[];
 };
 
+export type ItemMetaEntry = {
+  alias: string;
+  note: string;
+};
+
+export type ItemMetaState = {
+  version: number;
+  items: Record<string, ItemMetaEntry>;
+};
+
+export type SetItemMetaPayload = {
+  item_id: string;
+  alias: string;
+  note: string;
+};
+
+export type SetItemMetaResult = {
+  item_id: string;
+  alias: string;
+  note: string;
+  items: Record<string, ItemMetaEntry>;
+};
+
+export type RevealItemInExplorerResult = {
+  path: string;
+};
+
+export type OpenItemAsAdminResult = {
+  ok: boolean;
+  cancelled: boolean;
+};
+
+export type CopyItemPathResult = {
+  path: string;
+  copied: boolean;
+};
+
+export type RelocateMissingItemPayload = {
+  item_id: string;
+  new_path?: string;
+};
+
+export type RelocateMissingItemResult = {
+  cancelled: boolean;
+  item_id?: string;
+  path?: string;
+  snapshot?: Workspace;
+};
+
+export type CleanupMissingItemsPayload = {
+  item_ids?: string[];
+};
+
+export type CleanupMissingItemsResult = {
+  removed_ids: string[];
+  removed_count: number;
+  skipped_ids: string[];
+  snapshot?: Workspace;
+};
+
 export type PyWebviewApi = {
   get_workspace: () => Promise<unknown> | unknown;
   assign_item: (itemId: string, targetId: string | null) => Promise<unknown> | unknown;
@@ -237,6 +299,13 @@ export type PyWebviewApi = {
   get_launch_profiles: () => Promise<unknown> | unknown;
   set_launch_profile: (payload: SetLaunchProfilePayload) => Promise<unknown> | unknown;
   launch_target_group: (payload: LaunchTargetGroupPayload) => Promise<unknown> | unknown;
+  get_item_meta: () => Promise<unknown> | unknown;
+  set_item_meta: (payload: SetItemMetaPayload) => Promise<unknown> | unknown;
+  reveal_item_in_explorer: (itemId: string) => Promise<unknown> | unknown;
+  open_item_as_admin: (itemId: string) => Promise<unknown> | unknown;
+  copy_item_path: (itemId: string) => Promise<unknown> | unknown;
+  relocate_missing_item: (payload: RelocateMissingItemPayload) => Promise<unknown> | unknown;
+  cleanup_missing_items: (payload?: CleanupMissingItemsPayload) => Promise<unknown> | unknown;
 };
 
 export type PyWebviewNamespace = {
@@ -265,6 +334,13 @@ export const NATIVE_COMMANDS = {
   GET_LAUNCH_PROFILES: 'get_launch_profiles',
   SET_LAUNCH_PROFILE: 'set_launch_profile',
   LAUNCH_TARGET_GROUP: 'launch_target_group',
+  GET_ITEM_META: 'get_item_meta',
+  SET_ITEM_META: 'set_item_meta',
+  REVEAL_ITEM_IN_EXPLORER: 'reveal_item_in_explorer',
+  OPEN_ITEM_AS_ADMIN: 'open_item_as_admin',
+  COPY_ITEM_PATH: 'copy_item_path',
+  RELOCATE_MISSING_ITEM: 'relocate_missing_item',
+  CLEANUP_MISSING_ITEMS: 'cleanup_missing_items',
 } as const;
 
 export const NATIVE_EVENTS = {
@@ -288,5 +364,7 @@ export const APP_ERROR_CODES: ReadonlySet<AppErrorCode> = new Set<AppErrorCode>(
   'TARGET_PROTECTED',
   'DUPLICATE_ITEM',
   'UNSUPPORTED_FILE',
+  'UNSUPPORTED',
+  'NOT_FOUND',
   'BUSY',
 ]);

@@ -3,15 +3,25 @@ import { NativeAdapterError, normalizeNativeError } from './errors';
 import {
   NATIVE_COMMANDS,
   type AppearanceSettings,
+  type CleanupMissingItemsPayload,
+  type CleanupMissingItemsResult,
+  type CopyItemPathResult,
   type HideToTrayResult,
   type HotkeySettingsPayload,
   type HotkeySettingsState,
+  type ItemMetaState,
   type LaunchGroupResult,
   type LaunchProfilesState,
   type LaunchTargetGroupPayload,
+  type OpenItemAsAdminResult,
   type PickMode,
   type PinKind,
   type PyWebviewApi,
+  type RelocateMissingItemPayload,
+  type RelocateMissingItemResult,
+  type RevealItemInExplorerResult,
+  type SetItemMetaPayload,
+  type SetItemMetaResult,
   type SetLaunchProfilePayload,
   type SetLaunchProfileResult,
   type SettingsSnapshot,
@@ -22,6 +32,7 @@ import {
 import {
   assertValidAppearance,
   assertValidAutostartEnabled,
+  assertValidCleanupMissingItemsPayload,
   assertValidHotkeySettingsPayload,
   assertValidItemId,
   assertValidLaunchTargetGroupPayload,
@@ -30,17 +41,26 @@ import {
   assertValidPickMode,
   assertValidPinKind,
   assertValidPinned,
+  assertValidRelocateMissingItemPayload,
+  assertValidSetItemMetaPayload,
   assertValidSetLaunchProfilePayload,
   assertValidTargetId,
   assertValidTargetName,
   assertValidTargetPatch,
   assertValidTargetRole,
   unwrapEnvelope,
+  validateCleanupMissingItemsResult,
+  validateCopyItemPathResult,
   validateHideToTrayResult,
   validateHotkeySettingsState,
+  validateItemMetaState,
   validateLaunchGroupResult,
   validateLaunchProfilesState,
   validateLaunchResult,
+  validateOpenItemAsAdminResult,
+  validateRelocateMissingItemResult,
+  validateRevealItemInExplorerResult,
+  validateSetItemMetaResult,
   validateSetLaunchProfileResult,
   validateSettingsSnapshot,
   validateWorkspace,
@@ -268,4 +288,58 @@ export async function launchTargetGroup(
   const sanitized = assertValidLaunchTargetGroupPayload(payload, command);
   const data = await invokePyWebviewMethod(command, sanitized);
   return validateLaunchGroupResult(data, command);
+}
+
+export async function getItemMeta(): Promise<ItemMetaState> {
+  const command = NATIVE_COMMANDS.GET_ITEM_META;
+  const data = await invokePyWebviewMethod(command);
+  return validateItemMetaState(data, command);
+}
+
+export async function setItemMeta(payload: SetItemMetaPayload): Promise<SetItemMetaResult> {
+  const command = NATIVE_COMMANDS.SET_ITEM_META;
+  const sanitized = assertValidSetItemMetaPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateSetItemMetaResult(data, command);
+}
+
+export async function revealItemInExplorer(
+  itemId: string,
+): Promise<RevealItemInExplorerResult> {
+  const command = NATIVE_COMMANDS.REVEAL_ITEM_IN_EXPLORER;
+  assertValidItemId(itemId, command);
+  const data = await invokePyWebviewMethod(command, itemId);
+  return validateRevealItemInExplorerResult(data, command);
+}
+
+export async function openItemAsAdmin(itemId: string): Promise<OpenItemAsAdminResult> {
+  const command = NATIVE_COMMANDS.OPEN_ITEM_AS_ADMIN;
+  assertValidItemId(itemId, command);
+  const data = await invokePyWebviewMethod(command, itemId);
+  return validateOpenItemAsAdminResult(data, command);
+}
+
+export async function copyItemPath(itemId: string): Promise<CopyItemPathResult> {
+  const command = NATIVE_COMMANDS.COPY_ITEM_PATH;
+  assertValidItemId(itemId, command);
+  const data = await invokePyWebviewMethod(command, itemId);
+  return validateCopyItemPathResult(data, command);
+}
+
+export async function relocateMissingItem(
+  payload: RelocateMissingItemPayload,
+): Promise<RelocateMissingItemResult> {
+  const command = NATIVE_COMMANDS.RELOCATE_MISSING_ITEM;
+  const sanitized = assertValidRelocateMissingItemPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateRelocateMissingItemResult(data, command);
+}
+
+export async function cleanupMissingItems(
+  payload?: CleanupMissingItemsPayload,
+): Promise<CleanupMissingItemsResult> {
+  const command = NATIVE_COMMANDS.CLEANUP_MISSING_ITEMS;
+  const sanitized = assertValidCleanupMissingItemsPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateCleanupMissingItemsResult(data, command);
 }
