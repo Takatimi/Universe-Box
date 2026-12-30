@@ -2,6 +2,27 @@
 
 All notable changes to **Universe Box** are documented in this file.
 
+## [0.4.1] - 2026-12-30
+
+功能 4 离线集成候选版本，在 `0.4.0`（`538aaf7`）右键实用菜单、场景一键启动、全局快捷键与轻量化基线之上新增纯本地轻量使用频次与最近打开排序能力。
+
+### Added
+
+- **本地使用频次、最近打开计数与排序持久化后端（`806f2b5`）**
+  - 新增 `backend/usage_stats.py`：在隔离用户数据目录独立原子持久化 `%LOCALAPPDATA%\Universe Box\usage_stats.json`（`version: 1`，默认 `sort_mode: "default"`、`items: {}`），首次缺失零写入、损坏或重解析点安全降级为默认空态且不破坏 `workspace.json`（`SCHEMA_VERSION = 2`）、`hotkey.json`、`appearance.json`、`launch_profiles.json` 与 `item_meta.json`；严格校验 `sort_mode`（`"default" | "most_used" | "recent"`）、正整数 `launch_count` 与非负整数毫秒时间戳 `last_opened_at`，统计写盘异常永不阻塞或导致打开失败。
+  - 扩展 `backend/bridge.py`：沿用统一 `{ ok, data | error }` 信封新增 `get_usage_stats`、`set_sort_mode`、`clear_usage_stats` 3 个桥接接口；在 `launch_item`、`open_item_as_admin`（仅 `ok: true, cancelled: false` 时计数，UAC 取消与失败不计数）及 `launch_target_group`（对全部 `status == "launched"` 项合并单次原子落盘，`skipped_missing`/`failed` 不计数）接入零后台轮询自动计数，保持既有响应 100% 向后兼容；与功能 3 协同：`cleanup_missing_items` 同步清理 `usage_stats.json` 悬空 `item_id`（文件缺失或无变更零写入），`relocate_missing_item` 原位保持 `item_id` 自动完整保留原计数与时间戳。
+  - 新增后端单元测试 `tests/test_usage_stats.py` 并同步更新 `tests/test_bridge.py` 桥接白名单与参数校验用例。
+- **排序切换、离线搜索联动与克制频次角标前端交互（`eb62f91`）**
+  - 新增 `src/usageStats.ts`、`src/UsageClearModal.tsx` 并扩展 `src/StagingBay.tsx`、`src/OrbitDrawer.tsx`、`src/SearchPalette.tsx`、`src/TelemetrySearchBar.tsx`、`src/pinyinSearch.ts`、`src/main.tsx`、`src/hotkey.ts`、`src/native/*`、`src/mock.ts`、`src/style.css`：待整理舱与星球抽屉支持「默认 / 最常用 / 最近」排序切换并持久化（置顶条目始终优先），卡片展示克制频次角标并保持虚拟列表（> 80 项）零高度漂移。
+  - 离线 `Ctrl+K` 搜索支持「相关度 / 最常用 / 最近」排序切换，空搜索词时呈现本地常用与最近打开快捷列表；新增「清空使用统计」二次确认弹窗并无缝接入 `Esc` 分层关闭链（位于失联清理确认之后、启动确认之前），无桥接离线预览自动内存降级；保持 `0.1.0`～`0.4.0` 轻量化、虚拟滚动、全局快捷键、场景启动与右键实用菜单零回退。
+  - 新增前端自动化测试 `src/usageStats.test.mjs`。
+
+### Verification Summary (`v0.4.1` Offline Release Candidate)
+
+- 严格离线集成基线：`538aaf7`（`v0.4.0`）+ `--no-ff` 合入后端 `806f2b5` 与前端 `eb62f91`，零冲突；同步更新 `README.md`（补充功能 4 说明并核正功能 3 右键 5 入口精确措辞）。
+- 版本统一：`package.json`、`src/main.tsx`、`backend/__init__.py` 统一递增为 `0.4.1`，保持 `workspace.json` `SCHEMA_VERSION = 2` 不变。
+- 离线全量验证：两次连续干净离线构建（`tsc --noEmit` + `vite build` + `node scripts/build-preview.mjs` + `backend.ui.verify_build`）`dist/` 与 `preview/preview.html`（`782670` 字节，SHA-256 `137460A1656C1C9BC1B2515D6EBA911188CA0F26A74FA6C9B14B571241EC425F`）字节与哈希 100% 一致；前端全套 `node --test src/*.test.mjs` 103/103 全部通过；后端 Python `unittest` 109/110 通过（功能 4 及关联全部用例 100% 通过；唯一失败项为基线 `538aaf7` 既有宿主环境 WinForms 内核句柄预热用例 `test_host_lightweight.HostLightweightTests.test_real_winforms_invoke_ui_does_not_accumulate_kernel_handles`，单测复跑结果 `633 -> 642`，与功能 4 改动无关）。
+
 ## [0.4.0] - 2026-12-30
 
 功能 3 离线集成候选版本，在 `0.3.0`（`b9b6c0a`）场景一键启动、全局快捷键与轻量化基线之上新增统一条目右键实用菜单、自定义别名/备注持久化与失联外部引用一键修复能力。
