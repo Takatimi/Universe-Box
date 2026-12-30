@@ -237,6 +237,15 @@ class Api:
             return _error("INVALID_ARGUMENT")
         return self._call(self._desktop.assign, itemId, targetId, mutates=True)
 
+    def assign_items_batch(self, payload=None, *extra):
+        if extra or type(payload) is not dict:
+            return _error("INVALID_ARGUMENT", "批量归类参数无效")
+        return self._call(
+            self._desktop.assign_batch,
+            payload,
+            mutates=lambda res: isinstance(res, dict) and res.get("updated_count", 0) > 0,
+        )
+
     def launch_item(self, itemId=None, *extra):
         if extra or not isinstance(itemId, str):
             return _error("INVALID_ARGUMENT")
