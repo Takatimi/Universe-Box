@@ -2,6 +2,30 @@
 
 All notable changes to **Universe Box** are documented in this file.
 
+## [0.4.2] - 2026-12-30
+
+功能 5 离线集成候选版本，在 `0.4.1`（`b3f171c`）频次排序、右键实用菜单、场景一键启动、全局快捷键与轻量化基线之上新增多选批量拖放归类能力，并优化星球抽屉顶栏两行防溢出布局。
+
+### Added
+
+- **多选批量归类原子桥接后端（`b6ef68c`）**
+  - 扩展 `backend/bridge.py` 与 `backend/service.py`：沿用统一 `{ ok, data | error }` 信封新增 `assign_items_batch(payload)` 接口，接受 `{ item_ids: string[], target_id: string | null }`；严格校验非空字符串数组（忽略空串前先校验非法元素类型并去重保序），非法参数与不存在目标（`INVALID_ARGUMENT` / `TARGET_NOT_FOUND`）整批拒绝且零写盘。
+  - 在同一把 `Desktop` 锁内一次性更新全部有效条目归属（支持主星/卫星归类与 `target_id: null` 批量取消归类），至多执行 1 次 `workspace.json` 原子写盘（无实际变更 0 写盘幂等处理）；未知 ID 记入 `skipped_ids`，返回 `target_id`、`updated_ids`、`updated_count`、`skipped_ids` 与基于缓存构造的完整 `snapshot`（零额外全量磁盘扫描），完整保留 `SCHEMA_VERSION = 2`、置顶状态与既有 5 份独立配置文件，既有单条 `assign_item` 保持 100% 向后兼容。
+  - 新增后端单元测试 `tests/test_batch_assign.py` 并同步更新 `tests/test_bridge.py` 桥接白名单与非法参数用例。
+- **多选批量拖放归类与 `Esc` 12 级关闭链前端交互（`01b96e7`）**
+  - 新增 `src/batchSelection.ts`、`src/batchSelection.test.mjs` 并扩展 `src/StagingBay.tsx`、`src/OrbitDrawer.tsx`、`src/OrbitStage.tsx`、`src/dragClassify.ts`、`src/hotkey.ts`、`src/main.tsx`、`src/native/*`、`src/mock.ts`、`src/style.css`：待整理舱与星球抽屉支持 `Ctrl`/勾选框多选与 `Shift` 范围连选、悬浮批量操作条（全选/归类到星球/批量取消归类）及多选整批拖放至主星/卫星或拖回待整理区，保持虚拟列表（> 80 项）零高度漂移并无缝接入 `Esc` 12 级关闭链（先清空多选再关抽屉），无桥接离线预览自动内存降级；保持 `0.1.0`～`0.4.1` 轻量化、虚拟滚动、全局快捷键、场景启动、右键实用菜单与频次排序零回退。
+
+### Fixed
+
+- **星球抽屉顶栏两行防溢出与精简布局（`01b96e7`）**：优化 `src/OrbitDrawer.tsx` 与 `src/style.css` 抽屉顶栏为两行均衡防溢出布局，移除重复的「自定义星球/自定义卫星」入口按钮。
+- **文档措辞对齐**：同步修正 `README.md` 与 `CHANGELOG.md` 中 `0.4.1` 排序说明（默认排序与平局保持置顶优先，`最常用`/`最近` 按频次/最近打开降序）及 `0.4.0` 右键 5 入口（轨道舞台、星球抽屉、右侧待整理区、底部指挥坞与搜索结果）。
+
+### Verification Summary (`v0.4.2` Offline Release Candidate)
+
+- 严格离线集成基线：`b3f171c`（`v0.4.1`）+ `--no-ff` 合入后端 `b6ef68c` 与前端 `01b96e7`，零冲突，契约 100% 对齐且 `0.1.0`～`0.4.1` 零回退。
+- 版本统一：`package.json`、`src/main.tsx`、`backend/__init__.py` 统一递增为 `0.4.2`，保持 `workspace.json` `SCHEMA_VERSION = 2` 不变。
+- 离线全量验证：两次连续干净离线构建（`tsc --noEmit` + `vite build` + `node scripts/build-preview.mjs` + `backend.ui.verify_build`）`dist/` 与 `preview/preview.html`（`815725` 字节，SHA-256 `754FC815C5A49AA1941CD620533A2FF4A58D666A6E458700D6472AEE88790FD0`）字节与哈希 100% 一致；前端全套 `node --test src/*.test.mjs` 111/111 全部通过；后端全套 Python `unittest` 116/116 全部通过。
+
 ## [0.4.1] - 2026-12-30
 
 功能 4 离线集成候选版本，在 `0.4.0`（`538aaf7`）右键实用菜单、场景一键启动、全局快捷键与轻量化基线之上新增纯本地轻量使用频次与最近打开排序能力。
@@ -13,7 +37,7 @@ All notable changes to **Universe Box** are documented in this file.
   - 扩展 `backend/bridge.py`：沿用统一 `{ ok, data | error }` 信封新增 `get_usage_stats`、`set_sort_mode`、`clear_usage_stats` 3 个桥接接口；在 `launch_item`、`open_item_as_admin`（仅 `ok: true, cancelled: false` 时计数，UAC 取消与失败不计数）及 `launch_target_group`（对全部 `status == "launched"` 项合并单次原子落盘，`skipped_missing`/`failed` 不计数）接入零后台轮询自动计数，保持既有响应 100% 向后兼容；与功能 3 协同：`cleanup_missing_items` 同步清理 `usage_stats.json` 悬空 `item_id`（文件缺失或无变更零写入），`relocate_missing_item` 原位保持 `item_id` 自动完整保留原计数与时间戳。
   - 新增后端单元测试 `tests/test_usage_stats.py` 并同步更新 `tests/test_bridge.py` 桥接白名单与参数校验用例。
 - **排序切换、离线搜索联动与克制频次角标前端交互（`eb62f91`）**
-  - 新增 `src/usageStats.ts`、`src/UsageClearModal.tsx` 并扩展 `src/StagingBay.tsx`、`src/OrbitDrawer.tsx`、`src/SearchPalette.tsx`、`src/TelemetrySearchBar.tsx`、`src/pinyinSearch.ts`、`src/main.tsx`、`src/hotkey.ts`、`src/native/*`、`src/mock.ts`、`src/style.css`：待整理舱与星球抽屉支持「默认 / 最常用 / 最近」排序切换并持久化（置顶条目始终优先），卡片展示克制频次角标并保持虚拟列表（> 80 项）零高度漂移。
+  - 新增 `src/usageStats.ts`、`src/UsageClearModal.tsx` 并扩展 `src/StagingBay.tsx`、`src/OrbitDrawer.tsx`、`src/SearchPalette.tsx`、`src/TelemetrySearchBar.tsx`、`src/pinyinSearch.ts`、`src/main.tsx`、`src/hotkey.ts`、`src/native/*`、`src/mock.ts`、`src/style.css`：待整理舱与星球抽屉支持「默认 / 最常用 / 最近」排序切换并持久化（默认排序与平局保持置顶优先，`最常用`/`最近` 按频次/最近打开降序），卡片展示克制频次角标并保持虚拟列表（> 80 项）零高度漂移。
   - 离线 `Ctrl+K` 搜索支持「相关度 / 最常用 / 最近」排序切换，空搜索词时呈现本地常用与最近打开快捷列表；新增「清空使用统计」二次确认弹窗并无缝接入 `Esc` 分层关闭链（位于失联清理确认之后、启动确认之前），无桥接离线预览自动内存降级；保持 `0.1.0`～`0.4.0` 轻量化、虚拟滚动、全局快捷键、场景启动与右键实用菜单零回退。
   - 新增前端自动化测试 `src/usageStats.test.mjs`。
 
