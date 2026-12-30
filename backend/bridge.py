@@ -5,8 +5,9 @@ import threading
 from .hotkey import HotkeyManager
 from .item_meta import ItemMetaManager
 from .launch_profiles import LaunchProfileManager
-from .service import Failure, MESSAGES
+from .service import Failure, MESSAGES, valid
 from .settings import Settings
+from .usage_stats import UsageStatsManager
 
 
 def _error(code, message=None):
@@ -28,6 +29,7 @@ class Api:
         hide_to_tray=None,
         launch_profiles=None,
         item_meta=None,
+        usage_stats=None,
     ):
         self._desktop = desktop
         self._trusted = trusted
@@ -45,6 +47,11 @@ class Api:
             item_meta
             if item_meta is not None
             else ItemMetaManager(desktop.data_dir)
+        )
+        self._usage_stats = (
+            usage_stats
+            if usage_stats is not None
+            else UsageStatsManager(desktop.data_dir)
         )
 
     def get_settings(self, *extra):
@@ -75,7 +82,36 @@ class Api:
     def launch_target_group(self, payload=None, *extra):
         if extra or type(payload) is not dict:
             return _error("INVALID_ARGUMENT", "场景启动参数无效")
-        return self._call(self._launch_profiles.launch_target_group, payload)
+        return self._call(self._do_launch_target_group, payload)
+
+    def _do_launch_target_group(self, payload):
+        result = self._launch_profiles.launch_target_group(payload)
+        if isinstance(result, dict):
+            launched_ids = [
+                entry["id"]
+                for entry in (result.get("results") or ())
+                if isinstance(entry, dict)
+                and entry.get("status") == "launched"
+                and valid(entry.get("id"))
+            ]
+            if launched_ids:
+                self._usage_stats.record_launches_safe(launched_ids)
+        return result
+
+    def get_usage_stats(self, *extra):
+        if extra:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._usage_stats.get_stats)
+
+    def set_sort_mode(self, payload=None, *extra):
+        if extra or type(payload) is not dict:
+            return _error("INVALID_ARGUMENT", "排序模式参数无效")
+        return self._call(self._usage_stats.set_sort_mode, payload)
+
+    def clear_usage_stats(self, payload=None, *extra):
+        if extra or (payload is not None and type(payload) is not dict):
+            return _error("INVALID_ARGUMENT", "清理使用统计参数无效")
+        return self._call(self._usage_stats.clear_stats, payload)
 
     def get_item_meta(self, *extra):
         if extra:
@@ -95,7 +131,17 @@ class Api:
     def open_item_as_admin(self, item_id=None, *extra):
         if extra or type(item_id) is not str:
             return _error("INVALID_ARGUMENT")
-        return self._call(self._desktop.open_item_as_admin, item_id)
+        return self._call(self._do_open_item_as_admin, item_id)
+
+    def _do_open_item_as_admin(self, item_id):
+        result = self._desktop.open_item_as_admin(item_id)
+        if (
+            isinstance(result, dict)
+            and result.get("ok") is True
+            and result.get("cancelled") is False
+        ):
+            self._usage_stats.record_launches_safe([item_id])
+        return result
 
     def copy_item_path(self, item_id=None, *extra):
         if extra or type(item_id) is not str:
@@ -126,6 +172,7 @@ class Api:
         if removed_ids:
             self._launch_profiles.remove_items(removed_ids)
             self._item_meta.remove_items(removed_ids)
+            self._usage_stats.remove_items(removed_ids)
         return result
 
     def hide_to_tray(self, *extra):
@@ -193,7 +240,12 @@ class Api:
     def launch_item(self, itemId=None, *extra):
         if extra or not isinstance(itemId, str):
             return _error("INVALID_ARGUMENT")
-        return self._call(self._desktop.launch, itemId)
+        return self._call(self._do_launch_item, itemId)
+
+    def _do_launch_item(self, item_id):
+        result = self._desktop.launch(item_id)
+        self._usage_stats.record_launches_safe([item_id])
+        return result
 
     def create_target(self, name=None, role=None, parentId=None, *extra):
         if (extra or not isinstance(name, str) or not isinstance(role, str) or
