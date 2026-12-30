@@ -2,6 +2,28 @@
 
 All notable changes to **Universe Box** are documented in this file.
 
+## [0.4.0] - 2026-12-30
+
+功能 3 离线集成候选版本，在 `0.3.0`（`b9b6c0a`）场景一键启动、全局快捷键与轻量化基线之上新增统一条目右键实用菜单、自定义别名/备注持久化与失联外部引用一键修复能力。
+
+### Added
+
+- **条目元数据持久化、原生右键实用能力与失联项修复后端（`e8771e4`）**
+  - 新增 `backend/item_meta.py`：在隔离用户数据目录独立原子持久化 `%LOCALAPPDATA%\Universe Box\item_meta.json`（`version: 1`），首次缺失零写入、损坏或重解析点安全降级为默认空映射，严禁触碰或破坏 `workspace.json`（`SCHEMA_VERSION = 2`）、`hotkey.json`、`appearance.json` 与 `launch_profiles.json`；校验 `alias` 去首尾空白且 `<= 80` 字、`note` 去首尾空白且 `<= 200` 字（非法类型/超长返回 `INVALID_ARGUMENT`），两者皆空时自动移除对应键。
+  - 扩展 `backend/windows.py`：新增 `reveal_in_explorer`（安全参数列表调用 `explorer.exe /select,<abs_path>`，`shell=False` 防注入）、`open_as_admin`（Windows 原生 `ShellExecuteW(None, "runas", path, None, workdir, SW_SHOWNORMAL)` 标准 UAC 提权，用户取消 `ERROR_CANCELLED = 1223` 返回 `{ ok: false, cancelled: true }`）与 `copy_text_to_clipboard`（纯 Win32 Clipboard API `OpenClipboard`/`EmptyClipboard`/`SetClipboardData(CF_UNICODETEXT)`/`CloseClipboard`，带重试与异常安全释放句柄，零外部依赖）。
+  - 扩展 `backend/service.py` 与 `backend/launch_profiles.py`：支持仅面向外部引用条目的原地重新定位（`relocate_missing_item`，复用原生文件/文件夹选择对话框，保持 `item_id` 不变并完整保留星球归类、置顶、场景启动配置与别名/备注，更新路径、名称与图标并清除失联状态）及失联外部引用批量清理（`cleanup_missing_items`，**绝不删除磁盘上的任何真实文件或目录**，仅移除确认失联的外部引用配置并同步清理归类、置顶、`launch_profiles.json`、`item_meta.json` 中的悬空引用）。
+  - 扩展 `backend/bridge.py`：沿用统一 `{ ok, data | error }` 信封新增 7 个桥接接口（`get_item_meta`、`set_item_meta`、`reveal_item_in_explorer`、`open_item_as_admin`、`copy_item_path`、`relocate_missing_item`、`cleanup_missing_items`），注册 `UNSUPPORTED` 与 `NOT_FOUND` 脱敏错误码；零新增外部依赖与后台轮询线程。
+- **统一上下文右键菜单、别名/备注编辑与失联修复前端交互（`7b9529e`）**
+  - 新增 `src/ItemContextMenu.tsx`、`src/itemMeta.ts` 并扩展 `src/main.tsx`、`src/OrbitDrawer.tsx`、`src/OrbitStage.tsx`、`src/StagingBay.tsx`、`src/SearchPalette.tsx`、`src/TelemetrySearchBar.tsx`、`src/pinyinSearch.ts`、`src/hotkey.ts`、`src/native/*`、`src/mock.ts`、`src/style.css`：在星球抽屉、待整理舱与搜索结果中提供统一条目右键实用菜单、别名/备注编辑弹窗（与离线拼音全拼/首字母搜索联动）、失联项重新定位入口与一键清理无效项二次确认弹窗。
+  - 完整延续 `Esc` 分层关闭优先级链（拖拽取消 → 快捷键录制取消 → 右键菜单 → 别名/备注弹窗 → 失联清理确认弹窗 → 启动确认/配置弹窗 → 设置/弹窗 → 抽屉 → 清空搜索 → 收进系统托盘），保持 `0.1.0`～`0.3.0` 轻量化、虚拟滚动、全局快捷键与场景启动零回退。
+  - 新增完整前后端自动化测试：`src/itemMeta.test.mjs` 与 `tests/test_context_menu.py`（并同步更新 `tests/test_bridge.py` 桥接白名单与非法参数用例）。
+
+### Verification Summary (`v0.4.0` Offline Release Candidate)
+
+- 严格离线集成基线：`b9b6c0a`（`v0.3.0`）+ `--no-ff` 合入后端 `e8771e4` 与前端 `7b9529e`，零冲突且 `v0.1.0`～`v0.3.0` 增量扫描、轻量化、虚拟滚动、全局快捷键、场景一键启动与 `Esc` 优先级链零回退。
+- 版本统一：`package.json`、`src/main.tsx`、`backend/__init__.py` 统一更新为 `0.4.0`，保持 `workspace.json` `SCHEMA_VERSION = 2` 不变。
+- 离线全量验证覆盖两次连续干净构建（`tsc --noEmit` + `vite build` + `node scripts/build-preview.mjs`）`dist/` 与 `preview/preview.html` 字节与 SHA-256 100% 一致性、`backend.ui.verify_build` 校验、前端全套 `node --test src/*.test.mjs`（95/95）及后端全套 Python `unittest`（104/104）。
+
 ## [0.3.0] - 2026-12-29
 
 功能 2 离线集成候选版本，在 `0.2.0`（`62f9343`）全局快捷键与轻量化基线之上新增星球场景一键启动 / 工作流启动能力。
