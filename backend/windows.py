@@ -2,15 +2,29 @@
 import base64
 import collections
 import configparser
+import ctypes
+from ctypes import wintypes
 import io
+import os
 import re
 import stat
+import subprocess
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .service import Failure
+
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+SW_SHOWNORMAL = 1
+ERROR_CANCELLED = 1223
+SE_ERR_ACCESSDENIED = 5
+ERROR_FILE_NOT_FOUND = 2
+ERROR_PATH_NOT_FOUND = 3
 
 
 LNK_MAGIC = b"\x4c\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
@@ -237,6 +251,15 @@ class WindowsShell:
             except pywintypes.error as exc:
                 raise Failure("ACCESS_DENIED" if exc.winerror == 5 else "LAUNCH_FAILED") from None
 
+    def reveal(self, path):
+        return reveal_in_explorer(path)
+
+    def open_as_admin(self, path):
+        return open_as_admin(path)
+
+    def copy_text(self, text):
+        return copy_text_to_clipboard(text)
+
     def icon(self, path):
         import win32gui
         from win32com.shell import shell, shellcon
@@ -295,4 +318,152 @@ def render(handle):
             dc.DeleteDC()
     finally:
         win32gui.ReleaseDC(0, screen)
+
+
+def _explorer_executable():
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = os.path.join(sys_root, "explorer.exe")
+    return candidate if os.path.isfile(candidate) else "explorer.exe"
+
+
+def reveal_in_explorer(path, *, popen=subprocess.Popen):
+    """Reveal a verified local file or folder in Windows Explorer without shell injection."""
+    abs_path = os.path.abspath(str(path))
+    if not abs_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in abs_path):
+        raise Failure("INVALID_ARGUMENT")
+    popen([_explorer_executable(), f"/select,{abs_path}"], shell=False)
+    return abs_path
+
+
+def _bind_shell_execute(shell32):
+    fn = shell32.ShellExecuteW
+    fn.argtypes = [
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+    ]
+    fn.restype = ctypes.c_void_p
+    return fn
+
+
+def open_as_admin(path, *, shell32=None, get_last_error=None, set_last_error=None):
+    """Launch a verified local item elevated via standard Windows UAC ShellExecuteW('runas')."""
+    abs_path = os.path.abspath(str(path))
+    if not abs_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in abs_path):
+        raise Failure("INVALID_ARGUMENT")
+    workdir = os.path.dirname(abs_path) or None
+
+    if shell32 is None:
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        execute_fn = _bind_shell_execute(shell32)
+    else:
+        execute_fn = shell32.ShellExecuteW
+
+    if set_last_error is None:
+        set_last_error = ctypes.set_last_error
+    if get_last_error is None:
+        get_last_error = ctypes.get_last_error
+
+    set_last_error(0)
+    try:
+        rc = execute_fn(None, "runas", abs_path, None, workdir, SW_SHOWNORMAL)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == ERROR_CANCELLED:
+            return dict(ok=False, cancelled=True)
+        raise Failure("LAUNCH_FAILED") from None
+
+    code = int(rc or 0)
+    if code > 32:
+        return dict(ok=True, cancelled=False)
+
+    last_error = int(get_last_error() or 0)
+    if last_error == ERROR_CANCELLED:
+        return dict(ok=False, cancelled=True)
+    if code in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND):
+        raise Failure("NOT_FOUND")
+    if code == SE_ERR_ACCESSDENIED:
+        raise Failure("ACCESS_DENIED")
+    raise Failure("LAUNCH_FAILED")
+
+
+def _bind_clipboard_apis(user32, kernel32):
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+
+def copy_text_to_clipboard(
+    text,
+    *,
+    retries=5,
+    retry_delay=0.02,
+    sleep=time.sleep,
+    user32=None,
+    kernel32=None,
+    memmove=ctypes.memmove,
+):
+    """Write Unicode text to the Windows clipboard via pure Win32 APIs with safe handle cleanup."""
+    if not isinstance(text, str):
+        raise Failure("INVALID_ARGUMENT")
+    encoded = text.encode("utf-16-le") + b"\x00\x00"
+
+    if user32 is None or kernel32 is None:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _bind_clipboard_apis(user32, kernel32)
+
+    attempts = max(1, int(retries))
+    opened = False
+    for attempt in range(attempts):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        if attempt < attempts - 1 and retry_delay > 0:
+            sleep(retry_delay)
+
+    if not opened:
+        raise Failure("IO_ERROR", "剪贴板被占用，无法复制路径")
+
+    try:
+        if not user32.EmptyClipboard():
+            raise Failure("IO_ERROR", "清空剪贴板失败")
+        hglobal = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
+        if not hglobal:
+            raise Failure("IO_ERROR", "分配剪贴板内存失败")
+        transferred = False
+        try:
+            ptr = kernel32.GlobalLock(hglobal)
+            if not ptr:
+                raise Failure("IO_ERROR", "锁定剪贴板内存失败")
+            try:
+                memmove(ptr, encoded, len(encoded))
+            finally:
+                kernel32.GlobalUnlock(hglobal)
+            if not user32.SetClipboardData(CF_UNICODETEXT, hglobal):
+                raise Failure("IO_ERROR", "写入剪贴板失败")
+            transferred = True
+        finally:
+            if not transferred:
+                kernel32.GlobalFree(hglobal)
+    finally:
+        user32.CloseClipboard()
+    return True
+
 
