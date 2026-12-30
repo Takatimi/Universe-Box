@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import type { DesktopItem, LaunchProfilesState, Target } from './native/types'
 import { resolveItemCategory } from './dragClassify'
+import { buildItemTooltip, resolveItemDisplayName, type ItemMetaMap } from './itemMeta'
 import {
   buildLaunchConfigDraft,
   extractLaunchProfileItemIds,
@@ -28,6 +29,7 @@ import {
 type LaunchProfileModalProps = {
   target: Target | null
   items: DesktopItem[]
+  itemMetaMap?: ItemMetaMap
   profiles: LaunchProfilesState
   supported: boolean
   busySaving: boolean
@@ -41,6 +43,7 @@ type LaunchProfileModalProps = {
 export const LaunchProfileModal = memo(function LaunchProfileModal({
   target,
   items,
+  itemMetaMap,
   profiles,
   supported,
   busySaving,
@@ -187,8 +190,11 @@ export const LaunchProfileModal = memo(function LaunchProfileModal({
                   </span>
 
                   <div className="launch-row-main">
-                    <span className="launch-row-name truncate" title={item.name}>
-                      {item.name}
+                    <span
+                      className="launch-row-name truncate"
+                      title={buildItemTooltip(item, itemMetaMap)}
+                    >
+                      {resolveItemDisplayName(item, itemMetaMap)}
                     </span>
                     <div className="launch-item-tags">
                       {isMissing && (
@@ -326,6 +332,7 @@ export const LaunchProfileModal = memo(function LaunchProfileModal({
 type LaunchConfirmModalProps = {
   target: Target | null
   plan: TargetLaunchPlan | null
+  itemMetaMap?: ItemMetaMap
   busyLaunching: boolean
   onClose: () => void
   onConfirm: (target: Target) => void
@@ -334,6 +341,7 @@ type LaunchConfirmModalProps = {
 export const LaunchConfirmModal = memo(function LaunchConfirmModal({
   target,
   plan,
+  itemMetaMap,
   busyLaunching,
   onClose,
   onConfirm,
@@ -383,9 +391,9 @@ export const LaunchConfirmModal = memo(function LaunchConfirmModal({
 
         <ol id="launchConfirmList" className="launch-confirm-list custom-scroll">
           {plan.launchableItems.map((item, idx) => (
-            <li key={item.id} className="launch-confirm-row">
+            <li key={item.id} className="launch-confirm-row" title={buildItemTooltip(item, itemMetaMap)}>
               <span className="launch-order-badge is-active">{idx + 1}</span>
-              <span className="truncate">{item.name}</span>
+              <span className="truncate">{resolveItemDisplayName(item, itemMetaMap)}</span>
               {item.source === 'external' && <span className="launch-tag-ext">外部</span>}
             </li>
           ))}

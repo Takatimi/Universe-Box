@@ -3,6 +3,9 @@ import type {
   AppearanceSettings,
   AppearanceTheme,
   AutostartStatus,
+  CleanupMissingItemsPayload,
+  CleanupMissingItemsResult,
+  CopyItemPathResult,
   DesktopItem,
   DesktopItemCategory,
   DesktopItemKind,
@@ -11,14 +14,22 @@ import type {
   HotkeySettingsPayload,
   HotkeySettingsState,
   HotkeyStatus,
+  ItemMetaEntry,
+  ItemMetaState,
   LaunchGroupItemResult,
   LaunchGroupItemStatus,
   LaunchGroupResult,
   LaunchProfileEntry,
   LaunchProfilesState,
   LaunchTargetGroupPayload,
+  OpenItemAsAdminResult,
   PickMode,
   PinKind,
+  RelocateMissingItemPayload,
+  RelocateMissingItemResult,
+  RevealItemInExplorerResult,
+  SetItemMetaPayload,
+  SetItemMetaResult,
   SetLaunchProfilePayload,
   SetLaunchProfileResult,
   SettingsSnapshot,
@@ -76,6 +87,12 @@ const ALLOWED_LAUNCH_TARGET_GROUP_KEYS: ReadonlySet<string> = new Set([
   'delay_ms',
 ]);
 const MAX_LAUNCH_DELAY_MS = 30000;
+const MAX_ITEM_ALIAS_LENGTH = 80;
+const MAX_ITEM_NOTE_LENGTH = 200;
+const ALLOWED_SET_ITEM_META_KEYS: ReadonlySet<string> = new Set(['item_id', 'alias', 'note']);
+const ALLOWED_RELOCATE_MISSING_KEYS: ReadonlySet<string> = new Set(['item_id', 'new_path']);
+const ALLOWED_CLEANUP_MISSING_KEYS: ReadonlySet<string> = new Set(['item_ids']);
+const NOTE_CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const ALLOWED_HOTKEY_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
   'enabled',
   'accelerator',
@@ -1079,4 +1096,297 @@ export function validateLaunchGroupResult(
     failed: value.failed as number,
     results,
   };
+}
+
+function validateItemMetaEntry(
+  value: unknown,
+  operation: string,
+  itemKey: string,
+): ItemMetaEntry {
+  if (!isRecord(value)) {
+    invalidResponse(operation, `item meta entry "${itemKey}" must be an object`);
+  }
+  if (typeof value.alias !== 'string') {
+    invalidResponse(operation, `item meta "${itemKey}".alias must be a string`);
+  }
+  if (typeof value.note !== 'string') {
+    invalidResponse(operation, `item meta "${itemKey}".note must be a string`);
+  }
+  return {
+    alias: value.alias,
+    note: value.note,
+  };
+}
+
+function validateItemMetaMap(
+  value: unknown,
+  operation: string,
+): Record<string, ItemMetaEntry> {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'item meta items must be an object');
+  }
+  const items: Record<string, ItemMetaEntry> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (key.trim().length === 0) {
+      invalidResponse(operation, 'item meta key must be a non-empty string');
+    }
+    items[key] = validateItemMetaEntry(entry, operation, key);
+  }
+  return items;
+}
+
+export function validateItemMetaState(
+  value: unknown,
+  operation: string,
+): ItemMetaState {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'get_item_meta response must be an object');
+  }
+  if (typeof value.version !== 'number' || !Number.isInteger(value.version) || value.version < 1) {
+    invalidResponse(operation, 'get_item_meta response.version must be a positive integer');
+  }
+  return {
+    version: value.version,
+    items: validateItemMetaMap(value.items, operation),
+  };
+}
+
+export function assertValidSetItemMetaPayload(
+  value: unknown,
+  operation: string,
+): SetItemMetaPayload {
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'set_item_meta payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_SET_ITEM_META_KEYS.has(key)) {
+      invalidArgument(operation, `set_item_meta payload contains unsupported field "${key}"`);
+    }
+  }
+  if (typeof value.item_id !== 'string' || value.item_id.trim().length === 0) {
+    invalidArgument(operation, 'item_id must be a non-empty string');
+  }
+  if (typeof value.alias !== 'string') {
+    invalidArgument(operation, 'alias must be a string');
+  }
+  if (typeof value.note !== 'string') {
+    invalidArgument(operation, 'note must be a string');
+  }
+  const alias = value.alias.trim();
+  const note = value.note.trim();
+  if (alias.length > MAX_ITEM_ALIAS_LENGTH) {
+    invalidArgument(operation, `alias must be at most ${MAX_ITEM_ALIAS_LENGTH} characters`);
+  }
+  if (CONTROL_CHAR_PATTERN.test(alias)) {
+    invalidArgument(operation, 'alias must not contain control characters');
+  }
+  if (note.length > MAX_ITEM_NOTE_LENGTH) {
+    invalidArgument(operation, `note must be at most ${MAX_ITEM_NOTE_LENGTH} characters`);
+  }
+  if (NOTE_CONTROL_CHAR_PATTERN.test(note)) {
+    invalidArgument(operation, 'note must not contain control characters');
+  }
+  return {
+    item_id: value.item_id.trim(),
+    alias,
+    note,
+  };
+}
+
+export function validateSetItemMetaResult(
+  value: unknown,
+  operation: string,
+): SetItemMetaResult {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'set_item_meta response must be an object');
+  }
+  if (typeof value.item_id !== 'string' || value.item_id.trim().length === 0) {
+    invalidResponse(operation, 'set_item_meta response.item_id must be a non-empty string');
+  }
+  if (typeof value.alias !== 'string') {
+    invalidResponse(operation, 'set_item_meta response.alias must be a string');
+  }
+  if (typeof value.note !== 'string') {
+    invalidResponse(operation, 'set_item_meta response.note must be a string');
+  }
+  return {
+    item_id: value.item_id.trim(),
+    alias: value.alias,
+    note: value.note,
+    items: validateItemMetaMap(value.items, operation),
+  };
+}
+
+export function validateRevealItemInExplorerResult(
+  value: unknown,
+  operation: string,
+): RevealItemInExplorerResult {
+  if (!isRecord(value) || typeof value.path !== 'string') {
+    invalidResponse(operation, 'reveal_item_in_explorer response must be { path: string }');
+  }
+  return { path: value.path };
+}
+
+export function validateOpenItemAsAdminResult(
+  value: unknown,
+  operation: string,
+): OpenItemAsAdminResult {
+  if (
+    !isRecord(value) ||
+    typeof value.ok !== 'boolean' ||
+    typeof value.cancelled !== 'boolean'
+  ) {
+    invalidResponse(
+      operation,
+      'open_item_as_admin response must be { ok: boolean, cancelled: boolean }',
+    );
+  }
+  return {
+    ok: value.ok,
+    cancelled: value.cancelled,
+  };
+}
+
+export function validateCopyItemPathResult(
+  value: unknown,
+  operation: string,
+): CopyItemPathResult {
+  if (
+    !isRecord(value) ||
+    typeof value.path !== 'string' ||
+    typeof value.copied !== 'boolean'
+  ) {
+    invalidResponse(
+      operation,
+      'copy_item_path response must be { path: string, copied: boolean }',
+    );
+  }
+  return {
+    path: value.path,
+    copied: value.copied,
+  };
+}
+
+export function assertValidRelocateMissingItemPayload(
+  value: unknown,
+  operation: string,
+): RelocateMissingItemPayload {
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'relocate_missing_item payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_RELOCATE_MISSING_KEYS.has(key)) {
+      invalidArgument(
+        operation,
+        `relocate_missing_item payload contains unsupported field "${key}"`,
+      );
+    }
+  }
+  if (typeof value.item_id !== 'string' || value.item_id.trim().length === 0) {
+    invalidArgument(operation, 'item_id must be a non-empty string');
+  }
+  const sanitized: RelocateMissingItemPayload = {
+    item_id: value.item_id.trim(),
+  };
+  if (value.new_path !== undefined && value.new_path !== null) {
+    if (typeof value.new_path !== 'string' || value.new_path.trim().length === 0) {
+      invalidArgument(operation, 'new_path must be a non-empty string when provided');
+    }
+    sanitized.new_path = value.new_path.trim();
+  }
+  return sanitized;
+}
+
+export function validateRelocateMissingItemResult(
+  value: unknown,
+  operation: string,
+): RelocateMissingItemResult {
+  if (!isRecord(value) || typeof value.cancelled !== 'boolean') {
+    invalidResponse(operation, 'relocate_missing_item response must include boolean cancelled');
+  }
+  const result: RelocateMissingItemResult = {
+    cancelled: value.cancelled,
+  };
+  if (value.item_id !== undefined && value.item_id !== null) {
+    if (typeof value.item_id !== 'string' || value.item_id.trim().length === 0) {
+      invalidResponse(operation, 'relocate_missing_item response.item_id must be a non-empty string');
+    }
+    result.item_id = value.item_id.trim();
+  }
+  if (value.path !== undefined && value.path !== null) {
+    if (typeof value.path !== 'string') {
+      invalidResponse(operation, 'relocate_missing_item response.path must be a string');
+    }
+    result.path = value.path;
+  }
+  if (value.snapshot !== undefined && value.snapshot !== null) {
+    result.snapshot = validateWorkspace(value.snapshot, operation);
+  }
+  return result;
+}
+
+export function assertValidCleanupMissingItemsPayload(
+  value: unknown,
+  operation: string,
+): CleanupMissingItemsPayload {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'cleanup_missing_items payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_CLEANUP_MISSING_KEYS.has(key)) {
+      invalidArgument(
+        operation,
+        `cleanup_missing_items payload contains unsupported field "${key}"`,
+      );
+    }
+  }
+  if (value.item_ids === undefined) {
+    return {};
+  }
+  return {
+    item_ids: assertValidItemIdList(value.item_ids, operation, 'item_ids', invalidArgument),
+  };
+}
+
+export function validateCleanupMissingItemsResult(
+  value: unknown,
+  operation: string,
+): CleanupMissingItemsResult {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'cleanup_missing_items response must be an object');
+  }
+  const removed_ids = assertValidItemIdList(
+    value.removed_ids,
+    operation,
+    'removed_ids',
+    invalidResponse,
+  );
+  if (
+    typeof value.removed_count !== 'number' ||
+    !Number.isInteger(value.removed_count) ||
+    value.removed_count < 0
+  ) {
+    invalidResponse(
+      operation,
+      'cleanup_missing_items response.removed_count must be a non-negative integer',
+    );
+  }
+  const skipped_ids = assertValidItemIdList(
+    value.skipped_ids,
+    operation,
+    'skipped_ids',
+    invalidResponse,
+  );
+  const result: CleanupMissingItemsResult = {
+    removed_ids,
+    removed_count: value.removed_count,
+    skipped_ids,
+  };
+  if (value.snapshot !== undefined && value.snapshot !== null) {
+    result.snapshot = validateWorkspace(value.snapshot, operation);
+  }
+  return result;
 }

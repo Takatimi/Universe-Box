@@ -12,6 +12,12 @@ import {
 } from 'lucide-react'
 import type { DesktopItem, Target, Workspace } from './native/types'
 import { getPlanetVisualType } from './bridgeTheme'
+import {
+  buildItemTooltip,
+  resolveItemDisplayName,
+  resolveItemSingleLineNote,
+  type ItemMetaMap,
+} from './itemMeta'
 import { searchWorkspace, type MatchType, type WorkspaceSearchHit } from './pinyinSearch'
 
 type Props = {
@@ -20,11 +26,13 @@ type Props = {
   onQueryChange?: (next: string) => void
   activeMain: Target | undefined
   workspace: Workspace | undefined
+  itemMetaMap?: ItemMetaMap
   onEditPlanet: () => void
   onSelectTarget: (target: Target) => void
   onLaunchItem: (item: DesktopItem) => void
   onLocateItem: (item: DesktopItem) => void
   onRemoveExternal: (item: DesktopItem) => void
+  onContextMenuItem?: (item: DesktopItem, x: number, y: number) => void
 }
 
 const MATCH_LABEL: Record<MatchType, string> = {
@@ -40,11 +48,13 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
   onQueryChange,
   activeMain,
   workspace,
+  itemMetaMap,
   onEditPlanet,
   onSelectTarget,
   onLaunchItem,
   onLocateItem,
   onRemoveExternal,
+  onContextMenuItem,
 }: Props) {
   const [internalQuery, setInternalQuery] = useState('')
   const query = controlledQuery !== undefined ? controlledQuery : internalQuery
@@ -69,10 +79,10 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
       return { hits: [], elapsedMs: '0.2' }
     }
     const t0 = performance.now()
-    const hits = searchWorkspace(workspace, query, 24)
+    const hits = searchWorkspace(workspace, query, 24, itemMetaMap)
     const elapsedMs = Math.max(0.2, performance.now() - t0).toFixed(1)
     return { hits, elapsedMs }
-  }, [workspace, query])
+  }, [workspace, query, itemMetaMap])
 
   useEffect(() => {
     setActiveIndex(0)
@@ -222,12 +232,33 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
                     : hit.item.kind === 'shortcut'
                       ? ArrowUpRight
                       : File
+                const displayName = resolveItemDisplayName(hit.item, itemMetaMap)
+                const singleLineNote = resolveItemSingleLineNote(hit.item, itemMetaMap)
+                const isAliased = displayName !== hit.item.name
+                const matchLabel =
+                  hit.matchedBy === 'alias'
+                    ? '别名'
+                    : hit.matchedBy === 'note'
+                      ? '备注'
+                      : MATCH_LABEL[hit.matchType]
+                const hitTooltip = buildItemTooltip(
+                  hit.item,
+                  itemMetaMap,
+                  '点击启动，右键打开实用菜单',
+                )
 
                 return (
                   <div
                     key={`i-${hit.item.id}`}
                     className={`search-hit-row${isActive ? ' is-active' : ''}${hit.item.missing ? ' is-missing' : ''}`}
+                    title={hitTooltip}
                     onMouseEnter={() => setActiveIndex(idx)}
+                    onContextMenu={e => {
+                      if (!onContextMenuItem) return
+                      e.preventDefault()
+                      e.stopPropagation()
+                      onContextMenuItem(hit.item, e.clientX, e.clientY)
+                    }}
                   >
                     <button
                       type="button"
@@ -252,10 +283,12 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
                       <span className="search-hit-info">
                         <span className="search-hit-title">
                           {hit.item.pinned && <Pin size={11} className="inline-pin" />}
-                          <span className="truncate">{hit.item.name}</span>
+                          <span className="truncate">{displayName}</span>
                         </span>
-                        <span className="search-hit-loc">
+                        <span className="search-hit-loc truncate">
                           {hit.targetName}
+                          {isAliased ? ` · 原名：${hit.item.name}` : ''}
+                          {singleLineNote ? ` · ${singleLineNote}` : ''}
                           {hit.item.source === 'external' ? ' · 外部快捷方式' : ''}
                           {hit.item.missing
                             ? hit.item.source === 'external'
@@ -264,7 +297,7 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
                             : ''}
                         </span>
                       </span>
-                      <span className="search-match-tag">{MATCH_LABEL[hit.matchType]}</span>
+                      <span className="search-match-tag">{matchLabel}</span>
                       <span className="search-action-pill">
                         {hit.item.missing ? '定位' : '启动'}
                       </span>

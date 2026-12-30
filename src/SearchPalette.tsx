@@ -11,16 +11,24 @@ import {
   X,
 } from 'lucide-react'
 import type { DesktopItem, Target, Workspace } from './native/types'
+import {
+  buildItemTooltip,
+  resolveItemDisplayName,
+  resolveItemSingleLineNote,
+  type ItemMetaMap,
+} from './itemMeta'
 import { searchWorkspace, type MatchType, type WorkspaceSearchHit } from './pinyinSearch'
 
 type Props = {
   open: boolean
   workspace: Workspace | undefined
+  itemMetaMap?: ItemMetaMap
   onClose: () => void
   onSelectTarget: (target: Target) => void
   onLaunchItem: (item: DesktopItem) => void
   onLocateItem: (item: DesktopItem) => void
   onRemoveExternal: (item: DesktopItem) => void
+  onContextMenuItem?: (item: DesktopItem, x: number, y: number) => void
 }
 
 const MATCH_LABEL: Record<MatchType, string> = {
@@ -33,11 +41,13 @@ const MATCH_LABEL: Record<MatchType, string> = {
 export function SearchPalette({
   open,
   workspace,
+  itemMetaMap,
   onClose,
   onSelectTarget,
   onLaunchItem,
   onLocateItem,
   onRemoveExternal,
+  onContextMenuItem,
 }: Props) {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
@@ -53,8 +63,8 @@ export function SearchPalette({
 
   const hits = useMemo<WorkspaceSearchHit[]>(() => {
     if (!open || !workspace) return []
-    return searchWorkspace(workspace, query, 24)
-  }, [open, workspace, query])
+    return searchWorkspace(workspace, query, 24, itemMetaMap)
+  }, [open, workspace, query, itemMetaMap])
 
   useEffect(() => {
     setActiveIndex(0)
@@ -169,12 +179,28 @@ export function SearchPalette({
                   : hit.item.kind === 'shortcut'
                     ? ArrowUpRight
                     : File
+              const displayName = resolveItemDisplayName(hit.item, itemMetaMap)
+              const singleLineNote = resolveItemSingleLineNote(hit.item, itemMetaMap)
+              const isAliased = displayName !== hit.item.name
+              const matchLabel =
+                hit.matchedBy === 'alias'
+                  ? '别名'
+                  : hit.matchedBy === 'note'
+                    ? '备注'
+                    : MATCH_LABEL[hit.matchType]
 
               return (
                 <div
                   key={`i-${hit.item.id}`}
                   className={`palette-row${isActive ? ' active' : ''}${hit.item.missing ? ' is-missing' : ''}`}
+                  title={buildItemTooltip(hit.item, itemMetaMap, '右键打开实用菜单')}
                   onMouseEnter={() => setActiveIndex(idx)}
+                  onContextMenu={e => {
+                    if (!onContextMenuItem) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    onContextMenuItem(hit.item, e.clientX, e.clientY)
+                  }}
                 >
                   <button
                     type="button"
@@ -191,15 +217,17 @@ export function SearchPalette({
                     <span className="palette-text">
                       <strong className="truncate">
                         {hit.item.pinned && <Pin size={12} className="inline-pin" />}
-                        {hit.item.name}
+                        {displayName}
                       </strong>
                       <span className="palette-meta">
                         {hit.targetName}
+                        {isAliased ? ` · 原名：${hit.item.name}` : ''}
+                        {singleLineNote ? ` · ${singleLineNote}` : ''}
                         {hit.item.source === 'external' ? ' · 外部引用' : ''}
                         {hit.item.missing ? ' · 原件已失联' : ''}
                       </span>
                     </span>
-                    <span className="match-tag">{MATCH_LABEL[hit.matchType]}</span>
+                    <span className="match-tag">{matchLabel}</span>
                   </button>
                   <div className="palette-actions">
                     <button

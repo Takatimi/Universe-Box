@@ -9,6 +9,7 @@ import {
   Folder,
   Monitor,
   RefreshCw,
+  Trash2,
   X,
 } from 'lucide-react'
 import type { DesktopItem, Target } from './native/types'
@@ -24,11 +25,19 @@ import {
   resolveItemExtension,
   type StagingFilter,
 } from './dragClassify'
+import {
+  buildItemTooltip,
+  getMissingExternalItems,
+  resolveItemDisplayName,
+  resolveItemSingleLineNote,
+  type ItemMetaMap,
+} from './itemMeta'
 import { computeVirtualWindow } from './virtualList'
 import { getSatellitesForMain } from './workspaceModel'
 
 type Props = {
   items: DesktopItem[]
+  itemMetaMap?: ItemMetaMap
   filter: StagingFilter
   fileExtQuery: string
   fileExtExact: boolean
@@ -39,6 +48,7 @@ type Props = {
   quickAssignTargetId: string | null
   quickAssignLabel: string
   hasData: boolean
+  busyCleanup?: boolean
   onChangeFilter: (filter: StagingFilter) => void
   onChangeFileExt: (query: string, exact: boolean) => void
   onRefresh: () => void
@@ -49,6 +59,8 @@ type Props = {
   onDropToStaging: (transferredId: string | null) => void
   onQuickAssign: (itemId: string, targetId: string) => void
   onLaunchItem: (item: DesktopItem) => void
+  onContextMenuItem?: (item: DesktopItem, x: number, y: number) => void
+  onOpenMissingCleanup?: (items: DesktopItem[]) => void
 }
 
 function stagingSubtitle(item: DesktopItem): string {
@@ -77,6 +89,7 @@ const STAGING_ROW_GAP_PX = 8
 
 export const StagingBay = memo(function StagingBay({
   items,
+  itemMetaMap,
   filter,
   fileExtQuery,
   fileExtExact,
@@ -87,6 +100,7 @@ export const StagingBay = memo(function StagingBay({
   quickAssignTargetId,
   quickAssignLabel,
   hasData,
+  busyCleanup = false,
   onChangeFilter,
   onChangeFileExt,
   onRefresh,
@@ -97,6 +111,8 @@ export const StagingBay = memo(function StagingBay({
   onDropToStaging,
   onQuickAssign,
   onLaunchItem,
+  onContextMenuItem,
+  onOpenMissingCleanup,
 }: Props) {
   const [extMenuOpen, setExtMenuOpen] = useState(false)
   const [extActiveIdx, setExtActiveIdx] = useState(0)
@@ -121,6 +137,7 @@ export const StagingBay = memo(function StagingBay({
   }, [allTargets, mainStars])
 
   const allUnassigned = useMemo(() => filterStagingItems(items, 'all'), [items])
+  const missingExternalItems = useMemo(() => getMissingExternalItems(items), [items])
   const filtered = useMemo(
     () =>
       filterStagingItems(items, filter, filter === 'file' ? fileExtQuery : undefined, {
@@ -323,6 +340,27 @@ export const StagingBay = memo(function StagingBay({
           </span>
         </div>
       </div>
+
+      {/* Compact missing external items cleanup strip */}
+      {missingExternalItems.length > 0 && onOpenMissingCleanup && (
+        <div id="stagingMissingBar" className="staging-missing-bar" role="status">
+          <span className="staging-missing-info truncate">
+            <AlertTriangle size={12} className="shrink-0" aria-hidden="true" />
+            <span className="truncate">失联外部引用 {missingExternalItems.length} 项</span>
+          </span>
+          <button
+            id="btnCleanupMissingItems"
+            type="button"
+            className="staging-cleanup-btn"
+            disabled={busyCleanup}
+            title="批量清理软件内失效外部引用（不会删除电脑文件）"
+            onClick={() => onOpenMissingCleanup(missingExternalItems)}
+          >
+            <Trash2 size={11} aria-hidden="true" />
+            <span>清理无效项 ({missingExternalItems.length})</span>
+          </button>
+        </div>
+      )}
 
       {/* Filter pills: 全部 / 软件 / 文件 / 文件夹 */}
       <div className="staging-filters" role="tablist" aria-label="待整理区四分类筛选">
@@ -528,6 +566,15 @@ export const StagingBay = memo(function StagingBay({
               const isDragging = draggingItemId === item.id
               const isMissing = Boolean(item.missing)
               const pickerExpanded = activePickerItemId === item.id
+              const displayName = resolveItemDisplayName(item, itemMetaMap)
+              const singleLineNote = resolveItemSingleLineNote(item, itemMetaMap)
+              const baseSub = stagingSubtitle(item)
+              const subLine = singleLineNote ? `${baseSub} · ${singleLineNote}` : baseSub
+              const rowTooltip = buildItemTooltip(
+                item,
+                itemMetaMap,
+                '按住左键拖到主星或卫星归类，双击启动，右键打开实用菜单',
+              )
 
               return (
                 <div
@@ -536,8 +583,14 @@ export const StagingBay = memo(function StagingBay({
                   data-staging-item-id={item.id}
                   data-item-category={category}
                   data-dragging={isDragging ? 'true' : 'false'}
-                  title={`${item.name} — 按住左键拖到主星或卫星归类，双击启动`}
+                  title={rowTooltip}
                   className={`staging-item-row${isDragging ? ' is-dragging' : ''}${isMissing ? ' is-missing' : ''}`}
+                  onContextMenu={e => {
+                    if (!onContextMenuItem) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    onContextMenuItem(item, e.clientX, e.clientY)
+                  }}
                   onDragStart={e => {
                     const sourceEl = e.target as HTMLElement | null
                     if (sourceEl?.closest('.staging-item-controls')) {
@@ -577,8 +630,8 @@ export const StagingBay = memo(function StagingBay({
                       )}
                     </div>
                     <div className="staging-item-text">
-                      <div className="staging-item-name truncate">{item.name}</div>
-                      <div className="staging-item-sub truncate">{stagingSubtitle(item)}</div>
+                      <div className="staging-item-name truncate">{displayName}</div>
+                      <div className="staging-item-sub truncate">{subLine}</div>
                     </div>
                   </div>
 

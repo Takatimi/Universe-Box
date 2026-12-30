@@ -1,4 +1,4 @@
-import type { DesktopItem, Target, Workspace } from './native/types'
+import type { DesktopItem, ItemMetaEntry, Target, Workspace } from './native/types'
 
 /**
  * Standard Mandarin pinyin syllable boundary anchors sorted in zh-Hans-CN
@@ -128,7 +128,7 @@ const CHAR_PINYIN_OVERRIDES: Record<string, readonly string[]> = {
   箱: ['xiang'], 截: ['jie'], 压: ['ya'], 缩: ['suo'], 包: ['bao'],
   下: ['xia'], 载: ['zai'], 临: ['lin'], 时: ['shi'], 测: ['ce'],
   试: ['shi'], 代: ['dai'], 码: ['ma'], 终: ['zhong'], 控: ['kong'],
-  制: ['zhi'], 台: ['tai'], 统: ['tong'],
+  制: ['zhi'], 台: ['tai'], 统: ['tong'], 复: ['fu'],
 }
 
 let zhCollator: Intl.Collator | null = null
@@ -325,14 +325,24 @@ export function matchesPinyinQuery(
   return matchPinyinIndex(buildPinyinIndex(text, extraPinyinKeys), query) !== null
 }
 
+export type ItemSearchMatchField = 'name' | 'alias' | 'note'
+
 export type WorkspaceSearchHit =
   | { kind: 'target'; target: Target; score: number; matchType: MatchType }
-  | { kind: 'item'; item: DesktopItem; targetName: string; score: number; matchType: MatchType }
+  | {
+      kind: 'item'
+      item: DesktopItem
+      targetName: string
+      score: number
+      matchType: MatchType
+      matchedBy?: ItemSearchMatchField
+    }
 
 export function searchWorkspace(
   workspace: Workspace,
   query: string,
   limit = 24,
+  itemMetaMap?: Readonly<Record<string, ItemMetaEntry>>,
 ): WorkspaceSearchHit[] {
   const q = query.trim()
   if (!q) return []
@@ -353,14 +363,47 @@ export function searchWorkspace(
   }
 
   for (const item of workspace.items) {
-    const match = matchPinyinIndex(buildPinyinIndex(item.name, item.pinyinKeys), q)
-    if (match) {
+    const meta = itemMetaMap?.[item.id]
+    const aliasText = typeof meta?.alias === 'string' ? meta.alias.trim() : ''
+    const noteText = typeof meta?.note === 'string' ? meta.note.trim() : ''
+
+    let bestScore = -Infinity
+    let bestMatchType: MatchType | null = null
+    let bestField: ItemSearchMatchField = 'name'
+
+    const nameMatch = matchPinyinIndex(buildPinyinIndex(item.name, item.pinyinKeys), q)
+    if (nameMatch && nameMatch.score > bestScore) {
+      bestScore = nameMatch.score
+      bestMatchType = nameMatch.matchType
+      bestField = 'name'
+    }
+
+    if (aliasText) {
+      const aliasMatch = matchPinyinIndex(buildPinyinIndex(aliasText), q)
+      if (aliasMatch && aliasMatch.score + 2 > bestScore) {
+        bestScore = aliasMatch.score + 2
+        bestMatchType = aliasMatch.matchType
+        bestField = 'alias'
+      }
+    }
+
+    if (noteText) {
+      const noteMatch = matchPinyinIndex(buildPinyinIndex(noteText), q)
+      if (noteMatch && noteMatch.score - 8 > bestScore) {
+        bestScore = noteMatch.score - 8
+        bestMatchType = noteMatch.matchType
+        bestField = 'note'
+      }
+    }
+
+    if (bestMatchType !== null) {
       hits.push({
         kind: 'item',
         item,
         targetName: item.targetId ? (targetNameById.get(item.targetId) ?? '待整理') : '待整理',
-        score: match.score + (item.pinned ? 3 : 0) - (item.missing ? 15 : 0),
-        matchType: match.matchType,
+        score: bestScore + (item.pinned ? 3 : 0) - (item.missing ? 15 : 0),
+        matchType: bestMatchType,
+        matchedBy: bestField,
       })
     }
   }
@@ -368,8 +411,14 @@ export function searchWorkspace(
   hits.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score
     if (a.kind !== b.kind) return a.kind === 'target' ? -1 : 1
-    const nameA = a.kind === 'target' ? a.target.name : a.item.name
-    const nameB = b.kind === 'target' ? b.target.name : b.item.name
+    const nameA =
+      a.kind === 'target'
+        ? a.target.name
+        : itemMetaMap?.[a.item.id]?.alias?.trim() || a.item.name
+    const nameB =
+      b.kind === 'target'
+        ? b.target.name
+        : itemMetaMap?.[b.item.id]?.alias?.trim() || b.item.name
     return nameA.localeCompare(nameB, 'zh-Hans-CN')
   })
 

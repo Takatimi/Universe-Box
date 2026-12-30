@@ -18,6 +18,13 @@ import {
 import type { DesktopItem, Target } from './native/types'
 import { decodeSatelliteTheme, getPlanetVisualType, getSatPalette } from './bridgeTheme'
 import { INTERNAL_DRAG_MIME, resolveItemCategory } from './dragClassify'
+import {
+  buildItemTooltip,
+  getMissingExternalItems,
+  resolveItemDisplayName,
+  resolveItemSingleLineNote,
+  type ItemMetaMap,
+} from './itemMeta'
 import type { TargetLaunchPlan } from './launchProfiles'
 import type { OpenDrawerTarget } from './OrbitStage'
 import { computeVirtualWindow } from './virtualList'
@@ -29,6 +36,7 @@ type Props = {
   allTargets: Target[]
   mainStars: Target[]
   items: DesktopItem[]
+  itemMetaMap?: ItemMetaMap
   draggingItemId: string | null
   canPin: boolean
   canUpdateTarget: boolean
@@ -40,6 +48,8 @@ type Props = {
   isAnyLaunching: boolean
   onClose: () => void
   onLaunchItem: (item: DesktopItem) => void
+  onContextMenuItem?: (item: DesktopItem, x: number, y: number) => void
+  onOpenMissingCleanup?: (items: DesktopItem[]) => void
   onLaunchGroup: (target: Target) => void
   onOpenLaunchConfig: (targetId: string) => void
   onTogglePinItem: (item: DesktopItem) => void
@@ -75,6 +85,7 @@ export const OrbitDrawer = memo(function OrbitDrawer({
   allTargets,
   mainStars,
   items,
+  itemMetaMap,
   draggingItemId,
   canPin,
   canUpdateTarget,
@@ -86,6 +97,8 @@ export const OrbitDrawer = memo(function OrbitDrawer({
   isAnyLaunching,
   onClose,
   onLaunchItem,
+  onContextMenuItem,
+  onOpenMissingCleanup,
   onLaunchGroup,
   onOpenLaunchConfig,
   onTogglePinItem,
@@ -132,6 +145,7 @@ export const OrbitDrawer = memo(function OrbitDrawer({
 
   const hasItems = items.length > 0
   const isVirtualized = items.length > DRAWER_VIRTUAL_THRESHOLD
+  const drawerMissingExternalItems = useMemo(() => getMissingExternalItems(items), [items])
 
   useEffect(() => {
     const el = gridRef.current
@@ -285,6 +299,17 @@ export const OrbitDrawer = memo(function OrbitDrawer({
         </div>
 
         <div className="drawer-header-actions">
+          {drawerMissingExternalItems.length > 0 && onOpenMissingCleanup && (
+            <button
+              type="button"
+              className="drawer-action-btn missing-cleanup-pill"
+              title={`清理本星 ${drawerMissingExternalItems.length} 项失效外部引用（不删除电脑文件）`}
+              onClick={() => onOpenMissingCleanup(drawerMissingExternalItems)}
+            >
+              <Trash2 size={13} />
+              <span>清理无效项 ({drawerMissingExternalItems.length})</span>
+            </button>
+          )}
           <button
             id="btnDrawerLaunchGroup"
             type="button"
@@ -409,6 +434,15 @@ export const OrbitDrawer = memo(function OrbitDrawer({
               const isMissing = Boolean(item.missing)
               const isDragging = draggingItemId === item.id
               const moveExpanded = activeMoveItemId === item.id
+              const displayName = resolveItemDisplayName(item, itemMetaMap)
+              const singleLineNote = resolveItemSingleLineNote(item, itemMetaMap)
+              const baseMeta = itemSubtitle(item)
+              const metaLine = singleLineNote ? `${baseMeta} · ${singleLineNote}` : baseMeta
+              const cardTooltip = buildItemTooltip(
+                item,
+                itemMetaMap,
+                '点击启动，按住左键拖到其他星球/卫星，右键打开实用菜单',
+              )
 
               return (
                 <div
@@ -416,8 +450,14 @@ export const OrbitDrawer = memo(function OrbitDrawer({
                   draggable={true}
                   data-drawer-item-id={item.id}
                   data-dragging={isDragging ? 'true' : 'false'}
-                  title={`${item.name} — 点击启动，或按住左键拖到其他星球/卫星`}
+                  title={cardTooltip}
                   className={`drawer-item-card${isMissing ? ' is-missing' : ''}${isDragging ? ' is-dragging' : ''}`}
+                  onContextMenu={e => {
+                    if (!onContextMenuItem) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    onContextMenuItem(item, e.clientX, e.clientY)
+                  }}
                   onClick={() => {
                     if (
                       draggingCardRef.current ||
@@ -474,12 +514,12 @@ export const OrbitDrawer = memo(function OrbitDrawer({
 
                   <div className="drawer-item-body">
                     <div className="drawer-item-name truncate">
-                      {item.name}
+                      {displayName}
                     </div>
                     <div
                       className={`drawer-item-meta truncate${item.source === 'external' ? ' is-external' : ''}${isMissing ? ' is-missing' : ''}`}
                     >
-                      {itemSubtitle(item)}
+                      {metaLine}
                     </div>
                   </div>
 

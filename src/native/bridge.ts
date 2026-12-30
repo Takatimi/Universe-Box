@@ -27,7 +27,14 @@ function getReadyApi(
     typeof api.hide_to_tray === 'function' ||
     typeof api.get_launch_profiles === 'function' ||
     typeof api.set_launch_profile === 'function' ||
-    typeof api.launch_target_group === 'function'
+    typeof api.launch_target_group === 'function' ||
+    typeof api.get_item_meta === 'function' ||
+    typeof api.set_item_meta === 'function' ||
+    typeof api.reveal_item_in_explorer === 'function' ||
+    typeof api.open_item_as_admin === 'function' ||
+    typeof api.copy_item_path === 'function' ||
+    typeof api.relocate_missing_item === 'function' ||
+    typeof api.cleanup_missing_items === 'function'
   ) {
     return api;
   }
