@@ -1209,6 +1209,8 @@ input {
   bottom: 84px;
   transform: translateX(-50%);
   width: min(640px, calc(100% - 36px));
+  max-width: calc(100% - 20px);
+  box-sizing: border-box;
   border-radius: 18px;
   background: var(--ub-drawer-bg);
   backdrop-filter: blur(12px);
@@ -1243,11 +1245,24 @@ input {
 
 .drawer-header {
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.drawer-title-row {
+  display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 12px;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  box-sizing: border-box;
 }
 
 .drawer-title-group {
@@ -1255,7 +1270,8 @@ input {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  flex: 1 1 180px;
+  flex: 1 1 auto;
+  overflow: hidden;
 }
 
 .drawer-dot {
@@ -1270,7 +1286,8 @@ input {
   font-size: 13.5px;
   font-weight: 600;
   color: #ffffff;
-  flex-shrink: 0;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .drawer-sub {
@@ -1279,14 +1296,47 @@ input {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1 2 auto;
 }
 
 .drawer-header-actions {
   display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.drawer-action-row {
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.drawer-action-row.is-row-1 {
+  justify-content: space-between;
+}
+
+.drawer-action-row.is-row-2 {
+  justify-content: flex-start;
+}
+
+.drawer-action-row-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .drawer-action-btn {
@@ -1382,6 +1432,8 @@ input {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .drawer-close-btn:hover {
@@ -1442,6 +1494,19 @@ input {
 .drawer-item-card.is-missing {
   opacity: 0.72;
   border-color: rgba(251, 191, 36, 0.3);
+}
+
+.drawer-item-card.is-selected {
+  background: rgba(var(--ub-accent-rgb), 0.16);
+  border-color: rgba(var(--ub-accent-rgb), 0.74);
+  box-shadow: inset 0 0 0 1px rgba(var(--ub-accent-rgb), 0.42);
+}
+
+.drawer-item-icon-wrap {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
 }
 
 .drawer-item-icon {
@@ -2046,6 +2111,12 @@ input {
 
 .staging-item-row.is-missing {
   opacity: 0.74;
+}
+
+.staging-item-row.is-selected {
+  background: rgba(var(--ub-accent-rgb), 0.16);
+  border-color: rgba(var(--ub-accent-rgb), 0.74);
+  box-shadow: inset 0 0 0 1px rgba(var(--ub-accent-rgb), 0.42);
 }
 
 .staging-item-main {
@@ -3904,7 +3975,11 @@ input {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   flex-shrink: 0;
   background: rgba(7, 12, 26, 0.36);
 }
@@ -4012,6 +4087,343 @@ input {
   margin: 0;
 }
 
+/* Feature 5: Multi-Select Checkbox, Compact Batch Action Bar, Rail Satellites & Batch Drag Visuals */
+.staging-sort-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.batch-mode-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 7px;
+  border-radius: 9999px;
+  border: 1px solid rgba(71, 85, 105, 0.6);
+  background: rgba(15, 23, 42, 0.72);
+  color: #94a3b8;
+  font-size: 10px;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.batch-mode-toggle-btn:hover {
+  color: #e2e8f0;
+  border-color: rgba(var(--ub-accent-rgb), 0.48);
+}
+
+.batch-mode-toggle-btn.is-active,
+.drawer-action-btn.batch-drawer-toggle.is-active {
+  color: #e0f2fe;
+  background: rgba(var(--ub-accent-rgb), 0.24);
+  border-color: rgba(var(--ub-accent-rgb), 0.62);
+}
+
+/* Compact 16x16 checkbox strictly shorter than 32px icon (and 26px <=520px icon) -> 0px virtual row drift */
+.item-select-checkbox {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  min-height: 16px;
+  padding: 0;
+  margin: 0;
+  border-radius: 5px;
+  border: 1px solid rgba(100, 116, 139, 0.58);
+  background: rgba(15, 23, 42, 0.85);
+  color: #020617;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  pointer-events: auto;
+  -webkit-user-drag: none;
+  opacity: 0.44;
+  transition: opacity 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.staging-item-row:hover .item-select-checkbox,
+.staging-item-row.is-selected .item-select-checkbox,
+.staging-item-row.is-select-mode .item-select-checkbox,
+.item-select-checkbox:focus-visible {
+  opacity: 1;
+}
+
+.item-select-checkbox.is-drawer-overlay {
+  position: absolute;
+  top: -4px;
+  left: -4px;
+  z-index: 2;
+  opacity: 0;
+  box-shadow: 0 1px 4px rgba(2, 6, 23, 0.65);
+}
+
+.drawer-item-card:hover .item-select-checkbox.is-drawer-overlay,
+.drawer-item-card.is-selected .item-select-checkbox.is-drawer-overlay,
+.drawer-item-card.is-select-mode .item-select-checkbox.is-drawer-overlay,
+.item-select-checkbox.is-drawer-overlay:focus-visible {
+  opacity: 1;
+}
+
+.item-select-checkbox:hover {
+  border-color: rgba(var(--ub-accent-rgb), 0.82);
+}
+
+.item-select-checkbox.is-checked {
+  opacity: 1;
+  background: var(--ub-accent);
+  border-color: var(--ub-accent);
+  color: #020617;
+}
+
+/* Compact Batch Action Bar (appears only when selectedCount > 0) */
+.batch-action-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  background: linear-gradient(
+    90deg,
+    rgba(var(--ub-accent-rgb), 0.16) 0%,
+    rgba(15, 23, 42, 0.86) 100%
+  );
+  border-bottom: 1px solid rgba(var(--ub-accent-rgb), 0.34);
+}
+
+.batch-action-bar.is-staging {
+  flex-direction: column;
+  align-items: stretch;
+  padding: 7px 10px;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.batch-action-bar.is-drawer {
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(var(--ub-accent-rgb), 0.36);
+}
+
+.batch-bar-top,
+.batch-bar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.batch-selected-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: #e0f2fe;
+  padding: 2px 7px;
+  border-radius: 9999px;
+  background: rgba(var(--ub-accent-rgb), 0.22);
+  border: 1px solid rgba(var(--ub-accent-rgb), 0.44);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.batch-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(71, 85, 105, 0.68);
+  background: rgba(15, 23, 42, 0.82);
+  color: #cbd5e1;
+  font-size: 10.5px;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.batch-bar-btn:hover:not(:disabled) {
+  color: #ffffff;
+  border-color: rgba(var(--ub-accent-rgb), 0.56);
+  background: rgba(30, 41, 59, 0.94);
+}
+
+.batch-bar-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.batch-bar-btn.is-warn:hover:not(:disabled) {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.52);
+  background: rgba(180, 83, 9, 0.24);
+}
+
+.batch-bar-btn.is-ghost {
+  background: transparent;
+  border-color: rgba(71, 85, 105, 0.42);
+  color: #94a3b8;
+}
+
+.batch-assign-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(var(--ub-accent-rgb), 0.52);
+  background: rgba(var(--ub-accent-rgb), 0.2);
+  color: #e0f2fe;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.batch-assign-picker:hover:not(.is-disabled) {
+  background: rgba(var(--ub-accent-rgb), 0.32);
+  border-color: rgba(var(--ub-accent-rgb), 0.78);
+  color: #ffffff;
+}
+
+.batch-assign-picker.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.batch-assign-picker select {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+}
+
+/* Left nav-rail satellite drop targets */
+.rail-planet-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rail-sat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 14px;
+  margin-bottom: 2px;
+}
+
+.rail-sat-item {
+  padding: 6px 10px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.rail-sat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+}
+
+.rail-drop-batch-pill {
+  font-size: 10px;
+  font-weight: 600;
+  color: #020617;
+  background: #5eead4;
+  border-radius: 9999px;
+  padding: 1px 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Batch drag visual badge (native ghost + floating indicator + satellite drop badge) */
+.batch-drag-ghost {
+  position: fixed;
+  top: -120px;
+  left: -120px;
+  z-index: 9999;
+  padding: 6px 12px;
+  border-radius: 9999px;
+  background: rgba(15, 23, 42, 0.96);
+  border: 1px solid rgba(45, 212, 191, 0.85);
+  color: #f0fdfa;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 10px 26px rgba(2, 6, 23, 0.72);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.batch-drag-indicator {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 42;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 28px);
+  padding: 6px 12px;
+  border-radius: 9999px;
+  background: rgba(8, 15, 32, 0.92);
+  border: 1px solid rgba(45, 212, 191, 0.62);
+  box-shadow: 0 12px 30px rgba(2, 6, 23, 0.72);
+  pointer-events: none;
+}
+
+.batch-drag-badge {
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: rgba(45, 212, 191, 0.22);
+  border: 1px solid rgba(94, 234, 212, 0.65);
+  color: #ccfbf1;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.batch-drag-hint {
+  font-size: 11px;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sat-batch-drop-badge {
+  position: absolute;
+  top: -22px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 7px;
+  border-radius: 9999px;
+  background: rgba(8, 15, 32, 0.94);
+  border: 1px solid rgba(94, 234, 212, 0.78);
+  color: #ccfbf1;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 4;
+}
+
 @keyframes swirlSpin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
@@ -4050,7 +4462,9 @@ input {
   .rail-label,
   .backend-copy,
   .rail-section-title,
-  .rail-count {
+  .rail-count,
+  .rail-sat-list,
+  .rail-drop-batch-pill {
     display: none;
   }
 
@@ -4314,6 +4728,12 @@ input {
     gap: 4px;
     overflow-x: auto;
     overflow-y: hidden;
+  }
+
+  .rail-planet-group {
+    flex-direction: row;
+    gap: 0;
+    flex-shrink: 0;
   }
 
   .rail-aux-group {

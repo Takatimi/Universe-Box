@@ -6,6 +6,7 @@ export type DragSourceMode = 'none' | 'internal' | 'external'
 export type DragClassifyState = {
   dragMode: DragSourceMode
   draggingItemId: string | null
+  draggingItemIds: string[]
   externalDragActive: boolean
   externalFileCount: number
   dragOverTargetId: string | null
@@ -15,6 +16,7 @@ export type DragClassifyState = {
 export const INITIAL_DRAG_STATE: DragClassifyState = {
   dragMode: 'none',
   draggingItemId: null,
+  draggingItemIds: [],
   externalDragActive: false,
   externalFileCount: 0,
   dragOverTargetId: null,
@@ -25,12 +27,27 @@ export function isAnyDragActive(state: DragClassifyState): boolean {
   return state.draggingItemId !== null || state.externalDragActive
 }
 
-export function startDragItem(itemId: string): DragClassifyState {
+export function startDragItem(itemId: string, batchItemIds?: readonly string[]): DragClassifyState {
   const cleaned = itemId.trim()
   if (!cleaned) return INITIAL_DRAG_STATE
+  const ids: string[] = []
+  const seen = new Set<string>()
+  if (batchItemIds && batchItemIds.length > 0) {
+    for (const raw of batchItemIds) {
+      const id = typeof raw === 'string' ? raw.trim() : ''
+      if (id && !seen.has(id)) {
+        seen.add(id)
+        ids.push(id)
+      }
+    }
+  }
+  if (!seen.has(cleaned)) {
+    ids.unshift(cleaned)
+  }
   return {
     dragMode: 'internal',
     draggingItemId: cleaned,
+    draggingItemIds: ids,
     externalDragActive: false,
     externalFileCount: 0,
     dragOverTargetId: null,
@@ -42,6 +59,7 @@ export function startExternalDrag(fileCount = 0): DragClassifyState {
   return {
     dragMode: 'external',
     draggingItemId: null,
+    draggingItemIds: [],
     externalDragActive: true,
     externalFileCount: Math.max(0, Math.floor(fileCount)),
     dragOverTargetId: null,

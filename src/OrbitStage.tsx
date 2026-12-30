@@ -23,6 +23,10 @@ import {
   resolveSatelliteOrbitSpec,
 } from './bridgeTheme'
 import {
+  decodeBatchDragPayload,
+  INTERNAL_DRAG_BATCH_MIME,
+} from './batchSelection'
+import {
   INTERNAL_DRAG_MIME,
   isExternalFileTransfer,
   isInternalItemTransfer,
@@ -49,6 +53,7 @@ type Props = {
   motionActive: boolean
   appearance?: AppearanceSettings
   draggingItemId: string | null
+  draggingBatchCount?: number
   externalDragActive: boolean
   dragOverTargetId: string | null
   shockwaveTick: number
@@ -58,7 +63,12 @@ type Props = {
   onContextMenuTarget?: (target: Target, x: number, y: number) => void
   onDragEnterTarget: (targetId: string, kind: 'main' | 'satellite', isExternal?: boolean) => void
   onDragLeaveTarget: (targetId: string) => void
-  onDropOnTarget: (targetId: string, kind: 'main' | 'satellite', transferredId: string | null) => void
+  onDropOnTarget: (
+    targetId: string,
+    kind: 'main' | 'satellite',
+    transferredId: string | null,
+    transferredBatchIds?: readonly string[],
+  ) => void
   onExternalDropOnTarget: (targetId: string, kind: 'main' | 'satellite', files: File[]) => void
 }
 
@@ -115,6 +125,12 @@ function readDraggedItemId(e: DragEvent): string | null {
   return null
 }
 
+function readDraggedBatchIds(e: DragEvent): string[] | undefined {
+  const raw = e.dataTransfer?.getData(INTERNAL_DRAG_BATCH_MIME)
+  const ids = decodeBatchDragPayload(raw)
+  return ids.length > 0 ? ids : undefined
+}
+
 function canAcceptDrag(
   e: DragEvent,
   draggingItemId: string | null,
@@ -138,6 +154,7 @@ export const OrbitStage = memo(function OrbitStage({
   motionActive,
   appearance = DEFAULT_APPEARANCE,
   draggingItemId,
+  draggingBatchCount = 0,
   externalDragActive,
   dragOverTargetId,
   shockwaveTick,
@@ -770,7 +787,7 @@ export const OrbitStage = memo(function OrbitStage({
             onExternalDropOnTarget(mainId, 'main', Array.from(e.dataTransfer?.files ?? []))
             return
           }
-          onDropOnTarget(mainId, 'main', readDraggedItemId(e))
+          onDropOnTarget(mainId, 'main', readDraggedItemId(e), readDraggedBatchIds(e))
         }}
       >
         <div
@@ -803,7 +820,9 @@ export const OrbitStage = memo(function OrbitStage({
               {isMainDropActive
                 ? externalDragActive
                   ? '松手创建快捷引用'
-                  : '松手归入主星'
+                  : draggingBatchCount > 1
+                    ? `移动 ${draggingBatchCount} 项`
+                    : '松手归入主星'
                 : '项文件'}
             </span>
           </div>
@@ -953,7 +972,7 @@ export const OrbitStage = memo(function OrbitStage({
                   onExternalDropOnTarget(satId, 'satellite', Array.from(e.dataTransfer?.files ?? []))
                   return
                 }
-                onDropOnTarget(satId, 'satellite', readDraggedItemId(e))
+                onDropOnTarget(satId, 'satellite', readDraggedItemId(e), readDraggedBatchIds(e))
               }}
             >
               {isDropActive && (
@@ -962,6 +981,11 @@ export const OrbitStage = memo(function OrbitStage({
                   style={{ borderColor: spec.palette.hex, boxShadow: `0 0 18px ${spec.palette.ring}` }}
                   aria-hidden="true"
                 />
+              )}
+              {isDropActive && !externalDragActive && draggingBatchCount > 1 && (
+                <span className="sat-batch-drop-badge" aria-hidden="true">
+                  移动 {draggingBatchCount} 项
+                </span>
               )}
               <StarEmblem
                 satType={spec.satType}

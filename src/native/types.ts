@@ -288,9 +288,23 @@ export type ClearUsageStatsPayload = {
   item_id?: string;
 };
 
+export type AssignItemsBatchPayload = {
+  item_ids: string[];
+  target_id: string | null;
+};
+
+export type AssignItemsBatchResult = {
+  target_id: string | null;
+  updated_ids: string[];
+  updated_count: number;
+  skipped_ids: string[];
+  snapshot: Workspace;
+};
+
 export type PyWebviewApi = {
   get_workspace: () => Promise<unknown> | unknown;
   assign_item: (itemId: string, targetId: string | null) => Promise<unknown> | unknown;
+  assign_items_batch: (payload: AssignItemsBatchPayload) => Promise<unknown> | unknown;
   launch_item: (itemId: string) => Promise<unknown> | unknown;
   create_target: (
     name: string,
@@ -339,6 +353,7 @@ export type PyWebviewNamespace = {
 export const NATIVE_COMMANDS = {
   GET_WORKSPACE: 'get_workspace',
   ASSIGN_ITEM: 'assign_item',
+  ASSIGN_ITEMS_BATCH: 'assign_items_batch',
   LAUNCH_ITEM: 'launch_item',
   CREATE_TARGET: 'create_target',
   UPDATE_TARGET: 'update_target',

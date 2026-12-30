@@ -3,6 +3,8 @@ import { NativeAdapterError, normalizeNativeError } from './errors';
 import {
   NATIVE_COMMANDS,
   type AppearanceSettings,
+  type AssignItemsBatchPayload,
+  type AssignItemsBatchResult,
   type CleanupMissingItemsPayload,
   type CleanupMissingItemsResult,
   type ClearUsageStatsPayload,
@@ -34,6 +36,7 @@ import {
 } from './types';
 import {
   assertValidAppearance,
+  assertValidAssignItemsBatchPayload,
   assertValidAutostartEnabled,
   assertValidCleanupMissingItemsPayload,
   assertValidClearUsageStatsPayload,
@@ -54,6 +57,7 @@ import {
   assertValidTargetPatch,
   assertValidTargetRole,
   unwrapEnvelope,
+  validateAssignItemsBatchResult,
   validateCleanupMissingItemsResult,
   validateCopyItemPathResult,
   validateHideToTrayResult,
@@ -112,6 +116,16 @@ export async function assignItem(
 
   const data = await invokePyWebviewMethod(command, itemId, targetId);
   return validateWorkspace(data, command);
+}
+
+export async function assignItemsBatch(
+  payload: AssignItemsBatchPayload,
+): Promise<AssignItemsBatchResult> {
+  const command = NATIVE_COMMANDS.ASSIGN_ITEMS_BATCH;
+  const sanitized = assertValidAssignItemsBatchPayload(payload, command);
+
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateAssignItemsBatchResult(data, command);
 }
 
 export async function launchItem(itemId: string): Promise<void> {

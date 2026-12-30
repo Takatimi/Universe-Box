@@ -1,6 +1,8 @@
 ﻿import type {
   AppearanceSettings,
   AppearanceTheme,
+  AssignItemsBatchPayload,
+  AssignItemsBatchResult,
   AutostartStatus,
   CleanupMissingItemsPayload,
   CleanupMissingItemsResult,
@@ -462,6 +464,67 @@ export async function assignItem(itemId: string, targetId: string | null): Promi
   }
   items = items.map(item => (item.id === itemId ? { ...item, targetId } : item))
   return cloneWorkspace()
+}
+
+export async function assignItemsBatch(
+  payload: AssignItemsBatchPayload,
+): Promise<AssignItemsBatchResult> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw makeError('INVALID_ARGUMENT', '批量归类参数无效')
+  }
+  if (!Array.isArray(payload.item_ids) || payload.item_ids.length === 0) {
+    throw makeError('INVALID_ARGUMENT', '请至少选择一个条目')
+  }
+  if (
+    payload.target_id !== null &&
+    (typeof payload.target_id !== 'string' || payload.target_id.trim().length === 0)
+  ) {
+    throw makeError('INVALID_ARGUMENT', '目标星球参数无效')
+  }
+  const targetId = payload.target_id === null ? null : payload.target_id.trim()
+  if (targetId !== null && !targets.some(t => t.id === targetId)) {
+    throw makeError('TARGET_NOT_FOUND', '目标星球不存在')
+  }
+
+  const seen = new Set<string>()
+  const uniqueIds: string[] = []
+  for (const raw of payload.item_ids) {
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+      throw makeError('INVALID_ARGUMENT', '条目 ID 不能为空')
+    }
+    const id = raw.trim()
+    if (!seen.has(id)) {
+      seen.add(id)
+      uniqueIds.push(id)
+    }
+  }
+
+  const byId = new Map(items.map(item => [item.id, item]))
+  const updatedIds: string[] = []
+  const skippedIds: string[] = []
+  const updateSet = new Set<string>()
+
+  for (const id of uniqueIds) {
+    const found = byId.get(id)
+    if (!found || found.targetId === targetId) {
+      skippedIds.push(id)
+      continue
+    }
+    updatedIds.push(id)
+    updateSet.add(id)
+  }
+
+  if (updateSet.size > 0) {
+    items = items.map(item => (updateSet.has(item.id) ? { ...item, targetId } : item))
+  }
+
+  return {
+    target_id: targetId,
+    updated_ids: updatedIds,
+    updated_count: updatedIds.length,
+    skipped_ids: skippedIds,
+    snapshot: cloneWorkspace(),
+  }
 }
 
 export async function launchItem(itemId: string): Promise<void> {

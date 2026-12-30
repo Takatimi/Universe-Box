@@ -2,8 +2,11 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowUpRight,
+  Check,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
+  CornerUpLeft,
   Eraser,
   File,
   Filter,
@@ -14,6 +17,17 @@ import {
   X,
 } from 'lucide-react'
 import type { DesktopItem, Target, UsageSortMode } from './native/types'
+import {
+  canBatchUnassign,
+  decodeBatchDragPayload,
+  EMPTY_BATCH_SELECTION,
+  encodeBatchDragPayload,
+  getScopedSelectedIds,
+  INTERNAL_DRAG_BATCH_MIME,
+  resolveDragItemIds,
+  type BatchSelectionState,
+  type SelectionClickModifiers,
+} from './batchSelection'
 import {
   ALL_FILE_EXTENSIONS,
   collectFileExtensionOptions,
@@ -56,7 +70,11 @@ type Props = {
   fileExtQuery: string
   fileExtExact: boolean
   draggingItemId: string | null
+  draggingItemIds?: readonly string[]
   isStagingDropActive: boolean
+  batchSelection?: BatchSelectionState
+  multiSelectMode?: boolean
+  busyBatchAssign?: boolean
   allTargets: Target[]
   mainStars: Target[]
   quickAssignTargetId: string | null
@@ -68,11 +86,21 @@ type Props = {
   onChangeSortMode?: (mode: UsageSortMode) => void
   onRequestClearUsage?: () => void
   onRefresh: () => void
-  onDragStartItem: (itemId: string) => void
+  onToggleMultiSelectMode?: () => void
+  onItemSelectionClick?: (
+    itemId: string,
+    orderedVisibleIds: readonly string[],
+    modifiers: SelectionClickModifiers,
+  ) => void
+  onSelectAllVisible?: (orderedVisibleIds: readonly string[]) => void
+  onClearSelection?: () => void
+  onReconcileSelection?: (orderedVisibleIds: readonly string[]) => void
+  onBatchAssign?: (itemIds: readonly string[], targetId: string | null) => void
+  onDragStartItem: (itemId: string, batchItemIds?: readonly string[]) => void
   onDragEndItem: () => void
   onDragEnterStaging: () => void
   onDragLeaveStaging: () => void
-  onDropToStaging: (transferredId: string | null) => void
+  onDropToStaging: (transferredId: string | null, transferredBatchIds?: readonly string[]) => void
   onQuickAssign: (itemId: string, targetId: string) => void
   onLaunchItem: (item: DesktopItem) => void
   onContextMenuItem?: (item: DesktopItem, x: number, y: number) => void
@@ -103,6 +131,14 @@ const STAGING_VIRTUAL_THRESHOLD = 80
 const STAGING_ROW_HEIGHT_PX = 64
 const STAGING_ROW_GAP_PX = 8
 
+function createBatchDragGhost(count: number): HTMLElement {
+  const ghost = document.createElement('div')
+  ghost.className = 'batch-drag-ghost'
+  ghost.textContent = `移动 ${count} 项`
+  document.body.appendChild(ghost)
+  return ghost
+}
+
 export const StagingBay = memo(function StagingBay({
   items,
   itemMetaMap,
@@ -114,7 +150,11 @@ export const StagingBay = memo(function StagingBay({
   fileExtQuery,
   fileExtExact,
   draggingItemId,
+  draggingItemIds,
   isStagingDropActive,
+  batchSelection = EMPTY_BATCH_SELECTION,
+  multiSelectMode = false,
+  busyBatchAssign = false,
   allTargets,
   mainStars,
   quickAssignTargetId,
@@ -126,6 +166,12 @@ export const StagingBay = memo(function StagingBay({
   onChangeSortMode,
   onRequestClearUsage,
   onRefresh,
+  onToggleMultiSelectMode,
+  onItemSelectionClick,
+  onSelectAllVisible,
+  onClearSelection,
+  onReconcileSelection,
+  onBatchAssign,
   onDragStartItem,
   onDragEndItem,
   onDragEnterStaging,
@@ -171,6 +217,27 @@ export const StagingBay = memo(function StagingBay({
     () => sortItemsByUsage(filteredBase, sortMode, usageStatsMap),
     [filteredBase, sortMode, usageStatsMap],
   )
+  const filteredIds = useMemo(() => filtered.map(item => item.id), [filtered])
+  const selectedIds = useMemo(
+    () => getScopedSelectedIds(batchSelection, 'staging'),
+    [batchSelection],
+  )
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  const draggingIdSet = useMemo(() => {
+    if (draggingItemIds && draggingItemIds.length > 0) return new Set(draggingItemIds)
+    return draggingItemId ? new Set([draggingItemId]) : new Set<string>()
+  }, [draggingItemIds, draggingItemId])
+  const batchDraggingCount = draggingItemIds && draggingItemIds.length > 1 ? draggingItemIds.length : 0
+  const allVisibleSelected = filteredIds.length > 0 && selectedIds.length === filteredIds.length
+  const canUnassignSelected = useMemo(
+    () => canBatchUnassign(selectedIds, items, 'staging'),
+    [selectedIds, items],
+  )
+
+  useEffect(() => {
+    onReconcileSelection?.(filteredIds)
+  }, [filteredIds, onReconcileSelection])
+
   const extensionOptions = useMemo(() => collectFileExtensionOptions(items), [items])
 
   const visibleExtOptions = useMemo(() => {
@@ -335,8 +402,10 @@ export const StagingBay = memo(function StagingBay({
         e.stopPropagation()
         const custom = e.dataTransfer?.getData(INTERNAL_DRAG_MIME)
         const plain = e.dataTransfer?.getData('text/plain')
+        const batchRaw = e.dataTransfer?.getData(INTERNAL_DRAG_BATCH_MIME)
         const transferredId = (custom && custom.trim()) || (plain && plain.trim()) || null
-        onDropToStaging(transferredId)
+        const transferredBatchIds = decodeBatchDragPayload(batchRaw)
+        onDropToStaging(transferredId, transferredBatchIds.length > 0 ? transferredBatchIds : undefined)
       }}
     >
       <div className="staging-header">
@@ -347,8 +416,12 @@ export const StagingBay = memo(function StagingBay({
           </h3>
           <p className="staging-subtitle">
             {isStagingDropActive
-              ? '松手移回桌面待整理区'
-              : '按住图标或名称直接拖到星球'}
+              ? batchDraggingCount > 1
+                ? `松手将 ${batchDraggingCount} 项移回桌面待整理区`
+                : '松手移回桌面待整理区'
+              : multiSelectMode || selectedIds.length > 0
+                ? '点击勾选多选，或直接拖动选中项批量归类'
+                : '按住拖动归类 · Ctrl/Shift 多选'}
           </p>
         </div>
         <div className="staging-header-right">
@@ -412,7 +485,7 @@ export const StagingBay = memo(function StagingBay({
         ))}
       </div>
 
-      {/* Compact sort switcher (默认 / 最常用 / 最近) + clear stats trigger */}
+      {/* Compact sort switcher (默认 / 最常用 / 最近) + multi-select toggle + clear stats trigger */}
       {onChangeSortMode && (
         <div className="staging-sort-bar">
           <div
@@ -438,24 +511,121 @@ export const StagingBay = memo(function StagingBay({
               )
             })}
           </div>
-          {onRequestClearUsage && (
+          <div className="staging-sort-right">
+            {onToggleMultiSelectMode && (
+              <button
+                id="btnStagingMultiSelect"
+                type="button"
+                aria-pressed={multiSelectMode || selectedIds.length > 0}
+                className={`batch-mode-toggle-btn${multiSelectMode || selectedIds.length > 0 ? ' is-active' : ''}`}
+                title="切换多选模式（也可按住 Ctrl/Shift 点击条目）"
+                onClick={onToggleMultiSelectMode}
+              >
+                <CheckSquare size={11} aria-hidden="true" />
+                <span>多选</span>
+              </button>
+            )}
+            {onRequestClearUsage && (
+              <button
+                id="btnClearUsageStatsStaging"
+                type="button"
+                className="usage-clear-btn"
+                disabled={!hasUsageStats || busyClearingUsage}
+                title={
+                  hasUsageStats
+                    ? '清空本地使用频次与最近打开记录（不删除任何文件）'
+                    : '暂无使用统计可清空'
+                }
+                aria-label="清空使用统计"
+                onClick={onRequestClearUsage}
+              >
+                <Eraser size={11} aria-hidden="true" />
+                <span>清空</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Compact Batch Action Bar (appears ONLY when selectedCount > 0; 0px at rest) */}
+      {selectedIds.length > 0 && (
+        <div
+          id="stagingBatchBar"
+          className="batch-action-bar is-staging"
+          role="region"
+          aria-label="待整理区批量操作栏"
+        >
+          <div className="batch-bar-top">
+            <span className="batch-selected-count" data-batch-count={selectedIds.length}>
+              已选 {selectedIds.length} 项
+            </span>
             <button
-              id="btnClearUsageStatsStaging"
+              id="btnStagingSelectAll"
               type="button"
-              className="usage-clear-btn"
-              disabled={!hasUsageStats || busyClearingUsage}
-              title={
-                hasUsageStats
-                  ? '清空本地使用频次与最近打开记录（不删除任何文件）'
-                  : '暂无使用统计可清空'
-              }
-              aria-label="清空使用统计"
-              onClick={onRequestClearUsage}
+              className="batch-bar-btn"
+              disabled={busyBatchAssign || allVisibleSelected}
+              onClick={() => onSelectAllVisible?.(filteredIds)}
             >
-              <Eraser size={11} aria-hidden="true" />
-              <span>清空统计</span>
+              全选当前列表
             </button>
-          )}
+            <button
+              id="btnStagingClearSelection"
+              type="button"
+              className="batch-bar-btn is-ghost"
+              disabled={busyBatchAssign}
+              onClick={() => onClearSelection?.()}
+            >
+              取消选择
+            </button>
+          </div>
+          <div className="batch-bar-actions">
+            <label
+              className={`batch-assign-picker${busyBatchAssign ? ' is-disabled' : ''}`}
+              title="将所选条目批量归类至主星或卫星"
+            >
+              <span>归类到星球</span>
+              <ChevronDown size={11} aria-hidden="true" />
+              <select
+                id="stagingBatchAssignSelect"
+                aria-label="批量归类到星球"
+                disabled={busyBatchAssign}
+                value=""
+                onChange={e => {
+                  const targetId = e.target.value
+                  if (targetId) {
+                    onBatchAssign?.(selectedIds, targetId)
+                  }
+                }}
+              >
+                <option value="">选择目标星球…</option>
+                {mainStars.map(star => (
+                  <optgroup key={star.id} label={star.name}>
+                    <option value={star.id}>{star.name}（主星球）</option>
+                    {(satellitesByMain.get(star.id) ?? []).map(sat => (
+                      <option key={sat.id} value={sat.id}>
+                        └ {sat.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
+            <button
+              id="btnStagingBatchUnassign"
+              type="button"
+              className="batch-bar-btn"
+              disabled={busyBatchAssign || !canUnassignSelected}
+              title={
+                canUnassignSelected
+                  ? '将所选已归类条目批量移回桌面待整理区'
+                  : '当前所选项均在待整理区，无需取消归类'
+              }
+              onClick={() => onBatchAssign?.(selectedIds, null)}
+            >
+              <CornerUpLeft size={11} aria-hidden="true" />
+              <span>批量取消归类</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -636,7 +806,8 @@ export const StagingBay = memo(function StagingBay({
                   : category === 'app' || category === 'other'
                     ? 'shortcut'
                     : 'file'
-              const isDragging = draggingItemId === item.id
+              const isDragging = draggingIdSet.has(item.id)
+              const isSelected = selectedIdSet.has(item.id)
               const isMissing = Boolean(item.missing)
               const pickerExpanded = activePickerItemId === item.id
               const displayName = resolveItemDisplayName(item, itemMetaMap)
@@ -654,8 +825,8 @@ export const StagingBay = memo(function StagingBay({
                   ? `${usageRelTime} · ${subWithNote}`
                   : subWithNote
               const tooltipHint = usageSummary
-                ? `${usageSummary} · 按住左键拖到主星或卫星归类，双击启动，右键打开实用菜单`
-                : '按住左键拖到主星或卫星归类，双击启动，右键打开实用菜单'
+                ? `${usageSummary} · Ctrl/Shift 多选，拖动归类，双击启动，右键菜单`
+                : 'Ctrl/Shift 多选，按住拖到主星或卫星归类，双击启动，右键打开实用菜单'
               const rowTooltip = buildItemTooltip(item, itemMetaMap, tooltipHint)
 
               return (
@@ -664,9 +835,24 @@ export const StagingBay = memo(function StagingBay({
                   draggable={true}
                   data-staging-item-id={item.id}
                   data-item-category={category}
+                  data-selected={isSelected ? 'true' : 'false'}
                   data-dragging={isDragging ? 'true' : 'false'}
                   title={rowTooltip}
-                  className={`staging-item-row${isDragging ? ' is-dragging' : ''}${isMissing ? ' is-missing' : ''}`}
+                  className={`staging-item-row${isSelected ? ' is-selected' : ''}${isDragging ? ' is-dragging' : ''}${isMissing ? ' is-missing' : ''}${multiSelectMode || selectedIds.length > 0 ? ' is-select-mode' : ''}`}
+                  onClick={e => {
+                    if (
+                      onItemSelectionClick &&
+                      (e.ctrlKey || e.metaKey || e.shiftKey || multiSelectMode)
+                    ) {
+                      e.preventDefault()
+                      onItemSelectionClick(item.id, filteredIds, {
+                        ctrlKey: e.ctrlKey,
+                        metaKey: e.metaKey,
+                        shiftKey: e.shiftKey,
+                        toggleMode: multiSelectMode,
+                      })
+                    }
+                  }}
                   onContextMenu={e => {
                     if (!onContextMenuItem) return
                     e.preventDefault()
@@ -675,24 +861,69 @@ export const StagingBay = memo(function StagingBay({
                   }}
                   onDragStart={e => {
                     const sourceEl = e.target as HTMLElement | null
-                    if (sourceEl?.closest('.staging-item-controls')) {
+                    if (sourceEl?.closest('.staging-item-controls, .item-select-checkbox')) {
                       e.preventDefault()
                       return
                     }
+                    const dragIds = resolveDragItemIds(item.id, batchSelection, 'staging', filteredIds)
                     // WebView2 constraint: strictly use custom MIME & text/plain (never Files/text/uri-list)
                     e.dataTransfer.effectAllowed = 'move'
                     e.dataTransfer.setData(INTERNAL_DRAG_MIME, item.id)
                     e.dataTransfer.setData('text/plain', item.id)
-                    try {
-                      e.dataTransfer.setDragImage?.(e.currentTarget, 24, 20)
-                    } catch {
-                      // Ignore synthetic DataTransfer environments without setDragImage
+                    if (dragIds.length > 1) {
+                      e.dataTransfer.setData(
+                        INTERNAL_DRAG_BATCH_MIME,
+                        encodeBatchDragPayload(dragIds),
+                      )
+                      try {
+                        const ghost = createBatchDragGhost(dragIds.length)
+                        e.dataTransfer.setDragImage?.(ghost, 20, 18)
+                        requestAnimationFrame(() => ghost.remove())
+                      } catch {
+                        // Ignore synthetic DataTransfer environments
+                      }
+                    } else {
+                      try {
+                        e.dataTransfer.setDragImage?.(e.currentTarget, 24, 20)
+                      } catch {
+                        // Ignore synthetic DataTransfer environments without setDragImage
+                      }
                     }
-                    onDragStartItem(item.id)
+                    onDragStartItem(item.id, dragIds)
                   }}
                   onDragEnd={() => onDragEndItem()}
-                  onDoubleClick={() => onLaunchItem(item)}
+                  onDoubleClick={() => {
+                    if (multiSelectMode) return
+                    onLaunchItem(item)
+                  }}
                 >
+                  {onItemSelectionClick && (
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={isSelected}
+                      aria-label={`选择 ${displayName}`}
+                      title={isSelected ? '取消选择（Shift+点击可范围连选）' : '勾选多选（Shift+点击可范围连选）'}
+                      draggable={false}
+                      className={`item-select-checkbox${isSelected ? ' is-checked' : ''}`}
+                      onClick={e => {
+                        e.stopPropagation()
+                        onItemSelectionClick(item.id, filteredIds, {
+                          toggleMode: true,
+                          shiftKey: e.shiftKey,
+                          ctrlKey: e.ctrlKey,
+                          metaKey: e.metaKey,
+                        })
+                      }}
+                      onDoubleClick={e => e.stopPropagation()}
+                      onDragStart={e => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                      }}
+                    >
+                      {isSelected && <Check size={11} strokeWidth={3} aria-hidden="true" />}
+                    </button>
+                  )}
                   <div className="staging-item-main">
                     <div className={`staging-item-icon ${iconClass}`}>
                       {item.iconUrl ? (
