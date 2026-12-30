@@ -932,6 +932,164 @@ class Desktop:
                 item["targetId"] = target
             return result
 
+    def _snapshot_from_cache(self, state):
+        records = self.cache.records
+        if records is None:
+            return self.scan()
+        assignments = state["assignments"]
+        pinned_items = state["pinnedItems"]
+        external_items = state["externalItems"]
+        items = []
+
+        for key, (source, path, _stamp, _path_id) in self.index.items():
+            if source == "external":
+                continue
+            record = records.get(key)
+            if record is None:
+                return self.scan()
+            kind, category, target_ext, missing = record.classification
+            item = dict(
+                id=key,
+                name=path.name,
+                source=source,
+                kind=kind,
+                category=category,
+                targetExt=target_ext,
+                iconUrl=record.icon,
+                targetId=assignments.get(key),
+                pinned=key in pinned_items,
+            )
+            if missing:
+                item["missing"] = True
+            if key in pinned_items:
+                item["pinOrder"] = pinned_items[key]
+            items.append(item)
+
+        for key, meta in external_items.items():
+            if key in self.index and self.index[key][0] == "external":
+                record = records.get(key)
+                if record is None:
+                    return self.scan()
+                _, epath, _stamp, _path_id = self.index[key]
+                kind, category, target_ext, lnk_missing = record.classification
+                item = dict(
+                    id=key,
+                    name=epath.name,
+                    source="external",
+                    kind=kind,
+                    category=category,
+                    targetExt=target_ext,
+                    iconUrl=record.icon,
+                    targetId=assignments.get(key),
+                    pinned=key in pinned_items,
+                    missing=bool(lnk_missing),
+                )
+            else:
+                fb_cat, fb_ext = _fallback_category_and_ext(meta["name"], meta["kind"])
+                item = dict(
+                    id=key,
+                    name=meta["name"],
+                    source="external",
+                    kind=meta["kind"],
+                    category=meta.get("category", fb_cat),
+                    targetExt=meta["targetExt"] if "targetExt" in meta else fb_ext,
+                    iconUrl=None,
+                    targetId=assignments.get(key),
+                    pinned=key in pinned_items,
+                    missing=True,
+                )
+            if key in pinned_items:
+                item["pinOrder"] = pinned_items[key]
+            items.append(item)
+
+        items.sort(
+            key=lambda i: (
+                not i["pinned"],
+                i.get("pinOrder", 0) if i["pinned"] else 0,
+                i["name"].casefold(),
+                i["source"],
+                i["id"],
+            )
+        )
+        return dict(
+            items=items,
+            targets=self._sort_targets(state["targets"]),
+            schemaVersion=SCHEMA_VERSION,
+        )
+
+    def assign_batch(self, payload):
+        if type(payload) is not dict:
+            raise Failure("INVALID_ARGUMENT", "批量归类参数无效")
+        if not set(payload.keys()).issubset({"item_ids", "target_id"}):
+            raise Failure("INVALID_ARGUMENT", "批量归类包含不支持的参数")
+        if "item_ids" not in payload:
+            raise Failure("INVALID_ARGUMENT", "条目 ID 列表不能为空")
+        raw_ids = payload["item_ids"]
+        if type(raw_ids) is not list:
+            raise Failure("INVALID_ARGUMENT", "条目 ID 列表必须为数组")
+
+        deduped_ids = []
+        seen = set()
+        for entry in raw_ids:
+            if type(entry) is not str:
+                raise Failure("INVALID_ARGUMENT", "条目 ID 列表包含非法元素")
+            cleaned = entry.strip()
+            if not cleaned:
+                continue
+            if cleaned not in seen:
+                seen.add(cleaned)
+                deduped_ids.append(cleaned)
+        if not deduped_ids:
+            raise Failure("INVALID_ARGUMENT", "条目 ID 列表不能为空")
+
+        if "target_id" not in payload:
+            raise Failure("INVALID_ARGUMENT", "缺少目标星球参数")
+        target_id = payload["target_id"]
+        if target_id is not None and type(target_id) is not str:
+            raise Failure("INVALID_ARGUMENT", "目标星球 ID 必须为字符串或空")
+
+        with self.lock:
+            self._require_ready()
+            state = self._load()
+            target_ids = {t["id"] for t in state["targets"]}
+            if target_id is not None and target_id not in target_ids:
+                raise Failure("TARGET_NOT_FOUND", "目标星球不存在")
+
+            known_ids = {
+                k for k, (src, *_) in self.index.items() if src != "external"
+            } | set(state["externalItems"].keys())
+
+            assignments = state["assignments"]
+            updated_ids = []
+            skipped_ids = []
+            dirty = False
+
+            for item_id in deduped_ids:
+                if item_id not in known_ids:
+                    skipped_ids.append(item_id)
+                    continue
+                if target_id is None:
+                    if item_id in assignments:
+                        del assignments[item_id]
+                        dirty = True
+                else:
+                    if assignments.get(item_id) != target_id:
+                        assignments[item_id] = target_id
+                        dirty = True
+                updated_ids.append(item_id)
+
+            if dirty:
+                self._save(state)
+
+            snapshot = self._snapshot_from_cache(state)
+            return dict(
+                target_id=target_id,
+                updated_ids=updated_ids,
+                updated_count=len(updated_ids),
+                skipped_ids=skipped_ids,
+                snapshot=snapshot,
+            )
+
     def launch(self, key):
         with self.lock:
             path = self._resolve(key)
