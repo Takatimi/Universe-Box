@@ -2,6 +2,8 @@ import { NativeAdapterError, normalizeBackendEnvelopeError } from './errors';
 import type {
   AppearanceSettings,
   AppearanceTheme,
+  AssignItemsBatchPayload,
+  AssignItemsBatchResult,
   AutostartStatus,
   CleanupMissingItemsPayload,
   CleanupMissingItemsResult,
@@ -104,6 +106,7 @@ const VALID_USAGE_SORT_MODES: ReadonlySet<UsageSortMode> = new Set<UsageSortMode
 ]);
 const ALLOWED_SET_SORT_MODE_KEYS: ReadonlySet<string> = new Set(['sort_mode']);
 const ALLOWED_CLEAR_USAGE_STATS_KEYS: ReadonlySet<string> = new Set(['item_id']);
+const ALLOWED_ASSIGN_ITEMS_BATCH_KEYS: ReadonlySet<string> = new Set(['item_ids', 'target_id']);
 const NOTE_CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const ALLOWED_HOTKEY_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
   'enabled',
@@ -1515,5 +1518,87 @@ export function validateUsageStatsState(
     version: value.version,
     sort_mode: value.sort_mode as UsageSortMode,
     items,
+  };
+}
+
+export function assertValidAssignItemsBatchPayload(
+  value: unknown,
+  operation: string,
+): AssignItemsBatchPayload {
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'assign_items_batch payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_ASSIGN_ITEMS_BATCH_KEYS.has(key)) {
+      invalidArgument(
+        operation,
+        `assign_items_batch payload contains unsupported field "${key}"`,
+      );
+    }
+  }
+  if (!('target_id' in value)) {
+    invalidArgument(operation, 'assign_items_batch payload must include "target_id"');
+  }
+  const item_ids = assertValidItemIdList(
+    value.item_ids,
+    operation,
+    'item_ids',
+    invalidArgument,
+  );
+  if (item_ids.length === 0) {
+    invalidArgument(operation, 'item_ids must contain at least one item id');
+  }
+  assertValidTargetId(value.target_id, operation);
+  return {
+    item_ids,
+    target_id: value.target_id === null ? null : value.target_id.trim(),
+  };
+}
+
+export function validateAssignItemsBatchResult(
+  value: unknown,
+  operation: string,
+): AssignItemsBatchResult {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'assign_items_batch response must be an object');
+  }
+  if (
+    value.target_id !== null &&
+    (typeof value.target_id !== 'string' || value.target_id.trim().length === 0)
+  ) {
+    invalidResponse(
+      operation,
+      'assign_items_batch response.target_id must be a non-empty string or null',
+    );
+  }
+  const updated_ids = assertValidItemIdList(
+    value.updated_ids,
+    operation,
+    'updated_ids',
+    invalidResponse,
+  );
+  if (
+    typeof value.updated_count !== 'number' ||
+    !Number.isInteger(value.updated_count) ||
+    value.updated_count < 0
+  ) {
+    invalidResponse(
+      operation,
+      'assign_items_batch response.updated_count must be a non-negative integer',
+    );
+  }
+  const skipped_ids = assertValidItemIdList(
+    value.skipped_ids,
+    operation,
+    'skipped_ids',
+    invalidResponse,
+  );
+  const snapshot = validateWorkspace(value.snapshot, operation);
+  return {
+    target_id: value.target_id === null ? null : value.target_id.trim(),
+    updated_ids,
+    updated_count: value.updated_count,
+    skipped_ids,
+    snapshot,
   };
 }

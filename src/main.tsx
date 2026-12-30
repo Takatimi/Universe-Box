@@ -24,10 +24,26 @@ import {
   resolveAppearance,
   type SettingsControllerState,
 } from './appearance'
+import {
+  clearBatchSelection,
+  decodeBatchDragPayload,
+  EMPTY_BATCH_SELECTION,
+  executeBatchAssign,
+  formatBatchAssignToast,
+  handleItemSelectionClick,
+  INTERNAL_DRAG_BATCH_MIME,
+  reconcileSelection,
+  reconcileSelectionAgainstWorkspace,
+  selectAllInScope,
+  type BatchSelectionState,
+  type SelectionClickModifiers,
+} from './batchSelection'
 import { BridgeModal, type BridgeModalMode } from './BridgeModal'
 import {
+  decodeSatelliteTheme,
   encodeSatelliteTheme,
   getPlanetVisualType,
+  getSatPalette,
   type PlanetVisualTypeId,
   type SatColorId,
   type SatEmblemTypeId,
@@ -86,6 +102,8 @@ import {
 import * as mock from './mock'
 import type {
   AppearanceSettings,
+  AssignItemsBatchPayload,
+  AssignItemsBatchResult,
   CleanupMissingItemsPayload,
   CleanupMissingItemsResult,
   ClearUsageStatsPayload,
@@ -144,6 +162,7 @@ import './style.css'
 type Adapter = {
   getWorkspace(): Promise<Workspace>
   assignItem(id: string, target: string | null): Promise<Workspace>
+  assignItemsBatch?(payload: AssignItemsBatchPayload): Promise<AssignItemsBatchResult>
   launchItem(id: string): Promise<unknown>
   createTarget?(name: string, role: TargetRole, parentId?: string | null): Promise<Workspace>
   updateTarget?(targetId: string, patch: TargetPatch): Promise<Workspace>
@@ -197,6 +216,10 @@ type State = {
   userMotionEnabled: boolean
   windowVisible: boolean
   drag: DragClassifyState
+  batchSelection: BatchSelectionState
+  stagingMultiSelectMode: boolean
+  drawerMultiSelectMode: boolean
+  busyBatchAssign: boolean
   modalMode: BridgeModalMode
   settings: SettingsControllerState
   launchProfiles: LaunchProfilesControllerState
@@ -291,10 +314,12 @@ function mount(api: Adapter, demo: boolean) {
   // B4: Record draggingItemId synchronously in ref during onDragStart, and defer React visual state
   // to requestAnimationFrame so synchronous re-render never aborts WebView2/Edge native drag initiation.
   let draggingItemIdRef: string | null = null
+  let draggingItemIdsRef: string[] = []
   let dragStartRafId: number | null = null
 
   function clearDragState() {
     draggingItemIdRef = null
+    draggingItemIdsRef = []
     if (dragStartRafId !== null) {
       cancelAnimationFrame(dragStartRafId)
       dragStartRafId = null
@@ -302,20 +327,35 @@ function mount(api: Adapter, demo: boolean) {
     set({ drag: cancelOrEndDrag() })
   }
 
-  function beginInternalDrag(itemId: string) {
+  function beginInternalDrag(itemId: string, batchItemIds?: readonly string[]) {
     const cleaned = itemId.trim()
     if (!cleaned) return
     if (useStore.getState().contextMenu) {
       set({ contextMenu: null })
     }
+    const nextIds: string[] = []
+    const seen = new Set<string>()
+    if (batchItemIds && batchItemIds.length > 0) {
+      for (const raw of batchItemIds) {
+        const id = typeof raw === 'string' ? raw.trim() : ''
+        if (id && !seen.has(id)) {
+          seen.add(id)
+          nextIds.push(id)
+        }
+      }
+    }
+    if (!seen.has(cleaned)) {
+      nextIds.unshift(cleaned)
+    }
     draggingItemIdRef = cleaned
+    draggingItemIdsRef = nextIds
     if (dragStartRafId !== null) {
       cancelAnimationFrame(dragStartRafId)
     }
     dragStartRafId = requestAnimationFrame(() => {
       dragStartRafId = null
       if (draggingItemIdRef === cleaned) {
-        set({ drag: startDragItem(cleaned) })
+        set({ drag: startDragItem(cleaned, nextIds) })
       }
     })
   }
@@ -347,6 +387,10 @@ function mount(api: Adapter, demo: boolean) {
     userMotionEnabled: true,
     windowVisible: demo,
     drag: INITIAL_DRAG_STATE,
+    batchSelection: EMPTY_BATCH_SELECTION,
+    stagingMultiSelectMode: false,
+    drawerMultiSelectMode: false,
+    busyBatchAssign: false,
     modalMode: null,
     settings: settingsController.getState(),
     launchProfiles: launchController.getState(),
@@ -459,11 +503,19 @@ function mount(api: Adapter, demo: boolean) {
         const filteredIds = state.missingCleanupIds.filter(id => validMissingIds.has(id))
         nextCleanupIds = filteredIds.length > 0 ? filteredIds : null
       }
+      const nextOpenDrawerTarget = drawerStillValid ? state.openDrawerTarget : null
+      const nextBatchSelection = reconcileSelectionAgainstWorkspace(
+        state.batchSelection,
+        data.items,
+        nextOpenDrawerTarget?.id ?? null,
+      )
       set({
         data,
         error: undefined,
         activeMainId: nextMainId,
-        openDrawerTarget: drawerStillValid ? state.openDrawerTarget : null,
+        openDrawerTarget: nextOpenDrawerTarget,
+        batchSelection: nextBatchSelection,
+        drawerMultiSelectMode: nextOpenDrawerTarget ? state.drawerMultiSelectMode : false,
         launchConfigTargetId: launchConfigStillValid ? state.launchConfigTargetId : null,
         launchConfirmTargetId: launchConfirmStillValid ? state.launchConfirmTargetId : null,
         contextMenu: nextContextMenu,
@@ -542,15 +594,90 @@ function mount(api: Adapter, demo: boolean) {
     )
   }
 
+  function executeBatchAssignAction(
+    itemIds: readonly string[],
+    targetId: string | null,
+    options?: { fireShockwave?: boolean },
+  ) {
+    const state = useStore.getState()
+    const currentWorkspace = state.data
+    if (!currentWorkspace || itemIds.length === 0) return
+
+    const target = targetId ? currentWorkspace.targets.find(t => t.id === targetId) : null
+    const targetName = target?.name ?? null
+    const shouldFireShockwave = Boolean(
+      options?.fireShockwave || (target && resolveTargetRole(target) === 'main'),
+    )
+
+    set({ error: undefined, busyBatchAssign: true })
+    void session
+      .update(async () => {
+        const latestWorkspace = useStore.getState().data ?? currentWorkspace
+        const outcome = await executeBatchAssign({
+          itemIds,
+          targetId,
+          workspace: latestWorkspace,
+          assignItemsBatch: api.assignItemsBatch,
+        })
+        if (!outcome.ok) {
+          throw outcome.error ?? Object.assign(new Error(outcome.message), { code: outcome.code })
+        }
+        set({
+          batchSelection: clearBatchSelection(),
+          stagingMultiSelectMode: false,
+          drawerMultiSelectMode: false,
+        })
+        if (shouldFireShockwave && outcome.result.updated_count > 0) {
+          triggerShockwave()
+        }
+        const feedback = formatBatchAssignToast(outcome.result, targetName)
+        showToast(feedback.text, feedback.tone)
+        return outcome.result.snapshot
+      })
+      .finally(() => {
+        set({ busyBatchAssign: false })
+      })
+  }
+
+  function resolveEffectiveDragBatchIds(
+    transferredId: string | null,
+    transferredBatchIds?: readonly string[],
+  ): { singleId: string | null; batchIds: string[] } {
+    const state = useStore.getState()
+    const fromTransfer =
+      transferredBatchIds && transferredBatchIds.length > 0 ? [...transferredBatchIds] : []
+    const fromRef = draggingItemIdsRef.length > 0 ? [...draggingItemIdsRef] : []
+    const fromState = state.drag.draggingItemIds.length > 0 ? [...state.drag.draggingItemIds] : []
+    const batchIds =
+      fromTransfer.length > 1
+        ? fromTransfer
+        : fromRef.length > 1
+          ? fromRef
+          : fromState.length > 1
+            ? fromState
+            : []
+    const singleId = transferredId || draggingItemIdRef || state.drag.draggingItemId
+    return { singleId, batchIds }
+  }
+
   function handleDropOnTarget(
     targetId: string,
     kind: 'main' | 'satellite',
     transferredId: string | null,
+    transferredBatchIds?: readonly string[],
   ) {
     const state = useStore.getState()
-    const itemId = transferredId || draggingItemIdRef || state.drag.draggingItemId
+    const { singleId, batchIds } = resolveEffectiveDragBatchIds(
+      transferredId,
+      transferredBatchIds,
+    )
     // Always clear drag & highlight immediately so motion resumes & no stale highlight remains
     clearDragState()
+    if (batchIds.length > 1) {
+      executeBatchAssignAction(batchIds, targetId, { fireShockwave: kind === 'main' })
+      return
+    }
+    const itemId = singleId
     if (!itemId) return
 
     const item = state.data?.items.find(i => i.id === itemId)
@@ -582,10 +709,27 @@ function mount(api: Adapter, demo: boolean) {
     })
   }
 
-  function handleDropToStaging(transferredId: string | null) {
+  function handleDropToStaging(
+    transferredId: string | null,
+    transferredBatchIds?: readonly string[],
+  ) {
     const state = useStore.getState()
-    const itemId = transferredId || draggingItemIdRef || state.drag.draggingItemId
+    const { singleId, batchIds } = resolveEffectiveDragBatchIds(
+      transferredId,
+      transferredBatchIds,
+    )
     clearDragState()
+    if (batchIds.length > 1) {
+      const byId = new Map((state.data?.items ?? []).map(i => [i.id, i]))
+      const assignedIds = batchIds.filter(id => {
+        const found = byId.get(id)
+        return Boolean(found && found.targetId !== null)
+      })
+      if (assignedIds.length === 0) return
+      executeBatchAssignAction(assignedIds, null)
+      return
+    }
+    const itemId = singleId
     if (!itemId) return
     const item = state.data?.items.find(i => i.id === itemId)
     // Only unbind when actively dragged from an assigned planet/satellite into StagingBay
@@ -1155,6 +1299,10 @@ function mount(api: Adapter, demo: boolean) {
     const userMotionEnabled = useStore(s => s.userMotionEnabled)
     const windowVisible = useStore(s => s.windowVisible)
     const drag = useStore(s => s.drag)
+    const batchSelection = useStore(s => s.batchSelection)
+    const stagingMultiSelectMode = useStore(s => s.stagingMultiSelectMode)
+    const drawerMultiSelectMode = useStore(s => s.drawerMultiSelectMode)
+    const busyBatchAssign = useStore(s => s.busyBatchAssign)
     const modalMode = useStore(s => s.modalMode)
     const settings = useStore(s => s.settings)
     const launchProfiles = useStore(s => s.launchProfiles)
@@ -1333,6 +1481,7 @@ function mount(api: Adapter, demo: boolean) {
             launchConfigOpen: Boolean(st.launchConfigTargetId),
             settingsOpen: st.settings.open,
             modalOpen: Boolean(st.modalMode),
+            hasSelection: st.batchSelection.selectedIds.length > 0,
             drawerOpen: Boolean(st.openDrawerTarget),
             searchQuery: st.searchQuery,
           })
@@ -1406,9 +1555,23 @@ function mount(api: Adapter, demo: boolean) {
             set({ modalMode: null })
             return
           }
+          if (action === 'clear-selection') {
+            e.preventDefault()
+            set({
+              batchSelection: clearBatchSelection(),
+              stagingMultiSelectMode: false,
+              drawerMultiSelectMode: false,
+            })
+            return
+          }
           if (action === 'close-drawer') {
             e.preventDefault()
-            set({ openDrawerTarget: null })
+            set(s => ({
+              openDrawerTarget: null,
+              drawerMultiSelectMode: false,
+              batchSelection:
+                s.batchSelection.scope === 'drawer' ? clearBatchSelection() : s.batchSelection,
+            }))
             return
           }
           if (action === 'clear-search') {
@@ -1492,7 +1655,7 @@ function mount(api: Adapter, demo: boolean) {
           set({ drag: startExternalDrag(e.dataTransfer?.files?.length ?? 0) })
         }
         const targetEl = (e.target as HTMLElement | null)?.closest?.(
-          '[data-drop-target="main"], [data-drop-target="satellite"], [data-drop-target="main-rail"]',
+          '[data-drop-target="main"], [data-drop-target="satellite"], [data-drop-target="main-rail"], [data-drop-target="satellite-rail"]',
         )
         if (!targetEl && e.dataTransfer) {
           e.dataTransfer.dropEffect = 'none'
@@ -1683,21 +1846,27 @@ function mount(api: Adapter, demo: boolean) {
 
     // Stabilize hot callbacks so memoized OrbitStage / StagingBay / OrbitDrawer skip unrelated re-renders
     const handleSelectMain = useCallback((mainId: string) => {
-      set(s => ({
-        openDrawerTarget:
-          s.openDrawerTarget?.type === 'main' && s.openDrawerTarget.id === mainId
-            ? null
-            : { type: 'main', id: mainId },
-      }))
+      set(s => {
+        const closing = s.openDrawerTarget?.type === 'main' && s.openDrawerTarget.id === mainId
+        return {
+          openDrawerTarget: closing ? null : { type: 'main', id: mainId },
+          drawerMultiSelectMode: closing ? false : s.drawerMultiSelectMode,
+          batchSelection:
+            s.batchSelection.scope === 'drawer' ? clearBatchSelection() : s.batchSelection,
+        }
+      })
     }, [])
 
     const handleSelectSatellite = useCallback((satId: string) => {
-      set(s => ({
-        openDrawerTarget:
-          s.openDrawerTarget?.type === 'sat' && s.openDrawerTarget.id === satId
-            ? null
-            : { type: 'sat', id: satId },
-      }))
+      set(s => {
+        const closing = s.openDrawerTarget?.type === 'sat' && s.openDrawerTarget.id === satId
+        return {
+          openDrawerTarget: closing ? null : { type: 'sat', id: satId },
+          drawerMultiSelectMode: closing ? false : s.drawerMultiSelectMode,
+          batchSelection:
+            s.batchSelection.scope === 'drawer' ? clearBatchSelection() : s.batchSelection,
+        }
+      })
     }, [])
 
     const handleDragEnterStageTarget = useCallback(
@@ -1718,7 +1887,7 @@ function mount(api: Adapter, demo: boolean) {
             : s.drag.draggingItemId
               ? s.drag
               : draggingItemIdRef
-                ? startDragItem(draggingItemIdRef)
+                ? startDragItem(draggingItemIdRef, draggingItemIdsRef)
                 : s.drag
           const next = enterDragTarget(base, targetId, kind)
           return next === s.drag ? s : { drag: next }
@@ -1751,13 +1920,25 @@ function mount(api: Adapter, demo: boolean) {
     const handleDragEnterStaging = useCallback(() => {
       const st = useStore.getState()
       const activeId = draggingItemIdRef || st.drag.draggingItemId
-      if (!activeId) return
-      const draggedItem = st.data?.items.find(i => i.id === activeId)
-      // Only highlight StagingBay when dragging an assigned item back to unbind
-      if (!draggedItem || draggedItem.targetId === null) return
+      const activeIds =
+        draggingItemIdsRef.length > 0
+          ? draggingItemIdsRef
+          : st.drag.draggingItemIds.length > 0
+            ? st.drag.draggingItemIds
+            : activeId
+              ? [activeId]
+              : []
+      if (!activeId || activeIds.length === 0) return
+      const byId = new Map((st.data?.items ?? []).map(i => [i.id, i]))
+      const hasAssigned = activeIds.some(id => {
+        const item = byId.get(id)
+        return Boolean(item && item.targetId !== null)
+      })
+      // Only highlight StagingBay when dragging at least one assigned item back to unbind
+      if (!hasAssigned) return
       if (st.drag.dragOverTargetId === '__staging__' && st.drag.dragOverKind === 'staging') return
       set(s => {
-        const base = s.drag.draggingItemId ? s.drag : startDragItem(activeId)
+        const base = s.drag.draggingItemId ? s.drag : startDragItem(activeId, activeIds)
         const next = enterDragTarget(base, '__staging__', 'staging')
         return next === s.drag ? s : { drag: next }
       })
@@ -1775,7 +1956,142 @@ function mount(api: Adapter, demo: boolean) {
       assign(itemId, targetId)
     }, [])
 
-    const handleCloseDrawer = useCallback(() => set({ openDrawerTarget: null }), [])
+    const handleToggleStagingMultiSelect = useCallback(() => {
+      set(s => {
+        const isActive =
+          s.stagingMultiSelectMode ||
+          (s.batchSelection.scope === 'staging' && s.batchSelection.selectedIds.length > 0)
+        if (isActive) {
+          return {
+            stagingMultiSelectMode: false,
+            batchSelection:
+              s.batchSelection.scope === 'staging' ? clearBatchSelection() : s.batchSelection,
+          }
+        }
+        return {
+          stagingMultiSelectMode: true,
+          drawerMultiSelectMode: false,
+        }
+      })
+    }, [])
+
+    const handleToggleDrawerMultiSelect = useCallback(() => {
+      set(s => {
+        const isActive =
+          s.drawerMultiSelectMode ||
+          (s.batchSelection.scope === 'drawer' && s.batchSelection.selectedIds.length > 0)
+        if (isActive) {
+          return {
+            drawerMultiSelectMode: false,
+            batchSelection:
+              s.batchSelection.scope === 'drawer' ? clearBatchSelection() : s.batchSelection,
+          }
+        }
+        return {
+          drawerMultiSelectMode: true,
+          stagingMultiSelectMode: false,
+        }
+      })
+    }, [])
+
+    const handleStagingSelectionClick = useCallback(
+      (
+        itemId: string,
+        orderedVisibleIds: readonly string[],
+        modifiers: SelectionClickModifiers,
+      ) => {
+        set(s => {
+          const { handled, nextState } = handleItemSelectionClick(
+            s.batchSelection,
+            'staging',
+            itemId,
+            orderedVisibleIds,
+            modifiers,
+          )
+          if (!handled) return s
+          return {
+            batchSelection: nextState,
+            drawerMultiSelectMode: false,
+          }
+        })
+      },
+      [],
+    )
+
+    const handleDrawerSelectionClick = useCallback(
+      (
+        itemId: string,
+        orderedVisibleIds: readonly string[],
+        modifiers: SelectionClickModifiers,
+      ) => {
+        set(s => {
+          const { handled, nextState } = handleItemSelectionClick(
+            s.batchSelection,
+            'drawer',
+            itemId,
+            orderedVisibleIds,
+            modifiers,
+          )
+          if (!handled) return s
+          return {
+            batchSelection: nextState,
+            stagingMultiSelectMode: false,
+          }
+        })
+      },
+      [],
+    )
+
+    const handleSelectAllStaging = useCallback((orderedVisibleIds: readonly string[]) => {
+      set({
+        batchSelection: selectAllInScope('staging', orderedVisibleIds),
+        drawerMultiSelectMode: false,
+      })
+    }, [])
+
+    const handleSelectAllDrawer = useCallback((orderedVisibleIds: readonly string[]) => {
+      set({
+        batchSelection: selectAllInScope('drawer', orderedVisibleIds),
+        stagingMultiSelectMode: false,
+      })
+    }, [])
+
+    const handleClearBatchSelection = useCallback(() => {
+      set({
+        batchSelection: clearBatchSelection(),
+        stagingMultiSelectMode: false,
+        drawerMultiSelectMode: false,
+      })
+    }, [])
+
+    const handleReconcileStagingSelection = useCallback((orderedVisibleIds: readonly string[]) => {
+      set(s => {
+        if (s.batchSelection.scope !== 'staging') return s
+        const next = reconcileSelection(s.batchSelection, 'staging', orderedVisibleIds)
+        return next === s.batchSelection ? s : { batchSelection: next }
+      })
+    }, [])
+
+    const handleReconcileDrawerSelection = useCallback((orderedVisibleIds: readonly string[]) => {
+      set(s => {
+        if (s.batchSelection.scope !== 'drawer') return s
+        const next = reconcileSelection(s.batchSelection, 'drawer', orderedVisibleIds)
+        return next === s.batchSelection ? s : { batchSelection: next }
+      })
+    }, [])
+
+    const handleBatchAssign = useCallback((itemIds: readonly string[], targetId: string | null) => {
+      executeBatchAssignAction(itemIds, targetId)
+    }, [])
+
+    const handleCloseDrawer = useCallback(() => {
+      set(s => ({
+        openDrawerTarget: null,
+        drawerMultiSelectMode: false,
+        batchSelection:
+          s.batchSelection.scope === 'drawer' ? clearBatchSelection() : s.batchSelection,
+      }))
+    }, [])
     const handleAssignFromDrawer = useCallback(
       (itemId: string, targetId: string | null) => assign(itemId, targetId),
       [],
@@ -1881,7 +2197,7 @@ function mount(api: Adapter, demo: boolean) {
                 <span>我的星系</span>
               </div>
 
-              <nav id="planetRailList" className="planet-rail-list custom-scroll" aria-label="主星球列表">
+              <nav id="planetRailList" className="planet-rail-list custom-scroll" aria-label="主星球与卫星列表">
                 {mainStars.map(star => {
                   const active = star.id === activeMain?.id
                   const starSats = satellitesByMain.get(star.id) ?? []
@@ -1890,130 +2206,304 @@ function mount(api: Adapter, demo: boolean) {
                     starSats.reduce((sum, s) => sum + (counts.get(s.id) ?? 0), 0)
                   const visual = getPlanetVisualType(star.planetTheme, star.id)
                   const isRailDropActive = Boolean(anyDragActive && drag.dragOverTargetId === star.id)
+                  const batchDragCount = drag.draggingItemIds.length > 1 ? drag.draggingItemIds.length : 0
                   return (
-                    <button
-                      key={star.id}
-                      type="button"
-                      data-drop-target="main-rail"
-                      data-target-id={star.id}
-                      data-drop-active={isRailDropActive ? 'true' : 'false'}
-                      className={`rail-item${active ? ' active' : ''}${isRailDropActive ? ' drop-active' : ''}`}
-                      aria-pressed={active}
-                      onClick={() =>
-                        set({
-                          activeMainId: star.id,
-                          openDrawerTarget: null,
-                        })
-                      }
-                      onDragEnter={e => {
-                        const isExt = isExternalFileTransfer(e.dataTransfer)
-                        const isInt =
-                          !isExt &&
-                          isInternalItemTransfer(
-                            e.dataTransfer,
-                            draggingItemIdRef || drag.draggingItemId,
+                    <div key={star.id} className="rail-planet-group">
+                      <button
+                        type="button"
+                        data-drop-target="main-rail"
+                        data-target-id={star.id}
+                        data-drop-active={isRailDropActive ? 'true' : 'false'}
+                        className={`rail-item${active ? ' active' : ''}${isRailDropActive ? ' drop-active' : ''}`}
+                        aria-pressed={active}
+                        onClick={() =>
+                          set(s => ({
+                            activeMainId: star.id,
+                            openDrawerTarget: null,
+                            drawerMultiSelectMode: false,
+                            batchSelection:
+                              s.batchSelection.scope === 'drawer'
+                                ? clearBatchSelection()
+                                : s.batchSelection,
+                          }))
+                        }
+                        onDragEnter={e => {
+                          const isExt = isExternalFileTransfer(e.dataTransfer)
+                          const isInt =
+                            !isExt &&
+                            isInternalItemTransfer(
+                              e.dataTransfer,
+                              draggingItemIdRef || drag.draggingItemId,
+                            )
+                          if (!isExt && !isInt) return
+                          const effect = resolveCompatibleDropEffect(
+                            e.dataTransfer?.effectAllowed,
+                            isExt ? 'external' : 'internal',
                           )
-                        if (!isExt && !isInt) return
-                        const effect = resolveCompatibleDropEffect(
-                          e.dataTransfer?.effectAllowed,
-                          isExt ? 'external' : 'internal',
-                        )
-                        e.preventDefault()
-                        e.stopPropagation()
-                        if (e.dataTransfer) {
-                          e.dataTransfer.dropEffect = effect
-                        }
-                        set(s => {
-                          const base = isExt
-                            ? s.drag.externalDragActive
-                              ? s.drag
-                              : startExternalDrag(e.dataTransfer?.files?.length ?? 0)
-                            : s.drag.draggingItemId
-                              ? s.drag
-                              : draggingItemIdRef
-                                ? startDragItem(draggingItemIdRef)
-                                : s.drag
-                          return { drag: enterDragTarget(base, star.id, 'main') }
-                        })
-                      }}
-                      onDragOver={e => {
-                        const isExt = isExternalFileTransfer(e.dataTransfer)
-                        const isInt =
-                          !isExt &&
-                          isInternalItemTransfer(
-                            e.dataTransfer,
-                            draggingItemIdRef || drag.draggingItemId,
+                          e.preventDefault()
+                          e.stopPropagation()
+                          if (e.dataTransfer) {
+                            e.dataTransfer.dropEffect = effect
+                          }
+                          set(s => {
+                            const base = isExt
+                              ? s.drag.externalDragActive
+                                ? s.drag
+                                : startExternalDrag(e.dataTransfer?.files?.length ?? 0)
+                              : s.drag.draggingItemId
+                                ? s.drag
+                                : draggingItemIdRef
+                                  ? startDragItem(draggingItemIdRef, draggingItemIdsRef)
+                                  : s.drag
+                            return { drag: enterDragTarget(base, star.id, 'main') }
+                          })
+                        }}
+                        onDragOver={e => {
+                          const isExt = isExternalFileTransfer(e.dataTransfer)
+                          const isInt =
+                            !isExt &&
+                            isInternalItemTransfer(
+                              e.dataTransfer,
+                              draggingItemIdRef || drag.draggingItemId,
+                            )
+                          if (!isExt && !isInt) return
+                          const effect = resolveCompatibleDropEffect(
+                            e.dataTransfer?.effectAllowed,
+                            isExt ? 'external' : 'internal',
                           )
-                        if (!isExt && !isInt) return
-                        const effect = resolveCompatibleDropEffect(
-                          e.dataTransfer?.effectAllowed,
-                          isExt ? 'external' : 'internal',
-                        )
-                        e.preventDefault()
-                        e.stopPropagation()
-                        if (e.dataTransfer) {
-                          e.dataTransfer.dropEffect = effect
-                        }
-                        const cur = useStore.getState().drag
-                        if (
-                          cur.dragOverTargetId === star.id &&
-                          cur.dragOverKind === 'main' &&
-                          (isExt ? cur.externalDragActive : Boolean(cur.draggingItemId))
-                        ) {
-                          return
-                        }
-                        set(s => {
-                          const base = isExt
-                            ? s.drag.externalDragActive
-                              ? s.drag
-                              : startExternalDrag(e.dataTransfer?.files?.length ?? 0)
-                            : s.drag.draggingItemId
-                              ? s.drag
-                              : draggingItemIdRef
-                                ? startDragItem(draggingItemIdRef)
-                                : s.drag
-                          const next = enterDragTarget(base, star.id, 'main')
-                          return next === s.drag ? s : { drag: next }
-                        })
-                      }}
-                      onDragLeave={e => {
-                        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
-                        set(s => ({ drag: leaveDragTarget(s.drag, star.id) }))
-                      }}
-                      onDrop={e => {
-                        const isExt = isExternalFileTransfer(e.dataTransfer)
-                        const isInt =
-                          !isExt &&
-                          isInternalItemTransfer(
-                            e.dataTransfer,
-                            draggingItemIdRef || drag.draggingItemId,
+                          e.preventDefault()
+                          e.stopPropagation()
+                          if (e.dataTransfer) {
+                            e.dataTransfer.dropEffect = effect
+                          }
+                          const cur = useStore.getState().drag
+                          if (
+                            cur.dragOverTargetId === star.id &&
+                            cur.dragOverKind === 'main' &&
+                            (isExt ? cur.externalDragActive : Boolean(cur.draggingItemId))
+                          ) {
+                            return
+                          }
+                          set(s => {
+                            const base = isExt
+                              ? s.drag.externalDragActive
+                                ? s.drag
+                                : startExternalDrag(e.dataTransfer?.files?.length ?? 0)
+                              : s.drag.draggingItemId
+                                ? s.drag
+                                : draggingItemIdRef
+                                  ? startDragItem(draggingItemIdRef, draggingItemIdsRef)
+                                  : s.drag
+                            const next = enterDragTarget(base, star.id, 'main')
+                            return next === s.drag ? s : { drag: next }
+                          })
+                        }}
+                        onDragLeave={e => {
+                          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+                          set(s => ({ drag: leaveDragTarget(s.drag, star.id) }))
+                        }}
+                        onDrop={e => {
+                          const isExt = isExternalFileTransfer(e.dataTransfer)
+                          const isInt =
+                            !isExt &&
+                            isInternalItemTransfer(
+                              e.dataTransfer,
+                              draggingItemIdRef || drag.draggingItemId,
+                            )
+                          if (!isExt && !isInt) return
+                          e.preventDefault()
+                          e.stopPropagation()
+                          if (isExt) {
+                            handleExternalDropOnTarget(star.id, 'main', Array.from(e.dataTransfer?.files ?? []))
+                            return
+                          }
+                          const custom = e.dataTransfer?.getData(INTERNAL_DRAG_MIME)
+                          const plain = e.dataTransfer?.getData('text/plain')
+                          const batchRaw = e.dataTransfer?.getData(INTERNAL_DRAG_BATCH_MIME)
+                          const transferredId = (custom && custom.trim()) || (plain && plain.trim()) || null
+                          const transferredBatchIds = decodeBatchDragPayload(batchRaw)
+                          handleDropOnTarget(
+                            star.id,
+                            'main',
+                            transferredId,
+                            transferredBatchIds.length > 0 ? transferredBatchIds : undefined,
                           )
-                        if (!isExt && !isInt) return
-                        e.preventDefault()
-                        e.stopPropagation()
-                        if (isExt) {
-                          handleExternalDropOnTarget(star.id, 'main', Array.from(e.dataTransfer?.files ?? []))
-                          return
-                        }
-                        const custom = e.dataTransfer?.getData(INTERNAL_DRAG_MIME)
-                        const plain = e.dataTransfer?.getData('text/plain')
-                        const transferredId = (custom && custom.trim()) || (plain && plain.trim()) || null
-                        handleDropOnTarget(star.id, 'main', transferredId)
-                      }}
-                    >
-                      <span className="rail-item-left">
-                        <Globe
-                          size={15}
-                          className="shrink-0"
-                          style={{ color: active ? visual.accent : '#94a3b8' }}
-                        />
-                        <span className="rail-label truncate">
-                          {star.pinned && <span className="rail-pin-star">★</span>}
-                          {star.name}
+                        }}
+                      >
+                        <span className="rail-item-left">
+                          <Globe
+                            size={15}
+                            className="shrink-0"
+                            style={{ color: active ? visual.accent : '#94a3b8' }}
+                          />
+                          <span className="rail-label truncate">
+                            {star.pinned && <span className="rail-pin-star">★</span>}
+                            {star.name}
+                          </span>
                         </span>
-                      </span>
-                      <span className="rail-count">{total}</span>
-                    </button>
+                        {isRailDropActive && !drag.externalDragActive && batchDragCount > 1 ? (
+                          <span className="rail-drop-batch-pill">移动 {batchDragCount} 项</span>
+                        ) : (
+                          <span className="rail-count">{total}</span>
+                        )}
+                      </button>
+
+                      {/* Satellite drop & quick-open targets under the active main star */}
+                      {active && starSats.length > 0 && (
+                        <div className="rail-sat-list" aria-label={`${star.name} 分类卫星`}>
+                          {starSats.map(sat => {
+                            const satOpen = openDrawerTarget?.type === 'sat' && openDrawerTarget.id === sat.id
+                            const isSatDropActive = Boolean(anyDragActive && drag.dragOverTargetId === sat.id)
+                            const satPalette = getSatPalette(
+                              decodeSatelliteTheme(sat.planetTheme, sat.id).color,
+                            )
+                            const satCount = counts.get(sat.id) ?? 0
+                            return (
+                              <button
+                                key={sat.id}
+                                type="button"
+                                data-drop-target="satellite-rail"
+                                data-target-id={sat.id}
+                                data-drop-active={isSatDropActive ? 'true' : 'false'}
+                                className={`rail-item rail-sat-item${satOpen ? ' active' : ''}${isSatDropActive ? ' drop-active' : ''}`}
+                                aria-pressed={satOpen}
+                                title={`卫星「${sat.name}」(${satCount} 项) · 点击展开或拖入归类`}
+                                onClick={() => handleSelectSatellite(sat.id)}
+                                onContextMenu={e => {
+                                  e.preventDefault()
+                                  e.stopPropagation()
+                                  handleOpenTargetContextMenu(sat, e.clientX, e.clientY)
+                                }}
+                                onDragEnter={e => {
+                                  const isExt = isExternalFileTransfer(e.dataTransfer)
+                                  const isInt =
+                                    !isExt &&
+                                    isInternalItemTransfer(
+                                      e.dataTransfer,
+                                      draggingItemIdRef || drag.draggingItemId,
+                                    )
+                                  if (!isExt && !isInt) return
+                                  const effect = resolveCompatibleDropEffect(
+                                    e.dataTransfer?.effectAllowed,
+                                    isExt ? 'external' : 'internal',
+                                  )
+                                  e.preventDefault()
+                                  e.stopPropagation()
+                                  if (e.dataTransfer) {
+                                    e.dataTransfer.dropEffect = effect
+                                  }
+                                  set(s => {
+                                    const base = isExt
+                                      ? s.drag.externalDragActive
+                                        ? s.drag
+                                        : startExternalDrag(e.dataTransfer?.files?.length ?? 0)
+                                      : s.drag.draggingItemId
+                                        ? s.drag
+                                        : draggingItemIdRef
+                                          ? startDragItem(draggingItemIdRef, draggingItemIdsRef)
+                                          : s.drag
+                                    return { drag: enterDragTarget(base, sat.id, 'satellite') }
+                                  })
+                                }}
+                                onDragOver={e => {
+                                  const isExt = isExternalFileTransfer(e.dataTransfer)
+                                  const isInt =
+                                    !isExt &&
+                                    isInternalItemTransfer(
+                                      e.dataTransfer,
+                                      draggingItemIdRef || drag.draggingItemId,
+                                    )
+                                  if (!isExt && !isInt) return
+                                  const effect = resolveCompatibleDropEffect(
+                                    e.dataTransfer?.effectAllowed,
+                                    isExt ? 'external' : 'internal',
+                                  )
+                                  e.preventDefault()
+                                  e.stopPropagation()
+                                  if (e.dataTransfer) {
+                                    e.dataTransfer.dropEffect = effect
+                                  }
+                                  const cur = useStore.getState().drag
+                                  if (
+                                    cur.dragOverTargetId === sat.id &&
+                                    cur.dragOverKind === 'satellite' &&
+                                    (isExt ? cur.externalDragActive : Boolean(cur.draggingItemId))
+                                  ) {
+                                    return
+                                  }
+                                  set(s => {
+                                    const base = isExt
+                                      ? s.drag.externalDragActive
+                                        ? s.drag
+                                        : startExternalDrag(e.dataTransfer?.files?.length ?? 0)
+                                      : s.drag.draggingItemId
+                                        ? s.drag
+                                        : draggingItemIdRef
+                                          ? startDragItem(draggingItemIdRef, draggingItemIdsRef)
+                                          : s.drag
+                                    const next = enterDragTarget(base, sat.id, 'satellite')
+                                    return next === s.drag ? s : { drag: next }
+                                  })
+                                }}
+                                onDragLeave={e => {
+                                  if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+                                  set(s => ({ drag: leaveDragTarget(s.drag, sat.id) }))
+                                }}
+                                onDrop={e => {
+                                  const isExt = isExternalFileTransfer(e.dataTransfer)
+                                  const isInt =
+                                    !isExt &&
+                                    isInternalItemTransfer(
+                                      e.dataTransfer,
+                                      draggingItemIdRef || drag.draggingItemId,
+                                    )
+                                  if (!isExt && !isInt) return
+                                  e.preventDefault()
+                                  e.stopPropagation()
+                                  if (isExt) {
+                                    handleExternalDropOnTarget(
+                                      sat.id,
+                                      'satellite',
+                                      Array.from(e.dataTransfer?.files ?? []),
+                                    )
+                                    return
+                                  }
+                                  const custom = e.dataTransfer?.getData(INTERNAL_DRAG_MIME)
+                                  const plain = e.dataTransfer?.getData('text/plain')
+                                  const batchRaw = e.dataTransfer?.getData(INTERNAL_DRAG_BATCH_MIME)
+                                  const transferredId =
+                                    (custom && custom.trim()) || (plain && plain.trim()) || null
+                                  const transferredBatchIds = decodeBatchDragPayload(batchRaw)
+                                  handleDropOnTarget(
+                                    sat.id,
+                                    'satellite',
+                                    transferredId,
+                                    transferredBatchIds.length > 0 ? transferredBatchIds : undefined,
+                                  )
+                                }}
+                              >
+                                <span className="rail-item-left">
+                                  <span
+                                    className="rail-sat-dot"
+                                    style={{ backgroundColor: satPalette.hex }}
+                                    aria-hidden="true"
+                                  />
+                                  <span className="rail-label truncate">
+                                    {sat.pinned && <span className="rail-pin-star">★</span>}
+                                    {sat.name}
+                                  </span>
+                                </span>
+                                {isSatDropActive && !drag.externalDragActive && batchDragCount > 1 ? (
+                                  <span className="rail-drop-batch-pill">移动 {batchDragCount} 项</span>
+                                ) : (
+                                  <span className="rail-count">{satCount}</span>
+                                )}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
                   )
                 })}
               </nav>
@@ -2177,7 +2667,14 @@ function mount(api: Adapter, demo: boolean) {
                 !(e.target as HTMLElement).closest('#singularityStage') &&
                 !(e.target as HTMLElement).closest('.satellite-orb')
               ) {
-                set({ openDrawerTarget: null })
+                set(s => ({
+                  openDrawerTarget: null,
+                  drawerMultiSelectMode: false,
+                  batchSelection:
+                    s.batchSelection.scope === 'drawer'
+                      ? clearBatchSelection()
+                      : s.batchSelection,
+                }))
               }
             }}
           >
@@ -2253,6 +2750,27 @@ function mount(api: Adapter, demo: boolean) {
                 </div>
               )}
 
+              {/* Batch Drag Visual Indicator Badge ("移动 N 项") */}
+              {drag.draggingItemIds.length > 1 && !drag.externalDragActive && (
+                <div
+                  id="batchDragIndicator"
+                  className="batch-drag-indicator"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span className="batch-drag-badge">
+                    移动 {drag.draggingItemIds.length} 项
+                  </span>
+                  <span className="batch-drag-hint">
+                    {drag.dragOverKind === 'staging'
+                      ? '松手移回桌面待整理区'
+                      : drag.dragOverTargetId
+                        ? `松手归类至「${targets.find(t => t.id === drag.dragOverTargetId)?.name ?? '目标星球'}」`
+                        : '拖放至左侧星系主星/卫星、轨道星球或待整理区'}
+                  </span>
+                </div>
+              )}
+
               {/* Central Nebula Crystal Main Planet + Orbiting Satellites + 3D Canvas */}
               <OrbitStage
                 bridgeWrapRef={bridgeWrapRef}
@@ -2264,6 +2782,7 @@ function mount(api: Adapter, demo: boolean) {
                 motionActive={motionActive}
                 appearance={effectiveAppearance}
                 draggingItemId={drag.draggingItemId}
+                draggingBatchCount={drag.draggingItemIds.length}
                 externalDragActive={drag.externalDragActive}
                 dragOverTargetId={drag.dragOverTargetId}
                 shockwaveTick={shockwaveTick}
@@ -2290,6 +2809,10 @@ function mount(api: Adapter, demo: boolean) {
                 hasUsageStats={hasUsageStats}
                 busyClearingUsage={usageStats.busyClearing}
                 draggingItemId={drag.draggingItemId}
+                draggingItemIds={drag.draggingItemIds}
+                batchSelection={batchSelection}
+                multiSelectMode={drawerMultiSelectMode}
+                busyBatchAssign={busyBatchAssign}
                 canPin={Boolean(api.setPinned)}
                 canUpdateTarget={Boolean(api.updateTarget)}
                 canPickExternal={Boolean(api.pickExternalItems)}
@@ -2303,6 +2826,12 @@ function mount(api: Adapter, demo: boolean) {
                 onClose={handleCloseDrawer}
                 onChangeSortMode={handleSelectSortMode}
                 onRequestClearUsage={handleRequestClearUsage}
+                onToggleMultiSelectMode={handleToggleDrawerMultiSelect}
+                onItemSelectionClick={handleDrawerSelectionClick}
+                onSelectAllVisible={handleSelectAllDrawer}
+                onClearSelection={handleClearBatchSelection}
+                onReconcileSelection={handleReconcileDrawerSelection}
+                onBatchAssign={handleBatchAssign}
                 onLaunchItem={launch}
                 onContextMenuItem={handleOpenItemContextMenu}
                 onOpenMissingCleanup={handleOpenMissingCleanup}
@@ -2314,11 +2843,6 @@ function mount(api: Adapter, demo: boolean) {
                 onRemoveExternal={removeExternal}
                 onDragStartItem={beginInternalDrag}
                 onDragEndItem={clearDragState}
-                onCustomizePlanet={() => {
-                  if (activeMain) {
-                    set({ modalMode: { type: 'edit-planet', targetId: activeMain.id } })
-                  }
-                }}
                 onCustomizeSat={handleCustomizeSat}
                 onOpenAddExternal={handleOpenAddExternal}
               />
@@ -2420,11 +2944,15 @@ function mount(api: Adapter, demo: boolean) {
               fileExtQuery={fileExtQuery}
               fileExtExact={fileExtExact}
               draggingItemId={drag.draggingItemId}
+              draggingItemIds={drag.draggingItemIds}
               isStagingDropActive={Boolean(
                 drag.draggingItemId &&
                   drag.dragOverKind === 'staging' &&
                   drag.dragOverTargetId === '__staging__',
               )}
+              batchSelection={batchSelection}
+              multiSelectMode={stagingMultiSelectMode}
+              busyBatchAssign={busyBatchAssign}
               allTargets={targets}
               mainStars={mainStars}
               quickAssignTargetId={quickAssignTarget?.id ?? null}
@@ -2436,6 +2964,12 @@ function mount(api: Adapter, demo: boolean) {
               onChangeSortMode={handleSelectSortMode}
               onRequestClearUsage={handleRequestClearUsage}
               onRefresh={handleRefreshStaging}
+              onToggleMultiSelectMode={handleToggleStagingMultiSelect}
+              onItemSelectionClick={handleStagingSelectionClick}
+              onSelectAllVisible={handleSelectAllStaging}
+              onClearSelection={handleClearBatchSelection}
+              onReconcileSelection={handleReconcileStagingSelection}
+              onBatchAssign={handleBatchAssign}
               onDragStartItem={beginInternalDrag}
               onDragEndItem={clearDragState}
               onDragEnterStaging={handleDragEnterStaging}

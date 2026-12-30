@@ -1,5 +1,6 @@
 export {
   assignItem,
+  assignItemsBatch,
   cleanupMissingItems,
   clearUsageStats,
   commitExternalDrop,
@@ -50,6 +51,8 @@ export {
   type AppErrorCode,
   type AppearanceSettings,
   type AppearanceTheme,
+  type AssignItemsBatchPayload,
+  type AssignItemsBatchResult,
   type AutostartStatus,
   type CleanupMissingItemsPayload,
   type CleanupMissingItemsResult,
