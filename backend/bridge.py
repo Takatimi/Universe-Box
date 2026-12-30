@@ -3,6 +3,7 @@ from pathlib import Path
 import threading
 
 from .hotkey import HotkeyManager
+from .item_meta import ItemMetaManager
 from .launch_profiles import LaunchProfileManager
 from .service import Failure, MESSAGES
 from .settings import Settings
@@ -26,6 +27,7 @@ class Api:
         hotkey=None,
         hide_to_tray=None,
         launch_profiles=None,
+        item_meta=None,
     ):
         self._desktop = desktop
         self._trusted = trusted
@@ -38,6 +40,11 @@ class Api:
             launch_profiles
             if launch_profiles is not None
             else LaunchProfileManager(desktop)
+        )
+        self._item_meta = (
+            item_meta
+            if item_meta is not None
+            else ItemMetaManager(desktop.data_dir)
         )
 
     def get_settings(self, *extra):
@@ -69,6 +76,57 @@ class Api:
         if extra or type(payload) is not dict:
             return _error("INVALID_ARGUMENT", "场景启动参数无效")
         return self._call(self._launch_profiles.launch_target_group, payload)
+
+    def get_item_meta(self, *extra):
+        if extra:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._item_meta.get_meta)
+
+    def set_item_meta(self, payload=None, *extra):
+        if extra or type(payload) is not dict:
+            return _error("INVALID_ARGUMENT", "条目元数据参数无效")
+        return self._call(self._item_meta.set_meta, payload)
+
+    def reveal_item_in_explorer(self, item_id=None, *extra):
+        if extra or type(item_id) is not str:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._desktop.reveal_item_in_explorer, item_id)
+
+    def open_item_as_admin(self, item_id=None, *extra):
+        if extra or type(item_id) is not str:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._desktop.open_item_as_admin, item_id)
+
+    def copy_item_path(self, item_id=None, *extra):
+        if extra or type(item_id) is not str:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._desktop.copy_item_path, item_id)
+
+    def relocate_missing_item(self, payload=None, *extra):
+        if extra or type(payload) is not dict:
+            return _error("INVALID_ARGUMENT", "重新定位参数无效")
+        return self._call(
+            self._desktop.relocate_missing_item,
+            payload,
+            mutates=lambda res: isinstance(res, dict) and not res.get("cancelled", False),
+        )
+
+    def cleanup_missing_items(self, payload=None, *extra):
+        if extra or (payload is not None and type(payload) is not dict):
+            return _error("INVALID_ARGUMENT", "清理失联项参数无效")
+        return self._call(
+            self._do_cleanup_missing_items,
+            payload,
+            mutates=lambda res: isinstance(res, dict) and res.get("removed_count", 0) > 0,
+        )
+
+    def _do_cleanup_missing_items(self, payload):
+        result = self._desktop.cleanup_missing_items(payload)
+        removed_ids = result.get("removed_ids") or []
+        if removed_ids:
+            self._launch_profiles.remove_items(removed_ids)
+            self._item_meta.remove_items(removed_ids)
+        return result
 
     def hide_to_tray(self, *extra):
         if extra:
@@ -103,7 +161,8 @@ class Api:
             if not self._trusted():
                 raise Failure("NOT_READY")
             result = function(*args)
-            if mutates:
+            should_notify = mutates(result) if callable(mutates) else bool(mutates)
+            if should_notify:
                 self._changed()
             return dict(ok=True, data=result)
         except Failure as exc:

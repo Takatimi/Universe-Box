@@ -391,3 +391,26 @@ class LaunchProfileManager:
             )
         finally:
             self._busy_lock.release()
+
+    def remove_items(self, item_ids):
+        to_remove = {iid for iid in item_ids if valid(iid)}
+        if not to_remove:
+            return 0
+        with self._lock:
+            path = self.path
+            try:
+                _check_regular_not_reparse(path)
+            except (FileNotFoundError, Failure, OSError):
+                return 0
+            stored = self._read_unlocked()
+            removed = 0
+            for cfg in stored["targets"].values():
+                before = len(cfg["item_ids"])
+                if before:
+                    filtered = [iid for iid in cfg["item_ids"] if iid not in to_remove]
+                    if len(filtered) != before:
+                        cfg["item_ids"] = filtered
+                        removed += before - len(filtered)
+            if removed > 0:
+                self._write_unlocked(stored)
+            return removed
