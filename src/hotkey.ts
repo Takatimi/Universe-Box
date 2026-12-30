@@ -489,6 +489,7 @@ export type EscapePriorityContext = {
   contextMenuOpen?: boolean
   itemMetaModalOpen?: boolean
   missingCleanupOpen?: boolean
+  usageClearConfirmOpen?: boolean
   launchConfirmOpen?: boolean
   launchConfigOpen?: boolean
   settingsOpen: boolean
@@ -503,6 +504,7 @@ export type EscapePriorityAction =
   | 'close-context-menu'
   | 'close-item-meta-modal'
   | 'close-missing-cleanup'
+  | 'close-usage-clear-confirm'
   | 'close-launch-confirm'
   | 'close-launch-config'
   | 'close-settings'
@@ -526,6 +528,7 @@ export function resolveEscapeAction(ctx: EscapePriorityContext): EscapePriorityA
   if (ctx.contextMenuOpen) return 'close-context-menu'
   if (ctx.itemMetaModalOpen) return 'close-item-meta-modal'
   if (ctx.missingCleanupOpen) return 'close-missing-cleanup'
+  if (ctx.usageClearConfirmOpen) return 'close-usage-clear-confirm'
   if (ctx.launchConfirmOpen) return 'close-launch-confirm'
   if (ctx.launchConfigOpen) return 'close-launch-config'
   if (ctx.settingsOpen) return 'close-settings'

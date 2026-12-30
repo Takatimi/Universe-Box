@@ -10,7 +10,7 @@ import {
   Search,
   Trash2,
 } from 'lucide-react'
-import type { DesktopItem, Target, Workspace } from './native/types'
+import type { DesktopItem, Target, UsageSortMode, Workspace } from './native/types'
 import { getPlanetVisualType } from './bridgeTheme'
 import {
   buildItemTooltip,
@@ -18,15 +18,33 @@ import {
   resolveItemSingleLineNote,
   type ItemMetaMap,
 } from './itemMeta'
-import { searchWorkspace, type MatchType, type WorkspaceSearchHit } from './pinyinSearch'
+import {
+  buildQuickUsageSearchHits,
+  searchWorkspace,
+  type MatchType,
+  type WorkspaceSearchHit,
+} from './pinyinSearch'
+import {
+  formatRelativeTimeHint,
+  formatUsageCountBadge,
+  formatUsageTooltipSummary,
+  getItemUsageStat,
+  resolveEmptySearchUsageMode,
+  SEARCH_SORT_MODE_OPTIONS,
+  type SearchSortMode,
+  type UsageStatsMap,
+} from './usageStats'
 
 type Props = {
   inputRef: RefObject<HTMLInputElement | null>
   query?: string
   onQueryChange?: (next: string) => void
+  openSignal?: number
   activeMain: Target | undefined
   workspace: Workspace | undefined
   itemMetaMap?: ItemMetaMap
+  usageStatsMap?: UsageStatsMap
+  globalSortMode?: UsageSortMode
   onEditPlanet: () => void
   onSelectTarget: (target: Target) => void
   onLaunchItem: (item: DesktopItem) => void
@@ -46,9 +64,12 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
   inputRef,
   query: controlledQuery,
   onQueryChange,
+  openSignal = 0,
   activeMain,
   workspace,
   itemMetaMap,
+  usageStatsMap,
+  globalSortMode = 'default',
   onEditPlanet,
   onSelectTarget,
   onLaunchItem,
@@ -67,29 +88,56 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
   }
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
+  const [searchSortMode, setSearchSortMode] = useState<SearchSortMode>('relevance')
   const wrapRef = useRef<HTMLDivElement>(null)
+  const prevQueryRef = useRef(query)
 
   const planetType = useMemo(
     () => getPlanetVisualType(activeMain?.planetTheme, activeMain?.id),
     [activeMain?.planetTheme, activeMain?.id],
   )
 
+  const emptyUsageMode = resolveEmptySearchUsageMode(searchSortMode, globalSortMode)
+
+  const quickUsageHits = useMemo<WorkspaceSearchHit[]>(() => {
+    if (!workspace || query.trim().length > 0) return []
+    return buildQuickUsageSearchHits(workspace, usageStatsMap, emptyUsageMode, 12)
+  }, [workspace, query, usageStatsMap, emptyUsageMode])
+
   const searchResult = useMemo<{ hits: WorkspaceSearchHit[]; elapsedMs: string }>(() => {
     if (!workspace || !query.trim()) {
       return { hits: [], elapsedMs: '0.2' }
     }
     const t0 = performance.now()
-    const hits = searchWorkspace(workspace, query, 24, itemMetaMap)
+    const hits = searchWorkspace(workspace, query, 24, itemMetaMap, {
+      usageStatsMap,
+      sortMode: searchSortMode,
+    })
     const elapsedMs = Math.max(0.2, performance.now() - t0).toFixed(1)
     return { hits, elapsedMs }
-  }, [workspace, query, itemMetaMap])
+  }, [workspace, query, itemMetaMap, usageStatsMap, searchSortMode])
+
+  const isEmptyQuery = query.trim().length === 0
+  const displayedHits = isEmptyQuery ? quickUsageHits : searchResult.hits
 
   useEffect(() => {
     setActiveIndex(0)
-    if (!query) {
+    const hadQuery = prevQueryRef.current.length > 0
+    prevQueryRef.current = query
+    if (!query && hadQuery) {
       setDropdownOpen(false)
     }
   }, [query])
+
+  useEffect(() => {
+    setActiveIndex(0)
+  }, [searchSortMode])
+
+  useEffect(() => {
+    if (openSignal > 0 && (query.trim().length > 0 || quickUsageHits.length > 0)) {
+      setDropdownOpen(true)
+    }
+  }, [openSignal, query, quickUsageHits.length])
 
   useEffect(() => {
     if (!dropdownOpen) return
@@ -114,7 +162,7 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
     setDropdownOpen(false)
   }
 
-  const showDropdown = dropdownOpen && query.trim().length > 0
+  const showDropdown = dropdownOpen && (!isEmptyQuery || quickUsageHits.length > 0)
 
   return (
     <div ref={wrapRef} className="telemetry-bar-wrap">
@@ -156,24 +204,30 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
             aria-label="极速离线拼音搜索"
             className="telemetry-search-input"
             onFocus={() => {
-              if (query.trim()) setDropdownOpen(true)
+              if (query.trim() || quickUsageHits.length > 0) setDropdownOpen(true)
             }}
             onChange={e => {
               setQuery(e.target.value)
               setDropdownOpen(true)
             }}
             onKeyDown={e => {
-              if (e.key === 'ArrowDown' && searchResult.hits.length > 0) {
+              if (e.key === 'Escape' && dropdownOpen && isEmptyQuery) {
+                e.preventDefault()
+                e.stopPropagation()
+                e.nativeEvent.stopImmediatePropagation()
+                setDropdownOpen(false)
+                inputRef.current?.blur()
+              } else if (e.key === 'ArrowDown' && displayedHits.length > 0) {
                 e.preventDefault()
                 setDropdownOpen(true)
-                setActiveIndex(i => (i + 1) % searchResult.hits.length)
-              } else if (e.key === 'ArrowUp' && searchResult.hits.length > 0) {
+                setActiveIndex(i => (i + 1) % displayedHits.length)
+              } else if (e.key === 'ArrowUp' && displayedHits.length > 0) {
                 e.preventDefault()
                 setDropdownOpen(true)
-                setActiveIndex(i => (i - 1 + searchResult.hits.length) % searchResult.hits.length)
-              } else if (e.key === 'Enter' && searchResult.hits[activeIndex]) {
+                setActiveIndex(i => (i - 1 + displayedHits.length) % displayedHits.length)
+              } else if (e.key === 'Enter' && displayedHits[activeIndex]) {
                 e.preventDefault()
-                activateHit(searchResult.hits[activeIndex])
+                activateHit(displayedHits[activeIndex])
               }
             }}
           />
@@ -184,14 +238,44 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
       {showDropdown && (
         <div id="searchDropdown" className="search-dropdown" role="listbox" aria-label="拼音搜索结果">
           <div id="searchMeta" className="search-meta">
-            <span>匹配 {searchResult.hits.length} 项（纯离线拼音）</span>
-            <span className="search-ms">{searchResult.elapsedMs} ms</span>
+            <span className="search-meta-summary truncate">
+              {isEmptyQuery
+                ? `${emptyUsageMode === 'recent' ? '最近打开' : '最常使用'}快捷直达 (${displayedHits.length} 项)`
+                : `匹配 ${displayedHits.length} 项（纯离线拼音）`}
+            </span>
+            <div className="search-meta-right">
+              <div
+                id="searchSortControl"
+                className="search-sort-group"
+                role="group"
+                aria-label="搜索结果排序"
+              >
+                {SEARCH_SORT_MODE_OPTIONS.map(opt => {
+                  const active = searchSortMode === opt.id
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-search-sort={opt.id}
+                      aria-pressed={active}
+                      title={opt.title}
+                      className={`search-sort-btn${active ? ' is-active' : ''}`}
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={() => setSearchSortMode(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  )
+                })}
+              </div>
+              {!isEmptyQuery && <span className="search-ms">{searchResult.elapsedMs} ms</span>}
+            </div>
           </div>
           <div id="searchResults" className="search-results custom-scroll">
-            {searchResult.hits.length === 0 ? (
+            {displayedHits.length === 0 ? (
               <div className="search-empty">未找到与“{query.trim()}”匹配的星球或文件</div>
             ) : (
-              searchResult.hits.map((hit, idx) => {
+              displayedHits.map((hit, idx) => {
                 const isActive = idx === activeIndex
                 if (hit.kind === 'target') {
                   return (
@@ -235,8 +319,17 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
                 const displayName = resolveItemDisplayName(hit.item, itemMetaMap)
                 const singleLineNote = resolveItemSingleLineNote(hit.item, itemMetaMap)
                 const isAliased = displayName !== hit.item.name
-                const matchLabel =
-                  hit.matchedBy === 'alias'
+                const usageStat = getItemUsageStat(usageStatsMap, hit.item.id)
+                const usageCountBadge = formatUsageCountBadge(usageStat)
+                const usageRelTime = usageStat
+                  ? formatRelativeTimeHint(usageStat.last_opened_at)
+                  : null
+                const usageSummary = formatUsageTooltipSummary(usageStat)
+                const matchLabel = isEmptyQuery
+                  ? emptyUsageMode === 'recent'
+                    ? (usageRelTime ?? '最近')
+                    : (usageCountBadge ?? '常用')
+                  : hit.matchedBy === 'alias'
                     ? '别名'
                     : hit.matchedBy === 'note'
                       ? '备注'
@@ -244,7 +337,9 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
                 const hitTooltip = buildItemTooltip(
                   hit.item,
                   itemMetaMap,
-                  '点击启动，右键打开实用菜单',
+                  usageSummary
+                    ? `${usageSummary} · 点击启动，右键打开实用菜单`
+                    : '点击启动，右键打开实用菜单',
                 )
 
                 return (
@@ -289,6 +384,9 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
                           {hit.targetName}
                           {isAliased ? ` · 原名：${hit.item.name}` : ''}
                           {singleLineNote ? ` · ${singleLineNote}` : ''}
+                          {usageRelTime && (searchSortMode === 'recent' || isEmptyQuery)
+                            ? ` · ${usageRelTime}`
+                            : ''}
                           {hit.item.source === 'external' ? ' · 外部快捷方式' : ''}
                           {hit.item.missing
                             ? hit.item.source === 'external'
@@ -297,6 +395,15 @@ export const TelemetrySearchBar = memo(function TelemetrySearchBar({
                             : ''}
                         </span>
                       </span>
+                      {usageCountBadge && !(isEmptyQuery && emptyUsageMode === 'most_used') && (
+                        <span
+                          className="usage-count-badge"
+                          data-usage-badge="true"
+                          title={usageSummary ?? undefined}
+                        >
+                          {usageCountBadge}
+                        </span>
+                      )}
                       <span className="search-match-tag">{matchLabel}</span>
                       <span className="search-action-pill">
                         {hit.item.missing ? '定位' : '启动'}

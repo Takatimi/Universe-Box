@@ -5,6 +5,7 @@ import type {
   AutostartStatus,
   CleanupMissingItemsPayload,
   CleanupMissingItemsResult,
+  ClearUsageStatsPayload,
   CopyItemPathResult,
   DesktopItem,
   DesktopItemCategory,
@@ -32,10 +33,14 @@ import type {
   SetItemMetaResult,
   SetLaunchProfilePayload,
   SetLaunchProfileResult,
+  SetSortModePayload,
   SettingsSnapshot,
   Target,
   TargetPatch,
   TargetRole,
+  UsageSortMode,
+  UsageStatEntry,
+  UsageStatsState,
   WindowVisibilityChanged,
   Workspace,
 } from './types';
@@ -92,6 +97,13 @@ const MAX_ITEM_NOTE_LENGTH = 200;
 const ALLOWED_SET_ITEM_META_KEYS: ReadonlySet<string> = new Set(['item_id', 'alias', 'note']);
 const ALLOWED_RELOCATE_MISSING_KEYS: ReadonlySet<string> = new Set(['item_id', 'new_path']);
 const ALLOWED_CLEANUP_MISSING_KEYS: ReadonlySet<string> = new Set(['item_ids']);
+const VALID_USAGE_SORT_MODES: ReadonlySet<UsageSortMode> = new Set<UsageSortMode>([
+  'default',
+  'most_used',
+  'recent',
+]);
+const ALLOWED_SET_SORT_MODE_KEYS: ReadonlySet<string> = new Set(['sort_mode']);
+const ALLOWED_CLEAR_USAGE_STATS_KEYS: ReadonlySet<string> = new Set(['item_id']);
 const NOTE_CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const ALLOWED_HOTKEY_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
   'enabled',
@@ -1389,4 +1401,119 @@ export function validateCleanupMissingItemsResult(
     result.snapshot = validateWorkspace(value.snapshot, operation);
   }
   return result;
+}
+
+export function assertValidSetSortModePayload(
+  value: unknown,
+  operation: string,
+): SetSortModePayload {
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'set_sort_mode payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_SET_SORT_MODE_KEYS.has(key)) {
+      invalidArgument(operation, `set_sort_mode payload contains unsupported field "${key}"`);
+    }
+  }
+  if (
+    typeof value.sort_mode !== 'string' ||
+    !VALID_USAGE_SORT_MODES.has(value.sort_mode as UsageSortMode)
+  ) {
+    invalidArgument(operation, 'sort_mode must be "default", "most_used", or "recent"');
+  }
+  return {
+    sort_mode: value.sort_mode as UsageSortMode,
+  };
+}
+
+export function assertValidClearUsageStatsPayload(
+  value: unknown,
+  operation: string,
+): ClearUsageStatsPayload {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'clear_usage_stats payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_CLEAR_USAGE_STATS_KEYS.has(key)) {
+      invalidArgument(operation, `clear_usage_stats payload contains unsupported field "${key}"`);
+    }
+  }
+  if (value.item_id === undefined || value.item_id === null) {
+    return {};
+  }
+  if (typeof value.item_id !== 'string' || value.item_id.trim().length === 0) {
+    invalidArgument(operation, 'item_id must be a non-empty string when provided');
+  }
+  return {
+    item_id: value.item_id.trim(),
+  };
+}
+
+function validateUsageStatEntry(
+  value: unknown,
+  operation: string,
+  itemKey: string,
+): UsageStatEntry {
+  if (!isRecord(value)) {
+    invalidResponse(operation, `usage stats entry "${itemKey}" must be an object`);
+  }
+  if (
+    typeof value.launch_count !== 'number' ||
+    !Number.isInteger(value.launch_count) ||
+    value.launch_count < 0
+  ) {
+    invalidResponse(
+      operation,
+      `usage stats "${itemKey}".launch_count must be a non-negative integer`,
+    );
+  }
+  if (!isFiniteNumber(value.last_opened_at) || value.last_opened_at < 0) {
+    invalidResponse(
+      operation,
+      `usage stats "${itemKey}".last_opened_at must be a non-negative finite number`,
+    );
+  }
+  return {
+    launch_count: value.launch_count,
+    last_opened_at: value.last_opened_at,
+  };
+}
+
+export function validateUsageStatsState(
+  value: unknown,
+  operation: string,
+): UsageStatsState {
+  if (!isRecord(value)) {
+    invalidResponse(operation, `${operation} response must be an object`);
+  }
+  if (typeof value.version !== 'number' || !Number.isInteger(value.version) || value.version < 1) {
+    invalidResponse(operation, `${operation} response.version must be a positive integer`);
+  }
+  if (
+    typeof value.sort_mode !== 'string' ||
+    !VALID_USAGE_SORT_MODES.has(value.sort_mode as UsageSortMode)
+  ) {
+    invalidResponse(
+      operation,
+      `${operation} response.sort_mode must be "default", "most_used", or "recent"`,
+    );
+  }
+  if (!isRecord(value.items)) {
+    invalidResponse(operation, `${operation} response.items must be an object`);
+  }
+  const items: Record<string, UsageStatEntry> = {};
+  for (const [key, entry] of Object.entries(value.items)) {
+    if (key.trim().length === 0) {
+      invalidResponse(operation, `${operation} response.items key must be a non-empty string`);
+    }
+    items[key] = validateUsageStatEntry(entry, operation, key);
+  }
+  return {
+    version: value.version,
+    sort_mode: value.sort_mode as UsageSortMode,
+    items,
+  };
 }

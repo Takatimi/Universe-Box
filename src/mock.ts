@@ -4,6 +4,7 @@
   AutostartStatus,
   CleanupMissingItemsPayload,
   CleanupMissingItemsResult,
+  ClearUsageStatsPayload,
   CopyItemPathResult,
   DesktopItem,
   HideToTrayResult,
@@ -26,10 +27,14 @@
   SetItemMetaResult,
   SetLaunchProfilePayload,
   SetLaunchProfileResult,
+  SetSortModePayload,
   SettingsSnapshot,
   Target,
   TargetPatch,
   TargetRole,
+  UsageSortMode,
+  UsageStatEntry,
+  UsageStatsState,
   Workspace,
 } from './native/types'
 import { resolveItemCategory } from './dragClassify.ts'
@@ -239,6 +244,43 @@ let mockAdminCancelled = false
 let mockRelocateCancelled = false
 let mockCustomPaths: Record<string, string> = {}
 
+const VALID_MOCK_SORT_MODES = new Set<UsageSortMode>(['default', 'most_used', 'recent'])
+
+function createDefaultUsageStats(): UsageStatsState {
+  return {
+    version: 1,
+    sort_mode: 'default',
+    items: {},
+  }
+}
+
+let mockUsageStats: UsageStatsState = createDefaultUsageStats()
+let mockUsageClockSeq = 0
+
+function cloneUsageStats(): UsageStatsState {
+  const clonedItems: Record<string, UsageStatEntry> = {}
+  for (const [id, entry] of Object.entries(mockUsageStats.items)) {
+    clonedItems[id] = {
+      launch_count: entry.launch_count,
+      last_opened_at: entry.last_opened_at,
+    }
+  }
+  return {
+    version: mockUsageStats.version,
+    sort_mode: mockUsageStats.sort_mode,
+    items: clonedItems,
+  }
+}
+
+function recordMockUsage(itemId: string) {
+  const prev = mockUsageStats.items[itemId]
+  const nowTs = Date.now() + mockUsageClockSeq++
+  mockUsageStats.items[itemId] = {
+    launch_count: (prev?.launch_count ?? 0) + 1,
+    last_opened_at: Math.max(prev?.last_opened_at ?? 0, nowTs),
+  }
+}
+
 function cloneItemMetaMap(): Record<string, ItemMetaEntry> {
   const cloned: Record<string, ItemMetaEntry> = {}
   for (const [key, entry] of Object.entries(mockItemMeta)) {
@@ -324,6 +366,29 @@ export function resetMockWorkspace() {
   mockAdminCancelled = false
   mockRelocateCancelled = false
   mockCustomPaths = {}
+  mockUsageStats = createDefaultUsageStats()
+  mockUsageClockSeq = 0
+}
+
+export function resetMockUsageStats() {
+  mockUsageStats = createDefaultUsageStats()
+  mockUsageClockSeq = 0
+}
+
+export function configureMockUsageStatsForTest(patch: Partial<UsageStatsState>) {
+  if (patch.sort_mode && VALID_MOCK_SORT_MODES.has(patch.sort_mode)) {
+    mockUsageStats.sort_mode = patch.sort_mode
+  }
+  if (patch.items) {
+    const next: Record<string, UsageStatEntry> = {}
+    for (const [id, entry] of Object.entries(patch.items)) {
+      next[id] = {
+        launch_count: entry.launch_count,
+        last_opened_at: entry.last_opened_at,
+      }
+    }
+    mockUsageStats.items = next
+  }
 }
 
 export function resetMockItemMeta() {
@@ -407,6 +472,7 @@ export async function launchItem(itemId: string): Promise<void> {
   if (item.missing) {
     throw makeError('ITEM_NOT_FOUND', '外部原件已失联，无法启动')
   }
+  recordMockUsage(itemId)
 }
 
 export async function createTarget(
@@ -667,6 +733,7 @@ export async function removeExternalItem(itemId: string): Promise<Workspace> {
     throw makeError('INVALID_ARGUMENT', '仅支持移除外部引用条目')
   }
   items = items.filter(i => i.id !== itemId)
+  delete mockUsageStats.items[itemId]
   return cloneWorkspace()
 }
 
@@ -940,6 +1007,7 @@ export async function launchTargetGroup(
       continue
     }
     launched++
+    recordMockUsage(item.id)
     results.push({
       id: item.id,
       name: item.name,
@@ -1031,6 +1099,7 @@ export async function openItemAsAdmin(itemId: string): Promise<OpenItemAsAdminRe
   if (mockAdminCancelled) {
     return { ok: false, cancelled: true }
   }
+  recordMockUsage(itemId)
   return { ok: true, cancelled: false }
 }
 
@@ -1129,6 +1198,7 @@ export async function cleanupMissingItems(
     for (const id of removedIds) {
       delete mockItemMeta[id]
       delete mockCustomPaths[id]
+      delete mockUsageStats.items[id]
     }
   }
 
@@ -1138,4 +1208,41 @@ export async function cleanupMissingItems(
     skipped_ids: skippedIds,
     snapshot: cloneWorkspace(),
   }
+}
+
+export async function getUsageStats(): Promise<UsageStatsState> {
+  return cloneUsageStats()
+}
+
+export async function setSortMode(payload: SetSortModePayload): Promise<UsageStatsState> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw makeError('INVALID_ARGUMENT', '排序参数无效')
+  }
+  if (
+    typeof payload.sort_mode !== 'string' ||
+    !VALID_MOCK_SORT_MODES.has(payload.sort_mode as UsageSortMode)
+  ) {
+    throw makeError('INVALID_ARGUMENT', '排序模式需为 default、most_used 或 recent')
+  }
+  mockUsageStats.sort_mode = payload.sort_mode as UsageSortMode
+  return cloneUsageStats()
+}
+
+export async function clearUsageStats(
+  payload?: ClearUsageStatsPayload,
+): Promise<UsageStatsState> {
+  if (payload !== undefined && payload !== null) {
+    if (typeof payload !== 'object' || Array.isArray(payload)) {
+      throw makeError('INVALID_ARGUMENT', '清空统计参数无效')
+    }
+    if (payload.item_id !== undefined && payload.item_id !== null) {
+      if (typeof payload.item_id !== 'string' || payload.item_id.trim().length === 0) {
+        throw makeError('INVALID_ARGUMENT', '条目 ID 不能为空')
+      }
+      delete mockUsageStats.items[payload.item_id.trim()]
+      return cloneUsageStats()
+    }
+  }
+  mockUsageStats.items = {}
+  return cloneUsageStats()
 }
