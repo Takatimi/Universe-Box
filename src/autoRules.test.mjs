@@ -550,6 +550,59 @@ test('native bridge contract & validators for all 4 auto-rules methods (both pre
     'preview_auto_classify',
     'apply_auto_classify',
   ])
+
+  // Real backend save_auto_rules envelope shape ({ config, suggestions, totalUnassigned, matchedCount })
+  // and 48-char rule name / keyword contract alignment
+  const longName = '规'.repeat(48)
+  const longKw = '关'.repeat(48)
+  const longRule = {
+    id: 'rule-max48',
+    name: longName,
+    enabled: true,
+    targetId: 'work',
+    extensions: ['.pdf'],
+    keywords: [longKw],
+    matchMode: 'all',
+  }
+  await withMockPyWebview(
+    {
+      save_auto_rules: async payload => ({
+        ok: true,
+        data: {
+          config: {
+            version: 1,
+            autoApplyOnNew: Boolean(payload.autoApplyOnNew),
+            rules: payload.rules,
+            maxRules: 64,
+          },
+          suggestions: [sampleSuggestion],
+          totalUnassigned: 3,
+          matchedCount: 1,
+        },
+      }),
+      preview_auto_classify: async () => ({
+        ok: true,
+        data: {
+          suggestions: [sampleSuggestion],
+          totalUnassigned: 3,
+          matchedCount: 1,
+        },
+      }),
+    },
+    async () => {
+      const savedWrapped = await saveAutoRules({ autoApplyOnNew: false, rules: [longRule] })
+      assert.equal(savedWrapped.version, 1)
+      assert.equal(savedWrapped.autoApplyOnNew, false)
+      assert.equal(savedWrapped.rules.length, 1)
+      assert.equal(savedWrapped.rules[0].name, longName)
+      assert.equal(savedWrapped.rules[0].keywords[0], longKw)
+
+      const prevWithMatched = await previewAutoClassify()
+      assert.equal(prevWithMatched.totalUnassigned, 3)
+      assert.equal(prevWithMatched.matchedCount, 1)
+      assert.equal(prevWithMatched.suggestions.length, 1)
+    },
+  )
 })
 
 test('offline mock 4-API round-trip, autoApplyOnNew on new desktop items, and controller graceful fallback', async () => {

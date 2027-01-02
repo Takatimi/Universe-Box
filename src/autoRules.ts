@@ -16,9 +16,9 @@ import type {
 import { normalizeFileExtension, resolveItemCategory } from './dragClassify.ts'
 
 export const MAX_AUTO_RULES = 64 as const
-export const MAX_AUTO_RULE_NAME_LENGTH = 40
+export const MAX_AUTO_RULE_NAME_LENGTH = 48
 export const MAX_AUTO_RULE_EXT_LENGTH = 20
-export const MAX_AUTO_RULE_KEYWORD_LENGTH = 40
+export const MAX_AUTO_RULE_KEYWORD_LENGTH = 48
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 const INVALID_EXT_CHARS_RE = /[\s/\\:*?"<>|]/

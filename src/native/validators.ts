@@ -137,10 +137,12 @@ const ALLOWED_PREVIEW_AUTO_CLASSIFY_KEYS: ReadonlySet<string> = new Set(['rules'
 const ALLOWED_APPLY_AUTO_CLASSIFY_KEYS: ReadonlySet<string> = new Set(['itemIds', 'ruleId']);
 const AUTO_RULE_EXT_INVALID_CHARS = /[\s/\\:*?"<>|]/;
 const MAX_AUTO_RULES_COUNT = 64;
-const MAX_AUTO_RULE_NAME_LEN = 40;
+const MAX_AUTO_RULE_NAME_LEN = 48;
 const MAX_AUTO_RULE_ID_LEN = 64;
 const MAX_AUTO_RULE_EXT_LEN = 20;
-const MAX_AUTO_RULE_KEYWORD_LEN = 40;
+const MAX_AUTO_RULE_EXTENSIONS_COUNT = 32;
+const MAX_AUTO_RULE_KEYWORDS_COUNT = 32;
+const MAX_AUTO_RULE_KEYWORD_LEN = 48;
 const NOTE_CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const ALLOWED_HOTKEY_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
   'enabled',
@@ -1681,6 +1683,12 @@ function parseAutoClassifyRule(
   if (!Array.isArray(value.extensions)) {
     fail(operation, `rules[${index}].extensions must be an array`);
   }
+  if (value.extensions.length > MAX_AUTO_RULE_EXTENSIONS_COUNT) {
+    fail(
+      operation,
+      `rules[${index}].extensions cannot exceed ${MAX_AUTO_RULE_EXTENSIONS_COUNT} entries`,
+    );
+  }
   const extensions: string[] = [];
   const extSeen = new Set<string>();
   for (let i = 0; i < value.extensions.length; i++) {
@@ -1705,6 +1713,12 @@ function parseAutoClassifyRule(
   }
   if (!Array.isArray(value.keywords)) {
     fail(operation, `rules[${index}].keywords must be an array`);
+  }
+  if (value.keywords.length > MAX_AUTO_RULE_KEYWORDS_COUNT) {
+    fail(
+      operation,
+      `rules[${index}].keywords cannot exceed ${MAX_AUTO_RULE_KEYWORDS_COUNT} entries`,
+    );
   }
   const keywords: string[] = [];
   const kwSeen = new Set<string>();
@@ -1824,6 +1838,49 @@ export function validateAutoRulesConfig(
   };
 }
 
+export function validateSaveAutoRulesResponse(
+  value: unknown,
+  operation: string,
+): AutoRulesConfig {
+  if (isRecord(value) && value.version === undefined && isRecord(value.config)) {
+    const config = validateAutoRulesConfig(value.config, operation);
+    if (value.suggestions !== undefined) {
+      if (!Array.isArray(value.suggestions)) {
+        invalidResponse(operation, `${operation} response.suggestions must be an array`);
+      }
+      value.suggestions.forEach((entry, idx) =>
+        validateAutoClassifySuggestion(entry, operation, idx),
+      );
+    }
+    if (value.totalUnassigned !== undefined) {
+      if (
+        typeof value.totalUnassigned !== 'number' ||
+        !Number.isInteger(value.totalUnassigned) ||
+        value.totalUnassigned < 0
+      ) {
+        invalidResponse(
+          operation,
+          `${operation} response.totalUnassigned must be a non-negative integer`,
+        );
+      }
+    }
+    if (value.matchedCount !== undefined) {
+      if (
+        typeof value.matchedCount !== 'number' ||
+        !Number.isInteger(value.matchedCount) ||
+        value.matchedCount < 0
+      ) {
+        invalidResponse(
+          operation,
+          `${operation} response.matchedCount must be a non-negative integer`,
+        );
+      }
+    }
+    return config;
+  }
+  return validateAutoRulesConfig(value, operation);
+}
+
 export function assertValidPreviewAutoClassifyPayload(
   value: unknown,
   operation: string,
@@ -1925,6 +1982,19 @@ export function validatePreviewAutoClassifyResult(
       );
     }
     result.totalUnassigned = value.totalUnassigned;
+  }
+  if (value.matchedCount !== undefined) {
+    if (
+      typeof value.matchedCount !== 'number' ||
+      !Number.isInteger(value.matchedCount) ||
+      value.matchedCount < 0
+    ) {
+      invalidResponse(
+        operation,
+        'preview_auto_classify response.matchedCount must be a non-negative integer',
+      );
+    }
+    result.matchedCount = value.matchedCount;
   }
   return result;
 }

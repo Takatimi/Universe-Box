@@ -1400,8 +1400,8 @@ function sanitizeMockAutoRules(rawRules: AutoClassifyRule[]): AutoClassifyRule[]
     if (!id || seenIds.has(id)) {
       throw makeError('INVALID_ARGUMENT', '规则 ID 无效或重复')
     }
-    if (!name || name.length > 40 || CONTROL_CHAR_PATTERN.test(name)) {
-      throw makeError('INVALID_ARGUMENT', '规则名称需在 1 到 40 个字符之间')
+    if (!name || name.length > 48 || CONTROL_CHAR_PATTERN.test(name)) {
+      throw makeError('INVALID_ARGUMENT', '规则名称需在 1 到 48 个字符之间')
     }
     if (!targetId) {
       throw makeError('INVALID_ARGUMENT', '目标星球不能为空')
@@ -1428,7 +1428,7 @@ function sanitizeMockAutoRules(rawRules: AutoClassifyRule[]): AutoClassifyRule[]
     const kwSeen = new Set<string>()
     for (const token of Array.isArray(raw.keywords) ? raw.keywords : []) {
       const clean = String(token).trim()
-      if (!clean || clean.length > 40 || CONTROL_CHAR_PATTERN.test(clean)) {
+      if (!clean || clean.length > 48 || CONTROL_CHAR_PATTERN.test(clean)) {
         throw makeError('INVALID_ARGUMENT', '名称关键词格式无效')
       }
       const key = clean.toLowerCase()

@@ -343,6 +343,14 @@ export type PreviewAutoClassifyPayload = {
 export type PreviewAutoClassifyResult = {
   suggestions: AutoClassifySuggestion[];
   totalUnassigned?: number;
+  matchedCount?: number;
+};
+
+export type SaveAutoRulesResult = {
+  config: AutoRulesConfig;
+  suggestions?: AutoClassifySuggestion[];
+  totalUnassigned?: number;
+  matchedCount?: number;
 };
 
 export type ApplyAutoClassifyPayload = {

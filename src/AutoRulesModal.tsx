@@ -516,7 +516,7 @@ export const AutoRulesModal = memo(function AutoRulesModal({
                     id="autoRuleNameInput"
                     type="text"
                     className="modal-input"
-                    maxLength={40}
+                    maxLength={48}
                     placeholder="如：办公文档、设计素材"
                     value={editor.name}
                     onChange={e => {

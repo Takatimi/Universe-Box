@@ -81,6 +81,7 @@ import {
   validatePreviewAutoClassifyResult,
   validateRelocateMissingItemResult,
   validateRevealItemInExplorerResult,
+  validateSaveAutoRulesResponse,
   validateSetItemMetaResult,
   validateSetLaunchProfileResult,
   validateSettingsSnapshot,
@@ -410,7 +411,7 @@ export async function saveAutoRules(
   const command = NATIVE_COMMANDS.SAVE_AUTO_RULES;
   const sanitized = assertValidSaveAutoRulesPayload(payload, command);
   const data = await invokePyWebviewMethod(command, sanitized);
-  return validateAutoRulesConfig(data, command);
+  return validateSaveAutoRulesResponse(data, command);
 }
 
 export async function previewAutoClassify(

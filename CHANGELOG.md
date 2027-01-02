@@ -2,6 +2,32 @@
 
 All notable changes to **Universe Box** are documented in this file.
 
+## [0.4.3] - 2027-01-02
+
+功能 6 离线集成候选版本，在 `0.4.2`（`dbdec08`）多选批量拖放归类、频次排序、右键实用菜单、场景一键启动、全局快捷键与轻量化基线之上新增轻量自动归类规则（按扩展名 / 名称与别名关键词建议或自动归类）。
+
+### Added
+
+- **轻量自动归类规则与独立持久化后端（`74c2d66`）**
+  - 新增 `backend/auto_rules.py`：在隔离用户数据目录独立原子持久化 `%LOCALAPPDATA%\Universe Box\auto_rules.json`（`version: 1`，`MAX_AUTO_RULES = 64`），首次缺失零写入、损坏或重解析点安全降级为默认空配置且不破坏原损坏文件字节，完整保留 `workspace.json`（`SCHEMA_VERSION = 2`）及既有 5 份独立配置文件。
+  - 规则模型 `AutoClassifyRule` 支持稳定 ID（`1..64` `[a-zA-Z0-9_-]`，缺省后端自动生成）、名称（`1..48` 字）、启停标志、目标星球/卫星 ID（保存时校验存在，运行时若目标已删安全跳过）、扩展名（小写带前导 `.` 去重保序，匹配 `^\.[a-z0-9]{1,16}$`，每条最多 32 项）、关键词（去空白不区分大小写去重保序，匹配名称/别名/文件名，每条最多 32 项、每项 `1..48` 字）及 `matchMode`（`"any" | "all"`）；按数组顺序首条命中启用规则胜出，仅评估未归类（`targetId === null`）且非失联（`missing !== true`）条目。
+  - 扩展 `backend/bridge.py` 与 `backend/service.py`：沿用统一 `{ ok, data | error }` 信封新增 4 个白名单桥接方法 `get_auto_rules`、`save_auto_rules`（全量校验非法整批拒绝零写盘，返回 `{ config, suggestions, totalUnassigned, matchedCount }`）、`preview_auto_classify`（支持未保存草稿预览、零写盘、零额外全量扫描）、`apply_auto_classify`（同一把 `Desktop` 锁内二次校验，至多 1 次 `workspace.json` 原子写盘，幂等 0 写盘）；接入工作区级 `autoApplyOnNew`（默认 `false` 零自动写盘；开启时仅作用于新出现且无手动归类/取消归类历史的未归类非失联桌面条目，绝不将用户手动移回待整理区的条目拉回星球）。
+  - 新增后端单元测试 `tests/test_auto_rules.py`、同步更新 `tests/test_bridge.py` 与契约文档 `docs/CONTRACT.md` 第 7 节。
+- **轻量自动归类规则弹窗、待整理区建议条与离线预览前端交互（`1d37484`）**
+  - 新增 `src/autoRules.ts`、`src/AutoRulesModal.tsx`、`src/autoRules.test.mjs` 并扩展 `src/StagingBay.tsx`、`src/main.tsx`、`src/hotkey.ts`、`src/native/*`、`src/mock.ts`、`src/style.css`：提供规则配置弹窗（含办公文档 / 影音图像 / 开发工具 3 套一键预设、规则增删改/启停/优先级上下移动、未保存草稿实时预览与 Tab 焦点陷阱）、待整理区建议条与固定 `22px` 卡片建议标签（保持虚拟列表 0px 高度漂移），并无缝接入 `Esc` 14 级关闭链与离线 mock 降级。
+
+### Fixed
+
+- **前后端契约集成微调（`Takatimi/release-0.4.3`）**：
+  - 兼容对齐 `save_auto_rules` 响应解包：`src/native/validators.ts` 新增 `validateSaveAutoRulesResponse` 并接入 `src/native/commands.ts`，同时兼容后端 `{ config, suggestions, totalUnassigned, matchedCount }` 标准包装体与离线裸 `AutoRulesConfig`，同步在 `validatePreviewAutoClassifyResult` 与 `src/native/types.ts` 校验并透传 `matchedCount`。
+  - 统一规则名称与关键词长度上限为 `48` 字并补充每条规则扩展名/关键词上限 `32` 项校验（对齐 `src/native/validators.ts`、`src/autoRules.ts`、`src/AutoRulesModal.tsx`、`src/mock.ts` 与后端及 `docs/CONTRACT.md`），并在 `src/autoRules.test.mjs` 补充对应契约测试。
+
+### Verification Summary (`v0.4.3` Offline Release Candidate)
+
+- 严格离线集成基线：`dbdec08`（`v0.4.2`）+ `--no-ff` 合入后端 `74c2d66` 与前端 `1d37484`，零冲突，前后端 4 项桥接接口全量核对并完成上述最小契约对齐，`0.1.0`～`0.4.2` 零回退。
+- 版本统一：`package.json`、`src/main.tsx`、`backend/__init__.py` 统一递增为 `0.4.3`，保持 `workspace.json` `SCHEMA_VERSION = 2` 不变。
+- 离线全量验证：两次连续干净离线构建（`tsc --noEmit` + `npm run build` + `node scripts/build-preview.mjs` + `backend.ui.verify_build`）`dist/` 与 `preview/preview.html`（`875833` 字节，SHA-256 `08286546C610A7A607902220E71BD68B0874DF6EDF6BE055EE981C63FAB4940C`）字节与哈希 100% 一致；前端全套 `node --test src/*.test.mjs` 117/117 全部通过；后端 `compileall` 与 `git diff --check` 全绿，Python `unittest` 122/123 通过（功能 6 `tests/test_auto_rules.py` 7/7、`tests/test_bridge.py` 14/14 及全部关联用例 100% 通过；唯一失败项为基线既有宿主环境 WinForms 内核句柄预热用例 `test_host_lightweight.HostLightweightTests.test_real_winforms_invoke_ui_does_not_accumulate_kernel_handles`，单独复跑结果 `623 -> 630` 伴随宿主 `libpng warning: iCCP`，与功能 6 改动无关）。
+
 ## [0.4.2] - 2026-12-30
 
 功能 5 离线集成候选版本，在 `0.4.1`（`b3f171c`）频次排序、右键实用菜单、场景一键启动、全局快捷键与轻量化基线之上新增多选批量拖放归类能力，并优化星球抽屉顶栏两行防溢出布局。
