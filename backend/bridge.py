@@ -2,10 +2,11 @@ import json
 from pathlib import Path
 import threading
 
+from .auto_rules import AutoRulesManager
 from .hotkey import HotkeyManager
 from .item_meta import ItemMetaManager
 from .launch_profiles import LaunchProfileManager
-from .service import Failure, MESSAGES, valid
+from .service import Desktop, Failure, MESSAGES, valid
 from .settings import Settings
 from .usage_stats import UsageStatsManager
 
@@ -30,6 +31,7 @@ class Api:
         launch_profiles=None,
         item_meta=None,
         usage_stats=None,
+        auto_rules=None,
     ):
         self._desktop = desktop
         self._trusted = trusted
@@ -53,6 +55,13 @@ class Api:
             if usage_stats is not None
             else UsageStatsManager(desktop.data_dir)
         )
+        self._auto_rules = (
+            auto_rules
+            if auto_rules is not None
+            else AutoRulesManager(desktop, item_meta=self._item_meta)
+        )
+        if isinstance(desktop, Desktop):
+            desktop._auto_rules = self._auto_rules
 
     def get_settings(self, *extra):
         if extra:
@@ -112,6 +121,30 @@ class Api:
         if extra or (payload is not None and type(payload) is not dict):
             return _error("INVALID_ARGUMENT", "清理使用统计参数无效")
         return self._call(self._usage_stats.clear_stats, payload)
+
+    def get_auto_rules(self, *extra):
+        if extra:
+            return _error("INVALID_ARGUMENT")
+        return self._call(self._auto_rules.get_rules)
+
+    def save_auto_rules(self, payload=None, *extra):
+        if extra or type(payload) is not dict:
+            return _error("INVALID_ARGUMENT", "自动归类规则参数无效")
+        return self._call(self._auto_rules.save_rules, payload)
+
+    def preview_auto_classify(self, payload=None, *extra):
+        if extra or (payload is not None and type(payload) is not dict):
+            return _error("INVALID_ARGUMENT", "自动归类预览参数无效")
+        return self._call(self._auto_rules.preview, payload)
+
+    def apply_auto_classify(self, payload=None, *extra):
+        if extra or (payload is not None and type(payload) is not dict):
+            return _error("INVALID_ARGUMENT", "执行自动归类参数无效")
+        return self._call(
+            self._auto_rules.apply,
+            payload,
+            mutates=lambda res: isinstance(res, dict) and res.get("appliedCount", 0) > 0,
+        )
 
     def get_item_meta(self, *extra):
         if extra:

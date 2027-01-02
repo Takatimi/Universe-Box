@@ -518,6 +518,11 @@ class Desktop:
         self.index = None
         self.cache = ScanIndex(self.data_dir)
         self._icon_cache = IconCache(max_entries=icon_cache_entries, max_bytes=icon_cache_bytes)
+        self._auto_rules = None
+        self._has_baseline = False
+        self._known_desktop_ids = set()
+        self._seen_sources = set()
+        self._manual_history_ids = set()
         self.lock = threading.RLock()
 
     def _validate_state(self, obj):
@@ -758,6 +763,19 @@ class Desktop:
                         dep_tuple, retry)
         return record, *classification
 
+    def _evaluate_auto_apply_new(self, candidates, valid_target_ids):
+        if not candidates:
+            return {}
+        manager = self._auto_rules
+        if manager is None:
+            if not (self.data_dir / "auto_rules.json").exists():
+                return {}
+            from .auto_rules import AutoRulesManager
+            from .item_meta import ItemMetaManager
+
+            manager = AutoRulesManager(self, item_meta=ItemMetaManager(self.data_dir))
+        return manager.evaluate_auto_apply_candidates(candidates, valid_target_ids)
+
     def scan(self, *, prepared=None):
         with self.lock:
             state = self._load()
@@ -767,10 +785,12 @@ class Desktop:
 
             entries, items, probes = {}, [], {}
             cached = self.cache.load()
+            had_prior_cache = not self.cache.dirty
             records, live, paths = {}, {}, {}
             roots = self.shell.roots()
             complete = set(roots) >= {"user", "public"}
             scanned, last_error = 0, None
+            scanned_sources = set()
             for source, root in roots.items():
                 try:
                     children = self.cache.children(root)
@@ -781,6 +801,7 @@ class Desktop:
                     records.update((k, r) for k, r in cached.items() if r.source == source)
                     continue
                 scanned += 1
+                scanned_sources.add(source)
                 for path in children:
                     path_id = digest(source, path)
                     try:
@@ -862,10 +883,51 @@ class Desktop:
                     item["pinOrder"] = pinned_items[key]
                 items.append(item)
 
-            if self._bindings(state, entries, complete=complete) != state.get("desktopBindings", {}):
+            desktop_keys = {k for k, (src, *_) in entries.items() if src != "external"}
+            if self._has_baseline:
+                prior_known = self._known_desktop_ids
+                can_auto_apply = True
+            elif had_prior_cache:
+                prior_known = {k for k, r in cached.items() if r.source != "external"}
+                can_auto_apply = True
+            else:
+                prior_known = None
+                can_auto_apply = False
+
+            auto_applied = False
+            if can_auto_apply and desktop_keys:
+                allowed_sources = self._seen_sources if self._has_baseline else scanned_sources
+                new_candidates = [
+                    item
+                    for item in items
+                    if item["source"] in ("user", "public")
+                    and item["source"] in allowed_sources
+                    and item["id"] in desktop_keys
+                    and item["id"] not in prior_known
+                    and item["id"] not in self._manual_history_ids
+                    and item["targetId"] is None
+                    and item.get("missing") is not True
+                ]
+                if new_candidates:
+                    valid_target_ids = {t["id"] for t in state["targets"]}
+                    auto_map = self._evaluate_auto_apply_new(new_candidates, valid_target_ids)
+                    if auto_map:
+                        for item in new_candidates:
+                            assigned_target = auto_map.get(item["id"])
+                            if assigned_target is not None and assigned_target in valid_target_ids:
+                                state["assignments"][item["id"]] = assigned_target
+                                item["targetId"] = assigned_target
+                                auto_applied = True
+
+            if auto_applied or self._bindings(state, entries, complete=complete) != state.get("desktopBindings", {}):
                 self._save(state, entries, complete=complete)
             self.cache.publish(records)
             self.index = entries
+            self._known_desktop_ids.update(desktop_keys)
+            if not self._has_baseline and had_prior_cache:
+                self._known_desktop_ids.update(prior_known)
+            self._seen_sources.update(scanned_sources)
+            self._has_baseline = True
             self._icon_cache.prune(entries)
             items.sort(
                 key=lambda i: (
@@ -922,6 +984,7 @@ class Desktop:
             item = next((i for i in result["items"] if i["id"] == key), None)
             if item is None:
                 raise Failure("ITEM_NOT_FOUND")
+            self._manual_history_ids.add(key)
             if item["targetId"] != target:
                 data = self._load()
                 if target is None:
@@ -1078,6 +1141,9 @@ class Desktop:
                         dirty = True
                 updated_ids.append(item_id)
 
+            if updated_ids:
+                self._manual_history_ids.update(updated_ids)
+
             if dirty:
                 self._save(state)
 
@@ -1228,6 +1294,7 @@ class Desktop:
             state["targets"] = [t for t in state["targets"] if t["id"] != target_id]
             for item_id in list(state["assignments"]):
                 if state["assignments"][item_id] == target_id:
+                    self._manual_history_ids.add(item_id)
                     if reassign_to is None:
                         del state["assignments"][item_id]
                     else:
@@ -1454,6 +1521,7 @@ class Desktop:
                     if state["assignments"].get(desk_key) == target_id:
                         duplicates += 1
                         continue
+                    self._manual_history_ids.add(desk_key)
                     if target_id is None:
                         state["assignments"].pop(desk_key, None)
                     else:
