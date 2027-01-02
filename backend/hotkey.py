@@ -674,6 +674,107 @@ class HotkeyManager:
             self._error = None
             return self._snapshot()
 
+    def reload_from_disk(self):
+        """Reload hotkey.json into memory and re-apply native registration without aborting imports.
+
+        Returns (snapshot, warning_message_or_none).
+        """
+        with self._lock:
+            old_id = self._active_id
+            old_parsed = self._active_parsed
+            old_registered = self._registered
+
+            new_config = self._read_config()
+            self._loaded = True
+            new_enabled = new_config["enabled"]
+            new_focus = new_config["focus_search"]
+            new_parsed = parse_accelerator(new_config["accelerator"])
+
+            if not new_enabled:
+                if old_id is not None and self._hwnd is not None:
+                    self._dispatch_state = (None, new_focus)
+                    hwnd = self._hwnd
+                    try:
+                        self._run_on_ui(lambda: self._backend.unregister(hwnd, old_id))
+                    except Exception:
+                        pass
+                self._config = new_config
+                self._active_id = None
+                self._active_parsed = None
+                self._registered = False
+                self._status = "disabled"
+                self._error = None
+                self._dispatch_state = (None, new_focus)
+                return self._snapshot(), None
+
+            if self._platform != "win32":
+                self._config = new_config
+                self._active_id = None
+                self._active_parsed = None
+                self._registered = False
+                self._status = "error"
+                self._error = "仅 Windows 支持全局快捷键"
+                self._dispatch_state = (None, new_focus)
+                return self._snapshot(), "当前平台不支持全局快捷键，已仅保存配置"
+
+            if self._hwnd is None:
+                self._config = new_config
+                self._active_id = None
+                self._active_parsed = None
+                self._registered = False
+                self._status = "error"
+                self._error = "全局快捷键尚未就绪"
+                self._dispatch_state = (None, new_focus)
+                return self._snapshot(), None
+
+            if old_registered and old_parsed == new_parsed and old_id is not None:
+                self._config = new_config
+                self._status = "active"
+                self._error = None
+                self._dispatch_state = (old_id, new_focus)
+                return self._snapshot(), None
+
+            candidate_id = HOTKEY_IDS[1] if old_id == HOTKEY_IDS[0] else HOTKEY_IDS[0]
+            hwnd = self._hwnd
+            ok, err_code = self._run_on_ui(
+                lambda: self._backend.register(hwnd, candidate_id, new_parsed.modifiers, new_parsed.vk)
+            )
+            if ok:
+                self._dispatch_state = (candidate_id, new_focus)
+                if old_id is not None:
+                    try:
+                        self._run_on_ui(lambda: self._backend.unregister(hwnd, old_id))
+                    except Exception:
+                        pass
+                self._config = new_config
+                self._active_id = candidate_id
+                self._active_parsed = new_parsed
+                self._registered = True
+                self._status = "active"
+                self._error = None
+                return self._snapshot(), None
+
+            # Registration failed (e.g., occupied by another app): keep imported config on disk & memory,
+            # clear stale registration, and surface a non-fatal warning.
+            self._dispatch_state = (None, new_focus)
+            if old_id is not None:
+                try:
+                    self._run_on_ui(lambda: self._backend.unregister(hwnd, old_id))
+                except Exception:
+                    pass
+            self._config = new_config
+            self._active_id = None
+            self._active_parsed = None
+            self._registered = False
+            if err_code == ERROR_HOTKEY_ALREADY_REGISTERED:
+                self._status = "conflict"
+                msg = f"快捷键 {new_parsed.canonical} 已被其他程序占用，请在设置中更换其他组合键"
+            else:
+                self._status = "error"
+                msg = f"快捷键 {new_parsed.canonical} 注册失败，请在设置中重试或更换组合键"
+            self._error = msg
+            return self._snapshot(), msg
+
     def is_window_active(self, hwnd=None):
         target = self._hwnd if hwnd is None else hwnd
         if not target:

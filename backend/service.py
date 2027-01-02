@@ -52,6 +52,8 @@ MESSAGES = dict(
     UNSUPPORTED="当前条目不支持此操作",
     NOT_FOUND="目标文件或路径不存在",
     BUSY="正在执行场景启动，请稍候",
+    INVALID_BACKUP="备份文件格式无效或版本不兼容",
+    BACKUP_TOO_LARGE="备份文件超过大小限制（最大 4 MB）",
 )
 SKIP = stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM
 
@@ -776,7 +778,7 @@ class Desktop:
             manager = AutoRulesManager(self, item_meta=ItemMetaManager(self.data_dir))
         return manager.evaluate_auto_apply_candidates(candidates, valid_target_ids)
 
-    def scan(self, *, prepared=None):
+    def scan(self, *, prepared=None, skip_auto_apply=False):
         with self.lock:
             state = self._load()
             assignments = state["assignments"]
@@ -895,7 +897,7 @@ class Desktop:
                 can_auto_apply = False
 
             auto_applied = False
-            if can_auto_apply and desktop_keys:
+            if not skip_auto_apply and can_auto_apply and desktop_keys:
                 allowed_sources = self._seen_sources if self._has_baseline else scanned_sources
                 new_candidates = [
                     item

@@ -3,6 +3,7 @@ from pathlib import Path
 import threading
 
 from .auto_rules import AutoRulesManager
+from .config_backup import ConfigBackupManager
 from .hotkey import HotkeyManager
 from .item_meta import ItemMetaManager
 from .launch_profiles import LaunchProfileManager
@@ -32,6 +33,8 @@ class Api:
         item_meta=None,
         usage_stats=None,
         auto_rules=None,
+        config_backup=None,
+        config_file_dialog=None,
     ):
         self._desktop = desktop
         self._trusted = trusted
@@ -59,6 +62,20 @@ class Api:
             auto_rules
             if auto_rules is not None
             else AutoRulesManager(desktop, item_meta=self._item_meta)
+        )
+        self._config_backup = (
+            config_backup
+            if config_backup is not None
+            else ConfigBackupManager(
+                desktop,
+                settings=self._settings,
+                hotkey=self._hotkey,
+                launch_profiles=self._launch_profiles,
+                item_meta=self._item_meta,
+                auto_rules=self._auto_rules,
+                usage_stats=self._usage_stats,
+                file_dialog=config_file_dialog,
+            )
         )
         if isinstance(desktop, Desktop):
             desktop._auto_rules = self._auto_rules
@@ -144,6 +161,25 @@ class Api:
             self._auto_rules.apply,
             payload,
             mutates=lambda res: isinstance(res, dict) and res.get("appliedCount", 0) > 0,
+        )
+
+    def export_config(self, payload=None, *extra):
+        if extra or (payload is not None and type(payload) is not dict):
+            return _error("INVALID_ARGUMENT", "导出配置参数无效")
+        return self._call(self._config_backup.export_config, payload)
+
+    def pick_import_config(self, payload=None, *extra):
+        if extra or (payload is not None and type(payload) is not dict):
+            return _error("INVALID_ARGUMENT", "导入预览参数无效")
+        return self._call(self._config_backup.pick_import_config, payload)
+
+    def import_config(self, payload=None, *extra):
+        if extra or type(payload) is not dict:
+            return _error("INVALID_ARGUMENT", "导入配置参数无效")
+        return self._call(
+            self._config_backup.import_config,
+            payload,
+            mutates=lambda res: isinstance(res, dict) and bool(res.get("importedSections")),
         )
 
     def get_item_meta(self, *extra):

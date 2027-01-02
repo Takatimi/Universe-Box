@@ -349,3 +349,150 @@ type ApiAutoRules = {
 * **`autoApplyOnNew` 约束**：
   * 默认 `false`：关闭时启动与目录扫描绝不自动归类或写盘。
   * 开启（`true`）时：仅对新出现且无手动归类/取消归类记录的未归类非失联桌面条目（`source` 为 `"user"` 或 `"public"`）自动应用首条命中启用规则，绝不将既有未归类条目或用户手动移回待整理区的条目自动拉回星球。
+
+---
+
+## 8. 配置本地导入 / 导出桥接（功能 7 · 目标版本 0.4.4）
+
+> **纯本地 JSON 备份与零破坏原则**：提供 3 个桥接方法（`export_config`、`pick_import_config`、`import_config`），统一沿用受信任页面门控、`{ ok, data | error }` 信封与原生文件对话框抽象。仅备份/还原用户配置文件（星系与归类/置顶/外部引用、外观、快捷键、启动方案、条目别名备注、自动归类规则与可选使用统计），**严禁导出扫描缓存 `cache/desktop-v1.json`**，严禁向桌面写入任何备份文件，严禁在导入时篡改系统开机自启（`launchOnLogin`）。
+
+### 8.1 备份文件格式（`UniverseBoxBackupV1`）
+
+```ts
+type ConfigBackupSection =
+  | "workspace"
+  | "appearance"
+  | "hotkey"
+  | "launchProfiles"
+  | "itemMeta"
+  | "autoRules"
+  | "usageStats"
+
+type UniverseBoxBackupV1 = {
+  format: "universe-box-backup"
+  backupVersion: 1
+  appVersion: string
+  exportedAt: string // ISO-8601 UTC 时间戳，如 "2027-01-02T07:30:00Z"
+  sections: {
+    workspace?: {
+      schemaVersion: 1 | 2
+      targets: Target[]
+      assignments: Record<string, string>
+      pinnedItems: Record<string, number>
+      nextPinOrder: number
+      externalItems: Record<string, {
+        path: string
+        name: string
+        kind: "file" | "folder" | "shortcut"
+        category?: DesktopItemCategory
+        targetExt?: string | null
+      }>
+    }
+    appearance?: Appearance // 仅视觉配置，绝不含 launchOnLogin；导入时若包含 launchOnLogin 将忽略并告警
+    hotkey?: { enabled: boolean; accelerator: string; focus_search: boolean }
+    launchProfiles?: { version: 1; targets: Record<string, { item_ids: string[]; delay_ms: number }> }
+    itemMeta?: { version: 1; items: Record<string, { alias: string; note: string }> }
+    autoRules?: { version: 1; autoApplyOnNew: boolean; rules: AutoClassifyRule[] }
+    usageStats?: { version: 1; sort_mode: "default" | "most_used" | "recent"; items: Record<string, { launch_count: number; last_opened_at: number }> }
+  }
+}
+
+type ConfigBackupSummary = {
+  targetCount: number
+  assignmentCount: number
+  pinnedCount: number
+  externalCount: number
+  ruleCount: number
+  launchProfileCount: number
+  itemMetaCount: number
+  usageStatsCount: number
+  hasAppearance: boolean
+  hasHotkey: boolean
+}
+
+type ExportConfigPayload = {
+  path?: string
+  includeUsageStats?: boolean
+  sections?: ConfigBackupSection[]
+}
+
+type ExportConfigResult =
+  | { cancelled: true }
+  | {
+      cancelled: false
+      path: string
+      byteSize: number
+      exportedAt: string
+      sectionsIncluded: ConfigBackupSection[]
+      summary: ConfigBackupSummary
+    }
+
+type PickImportConfigPayload = {
+  path?: string
+}
+
+type PickImportConfigResult =
+  | { cancelled: true }
+  | {
+      cancelled: false
+      path: string
+      backupVersion: 1
+      appVersion: string
+      exportedAt: string
+      availableSections: ConfigBackupSection[]
+      summary: ConfigBackupSummary
+      warnings: string[]
+    }
+
+type ImportConfigPayload = {
+  path: string
+  sections?: ConfigBackupSection[] // 省略时默认还原备份中全部有效分区
+}
+
+type ImportConfigResult = {
+  importedSections: ConfigBackupSection[]
+  skippedSections: ConfigBackupSection[]
+  backupPath: string
+  warnings: string[]
+  snapshot: Workspace
+  appearance: Appearance
+  hotkey: HotkeySettings
+  autoRules: AutoRulesConfig
+}
+
+type ConfigBackupErrorCode =
+  | "INVALID_ARGUMENT"
+  | "INVALID_BACKUP"
+  | "BACKUP_TOO_LARGE"
+  | "IO_ERROR"
+  | "ACCESS_DENIED"
+  | "NOT_READY"
+  | "INTERNAL"
+
+type ApiConfigBackup = {
+  export_config(payload?: ExportConfigPayload): Promise<Result<ExportConfigResult>>
+  pick_import_config(payload?: PickImportConfigPayload): Promise<Result<PickImportConfigResult>>
+  import_config(payload: ImportConfigPayload): Promise<Result<ImportConfigResult>>
+}
+```
+
+### 8.2 安全与卫生红线
+
+* **路径与大小校验**：
+  * 备份文件路径必须为本地绝对 `.json` 文件路径；拒绝相对路径、UNC 路径、协议 URI（`file://`、`http://`、`javascript:` 等）、`..` 越界段、符号链接/重解析点（文件及其父级目录）、Windows 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`）及 NTFS 备用数据流。
+  * 导入文件大小上限为 `MAX_BACKUP_BYTES = 4 * 1024 * 1024`（4 MiB），超限返回 `BACKUP_TOO_LARGE`。
+  * 禁止导出直接覆盖应用数据目录内现网配置文件、`cache/` 或 `.pre-import-backup/`。
+* **零写入不变量与整批拒绝**：
+  * `export_config` 与 `pick_import_config` 对应用数据目录严格只读，绝不因读取默认配置或旧版 `assignments.json` 而创建缺失文件。
+  * 非法、损坏、超限、未知字段、不兼容 `backupVersion`、非法 `schemaVersion`（仅允许 `1..2`）、0 个主星球、超过 64 目标、目标 `parentId` 成环、或外部项含危险协议/UNC/设备名路径的备份 JSON 整批拒绝（`INVALID_ARGUMENT` / `INVALID_BACKUP` / `BACKUP_TOO_LARGE` / `IO_ERROR`），对现网配置零写盘。
+  * 外部项指向本机不存在的合法本地路径时不阻断导入，并在刷新快照后平滑标记 `missing: true`。
+* **不篡改系统开机自启**：
+  * 导出 `appearance` 仅包含 `theme`、`accent`、`stardust_density`、`soft_motion`。
+  * 导入 `appearance` 仅还原上述视觉字段，若备份中出现 `launchOnLogin` 字段则忽略并记入 `warnings`，强制保留当前本机开机自启状态，严禁写入或删除 Windows 启动目录快捷方式。
+* **导入前本地安全备份、原子落盘与即时生效**：
+  * `import_config` 在同一把 `Desktop.lock` 内执行二次校验后，先将当前已有配置文件快照备份至 `%LOCALAPPDATA%\Universe Box\.pre-import-backup\`（仅保留最近 1 份，绝不写入桌面）。
+  * 仅对用户选中的有效 `sections` 通过同目录临时文件 + `fsync` + `os.replace` 原子写盘；若任一分区写盘异常，自动按字节回滚已写入文件并返回 `IO_ERROR`。
+  * 写盘成功后立即刷新内存态（工作区快照、外观、快捷键、自动归类规则、启动方案、条目元数据与使用统计），并派发 `desktop-changed` 事件；若快捷键热更新被系统占用（冲突），将冲突说明记入 `warnings` 而不中断整体导入。
+* **原生对话框默认文件名**：
+  * `export_config` 省略 `path` 时调用原生保存对话框，默认文件名为 `universe-box-backup-YYYYMMDD.json`；取消返回 `{ cancelled: true }`。
+  * `pick_import_config` 省略 `path` 时调用原生打开 `.json` 对话框；取消返回 `{ cancelled: true }`。
