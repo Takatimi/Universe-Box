@@ -2,6 +2,31 @@
 
 All notable changes to **Universe Box** are documented in this file.
 
+## [0.4.4] - 2027-01-02
+
+功能 7 离线集成候选版本，在 `0.4.3`（`d96d19c`）轻量自动归类规则、多选批量拖放归类、频次排序、右键实用菜单、场景一键启动、全局快捷键与轻量化基线之上新增配置本地导入 / 导出能力（纯本地 JSON 备份、只读校验预览、导入前本地安全备份与原子还原）。
+
+### Added
+
+- **配置本地导入 / 导出与原子还原后端（`6b8bc03`）**
+  - 新增 `backend/config_backup.py`：实现 `UniverseBoxBackupV1` 纯本地 JSON 备份格式（`format: "universe-box-backup"`、`backupVersion: 1`、`appVersion`、`exportedAt` 及 `sections: { workspace?, appearance?, hotkey?, launchProfiles?, itemMeta?, autoRules?, usageStats? }`），严禁导出扫描缓存 `cache/desktop-v1.json` 与机器相关 `desktopBindings`。
+  - 严格安全与零写入红线：备份文件路径强制 `.json` 结尾，拒绝符号链接/重解析点（文件与祖先目录）、Windows 保留设备名、UNC/协议 URI、目录越界及覆盖应用内部文件；导入文件大小上限 `MAX_BACKUP_BYTES = 4 MiB`；导出与导入预览均严格只读零写盘（含旧版 `assignments.json` 只读兼容，不触发迁移写盘）；非法/损坏/超限/不兼容版本/工作区 `schemaVersion > 2`/0 主星/超过 64 目标/`parentId` 成环/外部项危险协议 JSON 整批拒绝（`INVALID_ARGUMENT` / `INVALID_BACKUP` / `BACKUP_TOO_LARGE` / `IO_ERROR`），对现网配置零写盘；缺失的合法本地外部路径导入后平滑标记 `missing: true`。
+  - 绝不篡改系统开机自启与导入前本地恢复快照：导入 `appearance` 仅还原视觉字段，忽略备份中的 `launchOnLogin` 并记入 `warnings`，强制保留本机自启状态且绝不操作 Windows 启动目录快捷方式；`import_config` 在同一把 `Desktop` 锁内二次校验后先在 `%LOCALAPPDATA%\Universe Box\.pre-import-backup\` 留存最近 1 份快照（绝不放桌面），仅对选中有效分区通过同目录临时文件 + `fsync` + `os.replace` 原子落盘（中途异常按字节回滚），并即时刷新工作区、外观、规则与快捷键内存态（`HotkeyManager.reload_from_disk`，快捷键热更新被系统占用时记入 `warnings` 而不中断整体导入）。
+  - 扩展 `backend/bridge.py`、`backend/__main__.py`、`backend/hotkey.py`、`backend/service.py`：沿用统一 `{ ok, data | error }` 信封新增 3 个白名单桥接方法 `export_config`、`pick_import_config`、`import_config` 与可注入原生文件对话框抽象（默认导出文件名 `universe-box-backup-YYYYMMDD.json`）；注册 `INVALID_BACKUP`、`BACKUP_TOO_LARGE` 错误码；新增单元测试 `tests/test_config_backup.py`、更新 `tests/test_bridge.py` 及契约文档 `docs/CONTRACT.md` 第 8 节。
+- **配置备份与还原设置面板交互与离线预览（`63015e7`）**
+  - 新增 `src/configBackup.ts`、`src/configBackup.test.mjs` 并扩展 `src/SettingsPanel.tsx`、`src/appearance.ts`、`src/autoRules.ts`、`src/hotkey.ts`、`src/main.tsx`、`src/native/*`、`src/mock.ts`、`src/style.css`：设置面板新增「备份与还原」标签页，支持勾选是否包含使用统计的一键导出、导入前两段式预览（版本/时间/10 项摘要/警告提示/按分区勾选）与二次确认还原，并无缝接入 `Esc` 15 级关闭链（先退导入预览再关设置）、焦点陷阱与无桥接离线 mock 预览；还原后即时水合工作区、外观（保留本机自启）、快捷键、自动归类规则及关联配置。
+
+### Fixed
+
+- **前后端契约集成微调（`Takatimi/release-0.4.4`）**：
+  - 补全前端错误码白名单与提示映射：在 `src/native/types.ts`（`AppErrorCode` 与 `APP_ERROR_CODES`）新增 `INVALID_BACKUP` 与 `BACKUP_TOO_LARGE`，防止 `normalizeBackendEnvelopeError` 将后端备份校验/超限错误降级为 `INTERNAL`；在 `src/configBackup.ts`（`formatConfigBackupError`）补充对应中文兜底提示，并在 `src/configBackup.test.mjs` 补齐透传回归测试。
+
+### Verification Summary (`v0.4.4` Offline Release Candidate)
+
+- 严格离线集成基线：`d96d19c`（`v0.4.3`）+ `--no-ff` 合入后端 `6b8bc03` 与前端 `63015e7`，零冲突；逐字段核对 `export_config`、`pick_import_config`、`import_config` 全部请求与响应字段（含 `summary` 全 10 项计数与 `warnings`/`snapshot`/`appearance`/`hotkey`/`autoRules`）并完成上述错误码透传微调，`0.1.0`～`0.4.3` 零回退。
+- 版本统一：`package.json`、`src/main.tsx`、`backend/__init__.py` 统一递增为 `0.4.4`，保持 `workspace.json` `SCHEMA_VERSION = 2` 不变。
+- 离线全量验证：两次连续干净离线构建（`tsc --noEmit` + `npm run build` + `node scripts/build-preview.mjs` + `backend.ui.verify_build`）`dist/` 与 `preview/preview.html`（`918027` 字节，SHA-256 `8477565DA8AA77F27A41DE76F00317D23EF0BF47AA3AFA082DAD3A93171AEDCE`）逐字节一致，临时 `node_modules` 联结已彻底清理；前端全套 `node --test src/*.test.mjs` 123/123 全部通过；后端 `compileall` 与 `git diff --check` 全绿，Python `unittest` 132/133 通过（功能 7 `tests/test_config_backup.py` 10/10、`tests/test_bridge.py` 14/14 及全部关联用例 100% 通过；唯一失败项为基线既有未改动宿主环境 WinForms 内核句柄预热用例 `test_host_lightweight.HostLightweightTests.test_real_winforms_invoke_ui_does_not_accumulate_kernel_handles`，结果 `621 -> 630` 伴随宿主 `libpng warning: iCCP`，与功能 7 改动无关）。
+
 ## [0.4.3] - 2027-01-02
 
 功能 6 离线集成候选版本，在 `0.4.2`（`dbdec08`）多选批量拖放归类、频次排序、右键实用菜单、场景一键启动、全局快捷键与轻量化基线之上新增轻量自动归类规则（按扩展名 / 名称与别名关键词建议或自动归类）。

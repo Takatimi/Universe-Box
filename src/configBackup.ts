@@ -212,6 +212,12 @@ export function formatConfigBackupError(reason: unknown, fallback: string): stri
     }
     if (code === 'NOT_READY') return '应用尚未就绪，请稍后重试'
     if (code === 'BUSY') return rawMsg || '当前已有备份或还原任务正在执行，请稍候'
+    if (code === 'INVALID_BACKUP') {
+      return rawMsg || '备份文件格式无效或版本不兼容，未改动当前配置'
+    }
+    if (code === 'BACKUP_TOO_LARGE') {
+      return rawMsg || '备份文件超过大小限制（最大 4 MB），未改动当前配置'
+    }
     if (code === 'UNSUPPORTED_FILE') {
       return rawMsg || '备份文件格式不受支持或已损坏，未改动当前配置'
     }

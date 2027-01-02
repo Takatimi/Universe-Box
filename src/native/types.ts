@@ -69,7 +69,9 @@ export type AppErrorCode =
   | 'UNSUPPORTED_FILE'
   | 'UNSUPPORTED'
   | 'NOT_FOUND'
-  | 'BUSY';
+  | 'BUSY'
+  | 'INVALID_BACKUP'
+  | 'BACKUP_TOO_LARGE';
 
 export type AppError = {
   code: AppErrorCode;
@@ -569,4 +571,6 @@ export const APP_ERROR_CODES: ReadonlySet<AppErrorCode> = new Set<AppErrorCode>(
   'UNSUPPORTED',
   'NOT_FOUND',
   'BUSY',
+  'INVALID_BACKUP',
+  'BACKUP_TOO_LARGE',
 ]);

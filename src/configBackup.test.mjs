@@ -12,6 +12,7 @@ import {
   createConfigBackupController,
   formatBackupByteSize,
   formatBackupTimestamp,
+  formatConfigBackupError,
   formatSectionCountDetail,
   formatSectionLabelList,
   formatSummaryCompact,
@@ -704,4 +705,43 @@ test('Esc priority chain & UI contracts: Esc exits import preview before closing
   assert.ok(CONFIG_BACKUP_SAFE_NOTICE.includes('不会修改本机开机自启状态'))
   assert.ok(mainSrc.includes("action === 'cancel-config-import-preview'"))
   assert.ok(mainSrc.includes('hydrateFromImport'))
+})
+
+test('configBackup backend error codes INVALID_BACKUP and BACKUP_TOO_LARGE propagate intact through native adapter', async () => {
+  await withMockPyWebview(
+    {
+      pick_import_config: async () => ({
+        ok: false,
+        error: { code: 'INVALID_BACKUP', message: '备份文件版本不兼容' },
+      }),
+      import_config: async () => ({
+        ok: false,
+        error: { code: 'BACKUP_TOO_LARGE', message: '备份文件超过大小限制（最大 4 MB）' },
+      }),
+    },
+    async () => {
+      await assert.rejects(
+        () => pickImportConfig({ path: 'C:\\bad.json' }),
+        err =>
+          err.code === 'INVALID_BACKUP' &&
+          formatConfigBackupError(err, 'fallback').includes('不兼容'),
+      )
+      await assert.rejects(
+        () => importConfig({ path: 'C:\\huge.json' }),
+        err =>
+          err.code === 'BACKUP_TOO_LARGE' &&
+          formatConfigBackupError(err, 'fallback').includes('4 MB'),
+      )
+    },
+  )
+  assert.ok(
+    formatConfigBackupError({ code: 'INVALID_BACKUP', message: '' }, 'fallback').includes(
+      '未改动当前配置',
+    ),
+  )
+  assert.ok(
+    formatConfigBackupError({ code: 'BACKUP_TOO_LARGE', message: '' }, 'fallback').includes(
+      '4 MB',
+    ),
+  )
 })
