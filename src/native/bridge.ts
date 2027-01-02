@@ -42,7 +42,10 @@ function getReadyApi(
     typeof api.get_auto_rules === 'function' ||
     typeof api.save_auto_rules === 'function' ||
     typeof api.preview_auto_classify === 'function' ||
-    typeof api.apply_auto_classify === 'function'
+    typeof api.apply_auto_classify === 'function' ||
+    typeof api.export_config === 'function' ||
+    typeof api.pick_import_config === 'function' ||
+    typeof api.import_config === 'function'
   ) {
     return api;
   }

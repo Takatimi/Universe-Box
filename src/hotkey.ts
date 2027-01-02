@@ -493,6 +493,7 @@ export type EscapePriorityContext = {
   launchConfirmOpen?: boolean
   launchConfigOpen?: boolean
   autoRulesModalOpen?: boolean
+  configImportConfirmOpen?: boolean
   settingsOpen: boolean
   modalOpen: boolean
   hasSelection?: boolean
@@ -510,6 +511,7 @@ export type EscapePriorityAction =
   | 'close-launch-confirm'
   | 'close-launch-config'
   | 'close-auto-rules-modal'
+  | 'cancel-config-import-preview'
   | 'close-settings'
   | 'close-modal'
   | 'clear-selection'
@@ -537,6 +539,7 @@ export function resolveEscapeAction(ctx: EscapePriorityContext): EscapePriorityA
   if (ctx.launchConfirmOpen) return 'close-launch-confirm'
   if (ctx.launchConfigOpen) return 'close-launch-config'
   if (ctx.autoRulesModalOpen) return 'close-auto-rules-modal'
+  if (ctx.configImportConfirmOpen) return 'cancel-config-import-preview'
   if (ctx.settingsOpen) return 'close-settings'
   if (ctx.modalOpen) return 'close-modal'
   if (ctx.hasSelection) return 'clear-selection'

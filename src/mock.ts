@@ -11,11 +11,17 @@
   CleanupMissingItemsPayload,
   CleanupMissingItemsResult,
   ClearUsageStatsPayload,
+  ConfigBackupSection,
+  ConfigBackupSummary,
   CopyItemPathResult,
   DesktopItem,
+  ExportConfigPayload,
+  ExportConfigResult,
   HideToTrayResult,
   HotkeySettingsPayload,
   HotkeySettingsState,
+  ImportConfigPayload,
+  ImportConfigResult,
   ItemMetaEntry,
   ItemMetaState,
   LaunchGroupItemResult,
@@ -24,6 +30,8 @@
   LaunchProfilesState,
   LaunchTargetGroupPayload,
   OpenItemAsAdminResult,
+  PickImportConfigPayload,
+  PickImportConfigResult,
   PickMode,
   PinKind,
   PreviewAutoClassifyPayload,
@@ -53,6 +61,11 @@ import {
   normalizeRuleExtension,
   simulateLocalApplyAutoClassify,
 } from './autoRules.ts'
+import {
+  CONFIG_BACKUP_SECTIONS,
+  normalizeSelectedSections,
+  resolveExportSections,
+} from './configBackup.ts'
 import { resolveItemCategory } from './dragClassify.ts'
 import { DEFAULT_HOTKEY_ACCELERATOR, normalizeAccelerator } from './hotkey.ts'
 import { sortItems } from './workspaceModel.ts'
@@ -415,6 +428,7 @@ export function resetMockWorkspace() {
   mockUsageStats = createDefaultUsageStats()
   mockUsageClockSeq = 0
   mockAutoRules = createDefaultMockAutoRules()
+  resetMockConfigBackup()
 }
 
 export function resetMockAutoRules(override?: Partial<AutoRulesConfig>) {
@@ -1516,5 +1530,440 @@ export async function applyAutoClassify(
     appliedIds: result.appliedIds,
     skippedIds: result.skippedIds,
     snapshot: cloneWorkspace(),
+  }
+}
+
+type MockBackupPayloadSections = {
+  workspace?: {
+    targets: Target[]
+    items: DesktopItem[]
+  }
+  appearance?: AppearanceSettings
+  hotkey?: HotkeySettingsPayload
+  launchProfiles?: LaunchProfilesState
+  itemMeta?: Record<string, ItemMetaEntry>
+  autoRules?: AutoRulesConfig
+  usageStats?: UsageStatsState
+}
+
+type MockBackupDocument = {
+  backupVersion: number
+  appVersion: string
+  exportedAt: string
+  sections: MockBackupPayloadSections
+}
+
+const DEFAULT_MOCK_SAMPLE_BACKUP_PATH =
+  'C:\\Users\\Demo\\Documents\\universe-box-backup-sample.json'
+
+let mockVirtualBackups = new Map<string, string>()
+let mockLastBackupPath: string | null = null
+let mockBackupSeq = 1
+let mockExportCancelled = false
+let mockPickImportCancelled = false
+let mockPickImportError: { code: string; message: string } | null = null
+let mockImportError: { code: string; message: string } | null = null
+
+function createSeededSampleBackupJson(): string {
+  const sampleTargets = createInitialTargets()
+  sampleTargets.push({
+    id: 'sat-backup-design',
+    name: '灵感设计',
+    role: 'satellite',
+    parentId: 'main',
+    order: 4,
+    orbitIndex: 4,
+    planetTheme: 'design_studio__magenta',
+  })
+  const sampleItems = createInitialItems().map(item =>
+    item.id === 'demo-0' ? { ...item, targetId: 'work', pinned: true, pinOrder: 3 } : item,
+  )
+  const doc: MockBackupDocument = {
+    backupVersion: 1,
+    appVersion: '0.4.4',
+    exportedAt: '2027-01-01T10:30:00.000Z',
+    sections: {
+      workspace: {
+        targets: sampleTargets,
+        items: sampleItems,
+      },
+      appearance: {
+        theme: 'aurora',
+        accent: '#2dd4bf',
+        stardust_density: 65,
+        soft_motion: true,
+      },
+      hotkey: {
+        enabled: true,
+        accelerator: 'Ctrl+Shift+U',
+        focus_search: true,
+      },
+      launchProfiles: {
+        version: 1,
+        default_delay_ms: 250,
+        targets: {
+          work: { item_ids: ['demo-0'], delay_ms: 250 },
+        },
+      },
+      itemMeta: {
+        'demo-0': { alias: '核心项目库', note: '示例备份中的别名备注' },
+      },
+      autoRules: createDefaultMockAutoRules(),
+      usageStats: {
+        version: 1,
+        sort_mode: 'most_used',
+        items: {
+          'demo-0': { launch_count: 5, last_opened_at: 1735727400000 },
+        },
+      },
+    },
+  }
+  return JSON.stringify(doc, null, 2)
+}
+
+function ensureMockBackupSeeded() {
+  if (mockVirtualBackups.size === 0) {
+    mockVirtualBackups.set(DEFAULT_MOCK_SAMPLE_BACKUP_PATH, createSeededSampleBackupJson())
+  }
+}
+
+export function resetMockConfigBackup() {
+  mockVirtualBackups = new Map<string, string>()
+  mockLastBackupPath = null
+  mockBackupSeq = 1
+  mockExportCancelled = false
+  mockPickImportCancelled = false
+  mockPickImportError = null
+  mockImportError = null
+  ensureMockBackupSeeded()
+}
+
+export function configureMockConfigBackupForTest(options: {
+  exportCancelled?: boolean
+  pickImportCancelled?: boolean
+  pickImportError?: { code: string; message: string } | null
+  importError?: { code: string; message: string } | null
+}) {
+  if (options.exportCancelled !== undefined) mockExportCancelled = options.exportCancelled
+  if (options.pickImportCancelled !== undefined) {
+    mockPickImportCancelled = options.pickImportCancelled
+  }
+  if (options.pickImportError !== undefined) mockPickImportError = options.pickImportError
+  if (options.importError !== undefined) mockImportError = options.importError
+}
+
+export function registerMockBackupRawForTest(path: string, rawJson: string) {
+  mockVirtualBackups.set(path, rawJson)
+  mockLastBackupPath = path
+}
+
+export function getMockVirtualBackupJson(path: string): string | undefined {
+  return mockVirtualBackups.get(path)
+}
+
+function summarizeMockBackupSections(sections: MockBackupPayloadSections): ConfigBackupSummary {
+  const wsTargets = sections.workspace?.targets ?? []
+  const wsItems = sections.workspace?.items ?? []
+  return {
+    targetCount: wsTargets.length,
+    assignmentCount: wsItems.filter(item => item.targetId !== null).length,
+    pinnedCount:
+      wsItems.filter(item => Boolean(item.pinned)).length +
+      wsTargets.filter(target => Boolean(target.pinned)).length,
+    externalCount: wsItems.filter(item => item.source === 'external').length,
+    ruleCount: sections.autoRules?.rules.length ?? 0,
+    launchProfileCount: sections.launchProfiles
+      ? Object.keys(sections.launchProfiles.targets).length
+      : 0,
+    itemMetaCount: sections.itemMeta ? Object.keys(sections.itemMeta).length : 0,
+    usageStatsCount: sections.usageStats ? Object.keys(sections.usageStats.items).length : 0,
+    hasAppearance: Boolean(sections.appearance),
+    hasHotkey: Boolean(sections.hotkey),
+  }
+}
+
+function buildMockBackupDocument(sectionsIncluded: readonly ConfigBackupSection[]): MockBackupDocument {
+  const sectionSet = new Set(sectionsIncluded)
+  const sections: MockBackupPayloadSections = {}
+  if (sectionSet.has('workspace')) {
+    const ws = cloneWorkspace()
+    sections.workspace = { targets: ws.targets, items: ws.items }
+  }
+  if (sectionSet.has('appearance')) {
+    sections.appearance = { ...mockAppearance }
+  }
+  if (sectionSet.has('hotkey')) {
+    sections.hotkey = {
+      enabled: mockHotkey.enabled,
+      accelerator: mockHotkey.accelerator,
+      focus_search: mockHotkey.focus_search,
+    }
+  }
+  if (sectionSet.has('launchProfiles')) {
+    sections.launchProfiles = cloneLaunchProfiles()
+  }
+  if (sectionSet.has('itemMeta')) {
+    sections.itemMeta = cloneItemMetaMap()
+  }
+  if (sectionSet.has('autoRules')) {
+    sections.autoRules = cloneAutoRulesConfig(mockAutoRules)
+  }
+  if (sectionSet.has('usageStats')) {
+    sections.usageStats = cloneUsageStats()
+  }
+  return {
+    backupVersion: 1,
+    appVersion: '0.4.4',
+    exportedAt: new Date().toISOString(),
+    sections,
+  }
+}
+
+function parseMockBackupDocument(rawJson: string): {
+  doc: MockBackupDocument
+  availableSections: ConfigBackupSection[]
+  summary: ConfigBackupSummary
+  warnings: string[]
+} {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawJson)
+  } catch {
+    throw makeError('UNSUPPORTED_FILE', '备份文件不是有效的 JSON 格式，未改动当前配置')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw makeError('UNSUPPORTED_FILE', '备份文件结构损坏，缺少根配置对象')
+  }
+  const obj = parsed as Record<string, unknown>
+  if (obj.backupVersion !== 1 && obj.backupVersion !== '1') {
+    throw makeError('UNSUPPORTED_FILE', '不支持的备份文件版本，仅兼容 v1 备份格式')
+  }
+  if (!obj.sections || typeof obj.sections !== 'object' || Array.isArray(obj.sections)) {
+    throw makeError('UNSUPPORTED_FILE', '备份文件缺少有效配置分区（sections）')
+  }
+  const sectionsObj = obj.sections as Record<string, unknown>
+  const availableSections: ConfigBackupSection[] = []
+  for (const sec of CONFIG_BACKUP_SECTIONS) {
+    if (sectionsObj[sec] !== undefined && sectionsObj[sec] !== null) {
+      availableSections.push(sec)
+    }
+  }
+  if (availableSections.length === 0) {
+    throw makeError('INVALID_ARGUMENT', '备份文件中不包含任何可还原的有效分区')
+  }
+  const doc: MockBackupDocument = {
+    backupVersion: 1,
+    appVersion: typeof obj.appVersion === 'string' ? obj.appVersion : '0.4.4',
+    exportedAt:
+      typeof obj.exportedAt === 'string' && obj.exportedAt.trim().length > 0
+        ? obj.exportedAt.trim()
+        : new Date().toISOString(),
+    sections: sectionsObj as MockBackupPayloadSections,
+  }
+  const warnings: string[] = []
+  if (doc.sections.workspace && doc.sections.workspace.items.some(i => i.source === 'external')) {
+    warnings.push('包含外部快捷方式引用，若对应本地路径已移动，还原后将标记为失联并可右键重定位')
+  }
+  return {
+    doc,
+    availableSections,
+    summary: summarizeMockBackupSections(doc.sections),
+    warnings,
+  }
+}
+
+export async function exportConfig(
+  payload?: ExportConfigPayload,
+): Promise<ExportConfigResult> {
+  ensureMockBackupSeeded()
+  if (mockExportCancelled) {
+    return { cancelled: true }
+  }
+  const includeUsageStats =
+    payload?.includeUsageStats !== undefined ? Boolean(payload.includeUsageStats) : true
+  const sectionsIncluded = resolveExportSections(includeUsageStats, payload?.sections)
+  if (sectionsIncluded.length === 0) {
+    throw makeError('INVALID_ARGUMENT', '导出配置至少需要包含一个有效分区')
+  }
+  const doc = buildMockBackupDocument(sectionsIncluded)
+  const json = JSON.stringify(doc, null, 2)
+  const byteSize = new TextEncoder().encode(json).length
+  const path =
+    payload?.path && payload.path.trim().length > 0
+      ? payload.path.trim()
+      : `C:\\Users\\Demo\\Documents\\universe-box-backup-${mockBackupSeq++}.json`
+  mockVirtualBackups.set(path, json)
+  mockLastBackupPath = path
+  return {
+    cancelled: false,
+    path,
+    byteSize,
+    exportedAt: doc.exportedAt,
+    sectionsIncluded,
+    summary: summarizeMockBackupSections(doc.sections),
+  }
+}
+
+export async function pickImportConfig(
+  payload?: PickImportConfigPayload,
+): Promise<PickImportConfigResult> {
+  ensureMockBackupSeeded()
+  if (mockPickImportCancelled) {
+    return { cancelled: true }
+  }
+  if (mockPickImportError) {
+    throw makeError(mockPickImportError.code, mockPickImportError.message)
+  }
+  const resolvedPath =
+    payload?.path && payload.path.trim().length > 0
+      ? payload.path.trim()
+      : mockLastBackupPath ?? DEFAULT_MOCK_SAMPLE_BACKUP_PATH
+  const raw = mockVirtualBackups.get(resolvedPath)
+  if (raw === undefined) {
+    throw makeError('NOT_FOUND', '未找到指定的本地备份文件')
+  }
+  const parsed = parseMockBackupDocument(raw)
+  return {
+    cancelled: false,
+    path: resolvedPath,
+    backupVersion: parsed.doc.backupVersion,
+    appVersion: parsed.doc.appVersion,
+    exportedAt: parsed.doc.exportedAt,
+    availableSections: parsed.availableSections,
+    summary: parsed.summary,
+    warnings: parsed.warnings,
+  }
+}
+
+export async function importConfig(
+  payload: ImportConfigPayload,
+): Promise<ImportConfigResult> {
+  ensureMockBackupSeeded()
+  if (mockImportError) {
+    throw makeError(mockImportError.code, mockImportError.message)
+  }
+  if (!payload || typeof payload !== 'object' || typeof payload.path !== 'string' || !payload.path.trim()) {
+    throw makeError('INVALID_ARGUMENT', '请提供有效的备份文件路径')
+  }
+  const resolvedPath = payload.path.trim()
+  const raw = mockVirtualBackups.get(resolvedPath)
+  if (raw === undefined) {
+    throw makeError('NOT_FOUND', '未找到指定的本地备份文件')
+  }
+  const parsed = parseMockBackupDocument(raw)
+  const requested =
+    payload.sections && payload.sections.length > 0
+      ? normalizeSelectedSections(payload.sections, CONFIG_BACKUP_SECTIONS)
+      : [...parsed.availableSections]
+  const availableSet = new Set(parsed.availableSections)
+  const importedSections = requested.filter(sec => availableSet.has(sec))
+  const importedSet = new Set(importedSections)
+  const skippedSections = CONFIG_BACKUP_SECTIONS.filter(
+    sec => (availableSet.has(sec) || requested.includes(sec)) && !importedSet.has(sec),
+  )
+
+  // Always create a local recovery backup snapshot before applying restore (never modifies autostart)
+  const recoveryDoc = buildMockBackupDocument(CONFIG_BACKUP_SECTIONS)
+  const backupPath = `C:\\Users\\Demo\\AppData\\Local\\UniverseBox\\backups\\pre-restore-${mockBackupSeq++}.json`
+  mockVirtualBackups.set(backupPath, JSON.stringify(recoveryDoc, null, 2))
+
+  const warnings = [...parsed.warnings]
+
+  if (importedSet.has('workspace') && parsed.doc.sections.workspace) {
+    targets = parsed.doc.sections.workspace.targets.map(t => ({ ...t }))
+    items = parsed.doc.sections.workspace.items.map(i => ({
+      ...i,
+      pinyinKeys: i.pinyinKeys ? [...i.pinyinKeys] : undefined,
+    }))
+  }
+  if (importedSet.has('appearance') && parsed.doc.sections.appearance) {
+    const app = parsed.doc.sections.appearance
+    mockAppearance = {
+      theme: VALID_APPEARANCE_THEMES.has(app.theme) ? app.theme : 'deep_space',
+      accent:
+        typeof app.accent === 'string' && HEX_ACCENT_PATTERN.test(app.accent)
+          ? app.accent.toLowerCase()
+          : null,
+      stardust_density:
+        typeof app.stardust_density === 'number' && Number.isInteger(app.stardust_density)
+          ? Math.max(0, Math.min(100, app.stardust_density))
+          : 50,
+      soft_motion: typeof app.soft_motion === 'boolean' ? app.soft_motion : true,
+    }
+  }
+  if (importedSet.has('hotkey') && parsed.doc.sections.hotkey) {
+    const hk = parsed.doc.sections.hotkey
+    const norm = normalizeAccelerator(hk.accelerator)
+    if (norm.ok) {
+      if (hk.enabled && mockConflictAccelerators.has(norm.accelerator)) {
+        mockHotkey = {
+          ...mockHotkey,
+          status: 'conflict',
+          error: `快捷键 ${norm.accelerator} 与其他软件冲突，已保留原快捷键 ${mockHotkey.accelerator}`,
+        }
+        warnings.push(`快捷键 ${norm.accelerator} 注册冲突，已保留当前可用快捷键`)
+      } else {
+        mockHotkey = {
+          enabled: Boolean(hk.enabled),
+          accelerator: norm.accelerator,
+          focus_search: Boolean(hk.focus_search),
+          registered: Boolean(hk.enabled),
+          status: hk.enabled ? 'active' : 'disabled',
+          error: null,
+          default_accelerator: mockHotkey.default_accelerator,
+        }
+      }
+    }
+  }
+  if (importedSet.has('launchProfiles') && parsed.doc.sections.launchProfiles) {
+    const lp = parsed.doc.sections.launchProfiles
+    const nextTargets: Record<string, LaunchProfileEntry> = {}
+    for (const [tid, entry] of Object.entries(lp.targets ?? {})) {
+      nextTargets[tid] = {
+        item_ids: [...entry.item_ids],
+        delay_ms: entry.delay_ms,
+      }
+    }
+    mockLaunchProfiles = {
+      version: lp.version ?? 1,
+      default_delay_ms: lp.default_delay_ms ?? 250,
+      targets: nextTargets,
+    }
+  }
+  if (importedSet.has('itemMeta') && parsed.doc.sections.itemMeta) {
+    const nextMeta: Record<string, ItemMetaEntry> = {}
+    for (const [iid, entry] of Object.entries(parsed.doc.sections.itemMeta)) {
+      nextMeta[iid] = { alias: entry.alias, note: entry.note }
+    }
+    mockItemMeta = nextMeta
+  }
+  if (importedSet.has('autoRules') && parsed.doc.sections.autoRules) {
+    mockAutoRules = cloneAutoRulesConfig(parsed.doc.sections.autoRules)
+  }
+  if (importedSet.has('usageStats') && parsed.doc.sections.usageStats) {
+    const us = parsed.doc.sections.usageStats
+    const nextItems: Record<string, UsageStatEntry> = {}
+    for (const [iid, entry] of Object.entries(us.items ?? {})) {
+      nextItems[iid] = {
+        launch_count: entry.launch_count,
+        last_opened_at: entry.last_opened_at,
+      }
+    }
+    mockUsageStats = {
+      version: us.version ?? 1,
+      sort_mode: VALID_MOCK_SORT_MODES.has(us.sort_mode) ? us.sort_mode : 'default',
+      items: nextItems,
+    }
+  }
+
+  return {
+    importedSections,
+    skippedSections,
+    backupPath,
+    warnings,
+    snapshot: cloneWorkspace(),
+    appearance: { ...mockAppearance },
+    hotkey: { ...mockHotkey },
+    autoRules: cloneAutoRulesConfig(mockAutoRules),
   }
 }

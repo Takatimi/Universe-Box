@@ -11,15 +11,22 @@ import {
   type CleanupMissingItemsPayload,
   type CleanupMissingItemsResult,
   type ClearUsageStatsPayload,
+  type ConfigBackupSection,
   type CopyItemPathResult,
+  type ExportConfigPayload,
+  type ExportConfigResult,
   type HideToTrayResult,
   type HotkeySettingsPayload,
   type HotkeySettingsState,
+  type ImportConfigPayload,
+  type ImportConfigResult,
   type ItemMetaState,
   type LaunchGroupResult,
   type LaunchProfilesState,
   type LaunchTargetGroupPayload,
   type OpenItemAsAdminResult,
+  type PickImportConfigPayload,
+  type PickImportConfigResult,
   type PickMode,
   type PinKind,
   type PreviewAutoClassifyPayload,
@@ -47,11 +54,14 @@ import {
   assertValidAutostartEnabled,
   assertValidCleanupMissingItemsPayload,
   assertValidClearUsageStatsPayload,
+  assertValidExportConfigPayload,
   assertValidHotkeySettingsPayload,
+  assertValidImportConfigPayload,
   assertValidItemId,
   assertValidLaunchTargetGroupPayload,
   assertValidNonEmptyTargetId,
   assertValidOrderedIds,
+  assertValidPickImportConfigPayload,
   assertValidPickMode,
   assertValidPinKind,
   assertValidPinned,
@@ -71,13 +81,16 @@ import {
   validateAutoRulesConfig,
   validateCleanupMissingItemsResult,
   validateCopyItemPathResult,
+  validateExportConfigResult,
   validateHideToTrayResult,
   validateHotkeySettingsState,
+  validateImportConfigResult,
   validateItemMetaState,
   validateLaunchGroupResult,
   validateLaunchProfilesState,
   validateLaunchResult,
   validateOpenItemAsAdminResult,
+  validatePickImportConfigResult,
   validatePreviewAutoClassifyResult,
   validateRelocateMissingItemResult,
   validateRevealItemInExplorerResult,
@@ -431,3 +444,32 @@ export async function applyAutoClassify(
   const data = await invokePyWebviewMethod(command, sanitized);
   return validateApplyAutoClassifyResult(data, command);
 }
+
+export async function exportConfig(
+  payload?: ExportConfigPayload,
+): Promise<ExportConfigResult> {
+  const command = NATIVE_COMMANDS.EXPORT_CONFIG;
+  const sanitized = assertValidExportConfigPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateExportConfigResult(data, command);
+}
+
+export async function pickImportConfig(
+  payload?: PickImportConfigPayload,
+): Promise<PickImportConfigResult> {
+  const command = NATIVE_COMMANDS.PICK_IMPORT_CONFIG;
+  const sanitized = assertValidPickImportConfigPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validatePickImportConfigResult(data, command);
+}
+
+export async function importConfig(
+  payload: ImportConfigPayload,
+): Promise<ImportConfigResult> {
+  const command = NATIVE_COMMANDS.IMPORT_CONFIG;
+  const sanitized = assertValidImportConfigPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateImportConfigResult(data, command);
+}
+
+export type { ConfigBackupSection };

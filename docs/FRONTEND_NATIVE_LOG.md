@@ -166,3 +166,27 @@
    - `npx tsc --noEmit`、`npm run build`、`node scripts/build-preview.mjs`（同步 `preview/preview.html`）全量通过；
    - `node --test src/*.test.mjs` 全量 117/117 通过（含新增 `src/autoRules.test.mjs` 6 项及同步更新的 `src/hotkey.test.mjs`、`src/lightweight.test.mjs`）；
    - 无头 Chrome（`chrome.exe` CDP）实测 1440×900、1024×768、430×840、340×760 均 0px 横向溢出，弹窗预设/编辑/保存/Tab 焦点循环/Ctrl+K 屏蔽/Esc 焦点恢复/一键应用全链路通过，81 项与 240 项虚拟滚动（含建议条与行内建议徽标混合行）首/中/尾 `scrollHeight` 漂移 0px、行高差 0px。
+
+---
+
+## 6. 功能 7：配置本地导入/导出（`Takatimi/feat-7-config-backup-fe`，目标版本 0.4.4）
+
+- **基线提交**：`d96d19ccec3cde9d2894f1eb599f91998e833fcd`（`Takatimi/release-0.4.3`）
+- **文件独占边界**：仅 `src/*`、`preview/preview.html`、`docs/FRONTEND_NATIVE_LOG.md`（未触碰 `backend/`、`tests/`、`package.json`、`CHANGELOG.md`、`README.md`，零新增外部依赖）
+
+### 6.1 交付摘要
+1. **前后端统一桥接契约与离线 Mock（`src/native/types.ts`、`src/native/validators.ts`、`src/native/commands.ts`、`src/native/bridge.ts`、`src/native/index.ts`、`src/mock.ts`）**：
+   - 100% 对齐 `ConfigBackupSection`（7 分区：`workspace | appearance | hotkey | launchProfiles | itemMeta | autoRules | usageStats`）与 `ConfigBackupSummary`（10 项计数与布尔标记）。
+   - 接入 3 个原生桥接命令：`exportConfig -> export_config`、`pickImportConfig -> pick_import_config`、`importConfig -> import_config`；同步更新 `bridge.ts` 就绪判定、参数严格校验、信封解包与响应 DTO 校验（完整兼容取消态 `{ cancelled: true }`、`backupVersion` 整型/字符串及可选返回分区）。
+   - `src/mock.ts` 实现纯内存虚拟备份文件存储、内置可交互示例备份、完整导出/预览/选择性还原/自动生成 `pre-restore` 恢复备份路径、取消静默与损坏文件拦截，并严格保证导入绝不修改 `autostart` 状态。
+2. **纯逻辑与控制器抽离 + Esc 优先链升级（`src/configBackup.ts`、`src/hotkey.ts`、`src/appearance.ts`、`src/autoRules.ts`）**：
+   - 新增 `src/configBackup.ts`：提供分区勾选归一化与标准排序、`includeUsageStats` 分区解析、字节/时间/摘要格式化、中文错误归一化及 `createConfigBackupController`（含防重入 busy 态、取消静默、损坏拒绝、非空勾选保护与无桥接优雅降级）。
+   - 更新 `src/hotkey.ts`：`resolveEscapeAction` 新增 `configImportConfirmOpen -> 'cancel-config-import-preview'`，确保在设置弹窗导入待确认预览态下按 Esc 优先退出预览，再次按 Esc 关闭设置弹窗并恢复焦点，保持其余逐级关闭链零回退。
+   - 为 `createSettingsController` 增加 `hydrateFromImport(appearance, hotkey)`（同步刷新主题/强调色 CSS 变量与快捷键运行态且绝不修改 `autostart`），为 `createAutoRulesController` 增加 `hydrateConfig(config)`。
+3. **设置弹窗「备份与还原」标签页与即时状态同步（`src/SettingsPanel.tsx`、`src/main.tsx`、`src/style.css`）**：
+   - 整合进现有 `SettingsPanel` 顶部三标签栏（「常规」「外观」「备份与还原」），不向主舞台或待整理区堆砌冗余入口；补全设置弹窗 Tab/Shift+Tab 焦点循环与 `Ctrl+K` 冲突保护。
+   - 导出区提供默认勾选的「包含使用频次与最近打开统计」复选框、防重复点击 busy 态与路径/大小/摘要反馈；导入区实现「选择文件预览 -> 核对版本时间摘要与分区勾选 + 安全提示 -> 确认还原」两步闭环，还原成功后立即同步 `snapshot`、`appearance`、`hotkey`、`autoRules` 及辅助控制器并刷新自动归类建议。
+4. **全量验证与离线预览同步**：
+   - `npx tsc --noEmit`、`npm run build`、`node scripts/build-preview.mjs`（同步 `preview/preview.html`）全量通过；
+   - `node --test src/*.test.mjs` 全量 122/122 通过（含新增 `src/configBackup.test.mjs` 5 项及同步更新的 `src/hotkey.test.mjs`）；
+   - 无头 Chrome（`chrome.exe` CDP）实测 1440×900、1024×768、430×840、340×760 均 0px 横向溢出与零控件裁切，设置弹窗三标签切换、Tab 焦点循环、Ctrl+K 屏蔽、Mock 导出/预览/选择性还原闭环（实时刷新主题与 `--ub-accent`）、Esc 两级关闭链与 81/240 项虚拟滚动 0px 漂移全部通过。

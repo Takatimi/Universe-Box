@@ -31,6 +31,11 @@ import {
 } from './autoRules'
 import { AutoRulesModal } from './AutoRulesModal'
 import {
+  createConfigBackupController,
+  formatSectionLabelList,
+  type ConfigBackupControllerState,
+} from './configBackup'
+import {
   clearBatchSelection,
   decodeBatchDragPayload,
   EMPTY_BATCH_SELECTION,
@@ -120,13 +125,19 @@ import type {
   ClearUsageStatsPayload,
   CopyItemPathResult,
   DesktopItem,
+  ExportConfigPayload,
+  ExportConfigResult,
   HotkeySettingsPayload,
   HotkeySettingsState,
+  ImportConfigPayload,
+  ImportConfigResult,
   ItemMetaState,
   LaunchGroupResult,
   LaunchProfilesState,
   LaunchTargetGroupPayload,
   OpenItemAsAdminResult,
+  PickImportConfigPayload,
+  PickImportConfigResult,
   PickMode,
   PinKind,
   PreviewAutoClassifyPayload,
@@ -210,6 +221,9 @@ type Adapter = {
   saveAutoRules?(payload: SaveAutoRulesPayload): Promise<AutoRulesConfig>
   previewAutoClassify?(payload?: PreviewAutoClassifyPayload): Promise<PreviewAutoClassifyResult>
   applyAutoClassify?(payload?: ApplyAutoClassifyPayload): Promise<ApplyAutoClassifyResult>
+  exportConfig?(payload?: ExportConfigPayload): Promise<ExportConfigResult>
+  pickImportConfig?(payload?: PickImportConfigPayload): Promise<PickImportConfigResult>
+  importConfig?(payload: ImportConfigPayload): Promise<ImportConfigResult>
   onDesktopChanged(callback: () => void): Promise<() => void>
   onWindowVisibilityChanged(callback: (visible: boolean) => void): Promise<() => void>
 }
@@ -240,6 +254,7 @@ type State = {
   busyBatchAssign: boolean
   modalMode: BridgeModalMode
   settings: SettingsControllerState
+  configBackup: ConfigBackupControllerState
   launchProfiles: LaunchProfilesControllerState
   launchConfigTargetId: string | null
   launchConfirmTargetId: string | null
@@ -384,6 +399,10 @@ function mount(api: Adapter, demo: boolean) {
     set({ settings: nextSettings })
   })
 
+  const configBackupController = createConfigBackupController(api, nextConfigBackup => {
+    set({ configBackup: nextConfigBackup })
+  })
+
   const launchController = createLaunchProfilesController(api, nextLaunchProfiles => {
     set({ launchProfiles: nextLaunchProfiles })
   })
@@ -417,6 +436,7 @@ function mount(api: Adapter, demo: boolean) {
     busyBatchAssign: false,
     modalMode: null,
     settings: settingsController.getState(),
+    configBackup: configBackupController.getState(),
     launchProfiles: launchController.getState(),
     launchConfigTargetId: null,
     launchConfirmTargetId: null,
@@ -1397,6 +1417,7 @@ function mount(api: Adapter, demo: boolean) {
     const busyBatchAssign = useStore(s => s.busyBatchAssign)
     const modalMode = useStore(s => s.modalMode)
     const settings = useStore(s => s.settings)
+    const configBackup = useStore(s => s.configBackup)
     const launchProfiles = useStore(s => s.launchProfiles)
     const launchConfigTargetId = useStore(s => s.launchConfigTargetId)
     const launchConfirmTargetId = useStore(s => s.launchConfirmTargetId)
@@ -1577,6 +1598,9 @@ function mount(api: Adapter, demo: boolean) {
             launchConfirmOpen: Boolean(st.launchConfirmTargetId),
             launchConfigOpen: Boolean(st.launchConfigTargetId),
             autoRulesModalOpen: st.autoRulesModalOpen,
+            configImportConfirmOpen: Boolean(
+              st.settings.open && st.configBackup.pendingImport !== null,
+            ),
             settingsOpen: st.settings.open,
             modalOpen: Boolean(st.modalMode),
             hasSelection: st.batchSelection.selectedIds.length > 0,
@@ -1646,10 +1670,22 @@ function mount(api: Adapter, demo: boolean) {
             }
             return
           }
+          if (action === 'cancel-config-import-preview') {
+            e.preventDefault()
+            if (!st.configBackup.busyImporting) {
+              configBackupController.cancelPendingImport()
+            }
+            return
+          }
           if (action === 'close-settings') {
             if (st.settings.open) {
               e.preventDefault()
-              if (!st.settings.busyAppearance && !st.settings.busyHotkey) {
+              if (
+                !st.settings.busyAppearance &&
+                !st.settings.busyHotkey &&
+                !configBackupController.isBusy()
+              ) {
+                configBackupController.resetTransientState()
                 settingsController.cancel()
                 settingsBtnRef.current?.focus()
               }
@@ -2726,7 +2762,9 @@ function mount(api: Adapter, demo: boolean) {
                   aria-expanded={settings.open}
                   onClick={() => {
                     if (settings.open) {
+                      if (configBackupController.isBusy()) return
                       setHotkeyRecording(false)
+                      configBackupController.resetTransientState()
                       settingsController.cancel()
                       return
                     }
@@ -3263,9 +3301,10 @@ function mount(api: Adapter, demo: boolean) {
           onClose={handleCloseAutoRules}
         />
 
-        {/* Compact Settings Panel (General: Autostart + Global Hotkey; Appearance: Live Preview) */}
+        {/* Compact Settings Panel (General: Autostart + Global Hotkey; Appearance: Live Preview; Backup: Local JSON Export/Import) */}
         <SettingsPanel
           state={settings}
+          backup={configBackup}
           isAppearanceDirty={appearanceDirty}
           isHotkeyDirty={hotkeyDirty}
           isRecordingHotkey={hotkeyRecording}
@@ -3328,8 +3367,70 @@ function mount(api: Adapter, demo: boolean) {
               }
             })
           }}
+          onSetIncludeUsageStats={include => configBackupController.setIncludeUsageStats(include)}
+          onExportConfig={() => {
+            void configBackupController.exportNow().then(outcome => {
+              if (!outcome.ok) {
+                showToast(outcome.message, 'error')
+                return
+              }
+              if (outcome.cancelled) return
+              showToast(
+                demo
+                  ? `已在预览中导出虚拟配置备份（${outcome.result.sectionsIncluded.length} 个分区）`
+                  : `配置已导出至本地 JSON（${outcome.result.sectionsIncluded.length} 个分区）`,
+                'info',
+              )
+            })
+          }}
+          onPickImportConfig={() => {
+            void configBackupController.pickForImport().then(outcome => {
+              if (!outcome.ok) {
+                showToast(outcome.message, 'error')
+              }
+            })
+          }}
+          onToggleImportSection={section => configBackupController.toggleImportSection(section)}
+          onSelectAllImportSections={() => {
+            const avail = configBackupController.getState().pendingImport?.availableSections
+            if (avail) {
+              configBackupController.setImportSections(avail)
+            }
+          }}
+          onCancelImportPreview={() => configBackupController.cancelPendingImport()}
+          onConfirmImportConfig={() => {
+            void configBackupController.confirmImport().then(async outcome => {
+              if (!outcome.ok) {
+                showToast(outcome.message, 'error')
+                return
+              }
+              const res = outcome.result
+              await applyWorkspaceSnapshotOrRefresh(res.snapshot)
+              settingsController.hydrateFromImport(res.appearance, res.hotkey)
+              if (res.autoRules) {
+                autoRulesController.hydrateConfig(res.autoRules)
+              }
+              void autoRulesController.refreshPreview(res.snapshot)
+              if (api.getLaunchProfiles && launchController.getState().supported) {
+                void launchController.load(true)
+              }
+              if (api.getItemMeta && itemMetaController.getState().supported) {
+                void itemMetaController.load(true)
+              }
+              if (api.getUsageStats && usageStatsController.getState().supported) {
+                void usageStatsController.load(true)
+              }
+              triggerShockwave()
+              showToast(
+                `已还原配置（${formatSectionLabelList(res.importedSections)}）`,
+                'info',
+              )
+            })
+          }}
           onCancel={() => {
+            if (configBackupController.isBusy()) return
             setHotkeyRecording(false)
+            configBackupController.resetTransientState()
             settingsController.cancel()
             settingsBtnRef.current?.focus()
           }}
