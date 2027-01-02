@@ -269,3 +269,83 @@ type Settings = {
 外观必须提交全部四个字段。强调色为 `#RRGGBB` 或跟随主题的 `null`，星尘密度为 0 至 100 的整数，动效开关只接受布尔值。默认值依次为 `deep_space`、`null`、`50`、`true`。预览只在页面生效。保存和重置仅原子写入应用数据目录的 `appearance.json`。缺失或损坏时读取默认值，读取过程不修复文件。
 
 自启状态来自当前用户启动目录的 `Universe Box.lnk` 和 Windows 启动批准状态。只有用户明确切换布尔开关才创建、刷新或删除受管链接，不写系统批准记录。其他同名项目原样保留。自启和桌面入口使用相同的应用标识、工作目录和用户数据目录。同一登录会话内再次启动会通知已有实例显示窗口。
+
+---
+
+## 7. 轻量自动归类规则桥接（功能 6 · 目标版本 0.4.3）
+
+> **向后兼容与零写入不变量**：`workspace.json`（`schemaVersion: 2`）与既有 5 份独立配置文件（`appearance.json`、`hotkey.json`、`launch_profiles.json`、`item_meta.json`、`usage_stats.json`）保持 100% 向后兼容。规则配置独立存储于 `%LOCALAPPDATA%\Universe Box\auto_rules.json`（`version: 1`），采用同目录临时文件 + `fsync` + `os.replace` 原子写盘；文件缺失时只读返回默认空配置且零写盘，文件损坏或为重解析点时安全降级为默认空配置且不修改/删除原损坏文件字节。
+
+```ts
+type AutoClassifyMatchMode = "any" | "all"
+
+type AutoClassifyRule = {
+  id: string                 // 唯一稳定 ID，1..64 字符 [a-zA-Z0-9_-]；提交缺省时由后端自动生成
+  name: string               // 去首尾空白后 1..48 字符，禁止控制字符
+  enabled: boolean           // 默认 true
+  targetId: string           // 目标星球/卫星 ID；保存时校验存在，运行时目标若已被删则安全跳过
+  extensions: string[]       // 统一转小写并补前导 .，去重保序，匹配 ^\.[a-z0-9]{1,16}$，每条最多 32 项
+  keywords: string[]         // 去首尾空白、不区分大小写去重保序，每项 1..48 字符，每条最多 32 项
+  matchMode: AutoClassifyMatchMode // 默认 "any"；extensions 与 keywords 至少一项非空
+}
+
+type AutoRulesConfig = {
+  version: 1
+  autoApplyOnNew: boolean    // 工作区级开关，默认 false
+  rules: AutoClassifyRule[]  // 上限 MAX_AUTO_RULES = 64，按数组顺序决定优先级
+  maxRules: 64
+}
+
+type AutoClassifySuggestion = {
+  itemId: string
+  ruleId: string
+  ruleName: string
+  targetId: string
+  matchedBy: "extension" | "keyword" | "both"
+  matchedValue: string
+}
+
+type AutoClassifyPreview = {
+  suggestions: AutoClassifySuggestion[]
+  totalUnassigned: number    // 参与规则评估的未归类且非失联条目总数
+  matchedCount: number
+}
+
+type SaveAutoRulesResult = {
+  config: AutoRulesConfig
+  suggestions: AutoClassifySuggestion[]
+  totalUnassigned: number
+  matchedCount: number
+}
+
+type ApplyAutoClassifyResult = {
+  appliedCount: number
+  appliedIds: string[]
+  skippedIds: string[]
+  snapshot: Workspace
+}
+
+type ApiAutoRules = {
+  get_auto_rules(): Promise<Result<AutoRulesConfig>>
+  save_auto_rules(payload: { autoApplyOnNew?: boolean; rules: AutoClassifyRule[] }): Promise<Result<SaveAutoRulesResult>>
+  preview_auto_classify(payload?: { rules?: AutoClassifyRule[] }): Promise<Result<AutoClassifyPreview>>
+  apply_auto_classify(payload?: { itemIds?: string[]; ruleId?: string }): Promise<Result<ApplyAutoClassifyResult>>
+}
+```
+
+### 7.1 匹配语义、非破坏性原则与 `autoApplyOnNew`
+
+* **评估范围**：仅评估未归类（`targetId === null`）且非失联（`missing !== true`）的条目，绝不覆盖用户已手动归类的条目；目录条目（`kind === "folder"`）不参与扩展名匹配。
+* **扩展名与关键词匹配**：
+  * 扩展名匹配针对非目录条目的有效目标后缀（`targetExt`）与文件名后缀（小写带点，如 `.pdf`、`.exe`、`.lnk`）。
+  * 关键词按不区分大小写子串匹配条目 `name`/文件名及 `item_meta.json` 中的别名 `alias`。
+  * `matchMode === "any"`：扩展名条件或关键词条件任一满足即命中；若两者均命中，`matchedBy` 为 `"both"`。
+  * `matchMode === "all"`：所有已填（非空）条件须全部满足——若同时配置了非空 `extensions` 与 `keywords`，则须同时命中扩展名与关键词（`matchedBy: "both"`）；若仅配置其中一项，则须满足该已填条件。
+* **优先级确定性**：按 `rules` 数组顺序评估，首条命中的启用规则（且其 `targetId` 当前仍存在于工作区目标中）胜出。
+* **全量校验与单次原子写盘**：
+  * `save_auto_rules(payload)` 对整批规则执行上限、字段、ID 唯一性、条件非空及目标存在性全量校验；任意非法项导致整批拒绝且零写盘。
+  * `preview_auto_classify(payload?)` 纯只读零写盘、零额外全量磁盘扫描，支持传入未保存草稿 `rules` 实时预览。
+  * `apply_auto_classify(payload?)` 在同一把 `Desktop.lock` 内二次校验条目仍为未归类非失联且目标有效，至多执行 1 次 `workspace.json` 原子写盘（0 变更则 0 写盘且不派发 `desktop-changed`）。
+* **`autoApplyOnNew` 约束**：
+  * 默认 `false`：关闭时启动与目录扫描绝不自动归类或写盘。
+  * 开启（`true`）时：仅对新出现且无手动归类/取消归类记录的未归类非失联桌面条目（`source` 为 `"user"` 或 `"public"`）自动应用首条命中启用规则，绝不将既有未归类条目或用户手动移回待整理区的条目自动拉回星球。
