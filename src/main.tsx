@@ -25,6 +25,12 @@ import {
   type SettingsControllerState,
 } from './appearance'
 import {
+  createAutoRulesController,
+  formatApplyAutoClassifyToast,
+  type AutoRulesControllerState,
+} from './autoRules'
+import { AutoRulesModal } from './AutoRulesModal'
+import {
   clearBatchSelection,
   decodeBatchDragPayload,
   EMPTY_BATCH_SELECTION,
@@ -102,8 +108,13 @@ import {
 import * as mock from './mock'
 import type {
   AppearanceSettings,
+  ApplyAutoClassifyPayload,
+  ApplyAutoClassifyResult,
   AssignItemsBatchPayload,
   AssignItemsBatchResult,
+  AutoClassifyRule,
+  AutoClassifySuggestion,
+  AutoRulesConfig,
   CleanupMissingItemsPayload,
   CleanupMissingItemsResult,
   ClearUsageStatsPayload,
@@ -118,9 +129,12 @@ import type {
   OpenItemAsAdminResult,
   PickMode,
   PinKind,
+  PreviewAutoClassifyPayload,
+  PreviewAutoClassifyResult,
   RelocateMissingItemPayload,
   RelocateMissingItemResult,
   RevealItemInExplorerResult,
+  SaveAutoRulesPayload,
   SetItemMetaPayload,
   SetItemMetaResult,
   SetLaunchProfilePayload,
@@ -192,6 +206,10 @@ type Adapter = {
   getUsageStats?(): Promise<UsageStatsState>
   setSortMode?(payload: SetSortModePayload): Promise<UsageStatsState>
   clearUsageStats?(payload?: ClearUsageStatsPayload): Promise<UsageStatsState>
+  getAutoRules?(): Promise<AutoRulesConfig>
+  saveAutoRules?(payload: SaveAutoRulesPayload): Promise<AutoRulesConfig>
+  previewAutoClassify?(payload?: PreviewAutoClassifyPayload): Promise<PreviewAutoClassifyResult>
+  applyAutoClassify?(payload?: ApplyAutoClassifyPayload): Promise<ApplyAutoClassifyResult>
   onDesktopChanged(callback: () => void): Promise<() => void>
   onWindowVisibilityChanged(callback: (visible: boolean) => void): Promise<() => void>
 }
@@ -229,6 +247,8 @@ type State = {
   itemMeta: ItemMetaControllerState
   usageStats: UsageStatsControllerState
   usageClearConfirmOpen: boolean
+  autoRules: AutoRulesControllerState
+  autoRulesModalOpen: boolean
   contextMenu: ContextMenuRequest | null
   itemMetaEditId: string | null
   itemMetaError: string | null
@@ -376,6 +396,10 @@ function mount(api: Adapter, demo: boolean) {
     set({ usageStats: nextUsageStats })
   })
 
+  const autoRulesController = createAutoRulesController(api, nextAutoRules => {
+    set({ autoRules: nextAutoRules })
+  })
+
   const useStore = create<State>(() => ({
     activeMainId: null,
     openDrawerTarget: null,
@@ -400,6 +424,8 @@ function mount(api: Adapter, demo: boolean) {
     itemMeta: itemMetaController.getState(),
     usageStats: usageStatsController.getState(),
     usageClearConfirmOpen: false,
+    autoRules: autoRulesController.getState(),
+    autoRulesModalOpen: false,
     contextMenu: null,
     itemMetaEditId: null,
     itemMetaError: null,
@@ -551,6 +577,13 @@ function mount(api: Adapter, demo: boolean) {
         usageStatsController.getState().supported
       ) {
         void usageStatsController.load(true)
+      }
+      if (api.getAutoRules && !autoRulesController.getState().loaded) {
+        void autoRulesController.load(true).then(() => {
+          void autoRulesController.refreshPreview(useStore.getState().data)
+        })
+      } else {
+        void autoRulesController.refreshPreview(data)
       }
     },
     visible => {
@@ -867,6 +900,65 @@ function mount(api: Adapter, demo: boolean) {
         showToast(outcome.message, 'error')
       }
     })
+  }
+
+  async function handleSaveAutoRules(payload: SaveAutoRulesPayload): Promise<boolean> {
+    const outcome = await autoRulesController.saveConfig(payload)
+    if (!outcome.ok) {
+      showToast(outcome.message, 'error')
+      return false
+    }
+    await autoRulesController.refreshPreview(useStore.getState().data)
+    showToast(
+      demo
+        ? `已在预览中保存 ${outcome.config.rules.length} 条自动归类规则`
+        : `已保存 ${outcome.config.rules.length} 条自动归类规则`,
+      'info',
+    )
+    return true
+  }
+
+  async function handleApplyAutoClassify(
+    payload?: ApplyAutoClassifyPayload,
+  ): Promise<boolean> {
+    const currentWorkspace = useStore.getState().data
+    if (!currentWorkspace) return false
+    const outcome = await autoRulesController.applySuggestions(currentWorkspace, payload)
+    if (!outcome.ok) {
+      showToast(outcome.message, 'error')
+      return false
+    }
+    await applyWorkspaceSnapshotOrRefresh(outcome.result.snapshot)
+    if (outcome.result.appliedCount > 0) {
+      triggerShockwave()
+    }
+    const feedback = formatApplyAutoClassifyToast(outcome.result)
+    showToast(feedback.text, feedback.tone)
+    return true
+  }
+
+  async function handleApplyAutoRulesFromModal(options: {
+    draftAutoApplyOnNew: boolean
+    draftRules: readonly AutoClassifyRule[]
+    isDirty: boolean
+    itemIds?: string[]
+    ruleId?: string
+  }): Promise<boolean> {
+    if (options.isDirty) {
+      const savedOk = await handleSaveAutoRules({
+        autoApplyOnNew: options.draftAutoApplyOnNew,
+        rules: [...options.draftRules],
+      })
+      if (!savedOk) return false
+    }
+    const applyPayload: ApplyAutoClassifyPayload = {}
+    if (options.itemIds && options.itemIds.length > 0) {
+      applyPayload.itemIds = options.itemIds
+    }
+    if (options.ruleId) {
+      applyPayload.ruleId = options.ruleId
+    }
+    return handleApplyAutoClassify(applyPayload)
   }
 
   function applyWorkspaceSnapshotOrRefresh(snapshot?: Workspace) {
@@ -1312,6 +1404,8 @@ function mount(api: Adapter, demo: boolean) {
     const itemMeta = useStore(s => s.itemMeta)
     const usageStats = useStore(s => s.usageStats)
     const usageClearConfirmOpen = useStore(s => s.usageClearConfirmOpen)
+    const autoRules = useStore(s => s.autoRules)
+    const autoRulesModalOpen = useStore(s => s.autoRulesModalOpen)
     const contextMenu = useStore(s => s.contextMenu)
     const itemMetaEditId = useStore(s => s.itemMetaEditId)
     const itemMetaError = useStore(s => s.itemMetaError)
@@ -1325,6 +1419,7 @@ function mount(api: Adapter, demo: boolean) {
     const canvasRef = useRef<HTMLCanvasElement>(null)
     const searchInputRef = useRef<HTMLInputElement>(null)
     const settingsBtnRef = useRef<HTMLButtonElement>(null)
+    const autoRulesBtnRef = useRef<HTMLButtonElement>(null)
     const hotkeyRecordingRef = useRef(false)
     const [hotkeyRecording, setHotkeyRecordingState] = useState(false)
     const [reducedMotion, setReducedMotion] = useState(false)
@@ -1435,7 +1530,8 @@ function mount(api: Adapter, demo: boolean) {
               st.launchConfirmTargetId ||
               st.itemMetaEditId ||
               st.missingCleanupIds ||
-              st.usageClearConfirmOpen,
+              st.usageClearConfirmOpen ||
+              st.autoRulesModalOpen,
           ),
           input: searchInputRef.current,
         }
@@ -1454,7 +1550,8 @@ function mount(api: Adapter, demo: boolean) {
             st.launchConfirmTargetId ||
             st.itemMetaEditId ||
             st.missingCleanupIds ||
-            st.usageClearConfirmOpen
+            st.usageClearConfirmOpen ||
+            st.autoRulesModalOpen
           ) {
             return
           }
@@ -1479,6 +1576,7 @@ function mount(api: Adapter, demo: boolean) {
             usageClearConfirmOpen: st.usageClearConfirmOpen,
             launchConfirmOpen: Boolean(st.launchConfirmTargetId),
             launchConfigOpen: Boolean(st.launchConfigTargetId),
+            autoRulesModalOpen: st.autoRulesModalOpen,
             settingsOpen: st.settings.open,
             modalOpen: Boolean(st.modalMode),
             hasSelection: st.batchSelection.selectedIds.length > 0,
@@ -1537,6 +1635,14 @@ function mount(api: Adapter, demo: boolean) {
             e.preventDefault()
             if (!st.launchProfiles.busySaving) {
               set({ launchConfigTargetId: null, launchConfigError: null })
+            }
+            return
+          }
+          if (action === 'close-auto-rules-modal') {
+            e.preventDefault()
+            if (!st.autoRules.busySaving && !st.autoRules.busyApplying) {
+              set({ autoRulesModalOpen: false })
+              requestAnimationFrame(() => autoRulesBtnRef.current?.focus())
             }
             return
           }
@@ -1601,7 +1707,8 @@ function mount(api: Adapter, demo: boolean) {
             st.launchConfirmTargetId ||
             st.itemMetaEditId ||
             st.missingCleanupIds ||
-            st.usageClearConfirmOpen
+            st.usageClearConfirmOpen ||
+            st.autoRulesModalOpen
           ) {
             return
           }
@@ -2157,6 +2264,34 @@ function mount(api: Adapter, demo: boolean) {
     const handleSelectSortMode = useCallback((mode: UsageSortMode) => {
       handleChangeSortMode(mode)
     }, [])
+    const handleOpenAutoRules = useCallback(() => {
+      set({
+        contextMenu: null,
+        modalMode: null,
+        autoRulesModalOpen: true,
+      })
+      if (api.getAutoRules && !autoRulesController.getState().loaded) {
+        void autoRulesController.load(true)
+      }
+    }, [])
+    const handleCloseAutoRules = useCallback(() => {
+      set({ autoRulesModalOpen: false })
+      requestAnimationFrame(() => autoRulesBtnRef.current?.focus())
+    }, [])
+    const handleApplyAllSuggestions = useCallback(() => {
+      void handleApplyAutoClassify()
+    }, [])
+    const handleApplySingleSuggestion = useCallback((suggestion: AutoClassifySuggestion) => {
+      void handleApplyAutoClassify({
+        itemIds: [suggestion.itemId],
+        ruleId: suggestion.ruleId,
+      })
+    }, [])
+    const handlePreviewDraftRules = useCallback(
+      (draftRules: readonly AutoClassifyRule[]) =>
+        autoRulesController.previewDraft(useStore.getState().data, draftRules),
+      [],
+    )
 
     // Quick-put destination: open drawer target if any, else active main planet
     const quickAssignTarget = useMemo(() => {
@@ -2605,6 +2740,7 @@ function mount(api: Adapter, demo: boolean) {
                       itemMetaError: null,
                       missingCleanupIds: null,
                       usageClearConfirmOpen: false,
+                      autoRulesModalOpen: false,
                     })
                     settingsController.open('general')
                     if (api.getSettings || api.getHotkeySettings) {
@@ -2959,11 +3095,17 @@ function mount(api: Adapter, demo: boolean) {
               quickAssignLabel={quickAssignTarget?.name ?? '主星球'}
               hasData={Boolean(data)}
               busyCleanup={itemMeta.busyCleanup}
+              autoRuleSuggestions={autoRules.suggestions}
+              busyApplyingAutoRules={autoRules.busyApplying}
+              autoRulesButtonRef={autoRulesBtnRef}
               onChangeFilter={handleChangeFilter}
               onChangeFileExt={handleChangeFileExt}
               onChangeSortMode={handleSelectSortMode}
               onRequestClearUsage={handleRequestClearUsage}
               onRefresh={handleRefreshStaging}
+              onOpenAutoRules={handleOpenAutoRules}
+              onApplyAllSuggestions={handleApplyAllSuggestions}
+              onApplySingleSuggestion={handleApplySingleSuggestion}
               onToggleMultiSelectMode={handleToggleStagingMultiSelect}
               onItemSelectionClick={handleStagingSelectionClick}
               onSelectAllVisible={handleSelectAllStaging}
@@ -3102,6 +3244,25 @@ function mount(api: Adapter, demo: boolean) {
           onConfirm={handleConfirmClearUsage}
         />
 
+        <AutoRulesModal
+          open={autoRulesModalOpen}
+          config={autoRules.config}
+          workspace={data}
+          allTargets={targets}
+          mainStars={mainStars}
+          activeMainId={activeMain?.id ?? null}
+          itemMetaMap={itemMeta.items}
+          supported={autoRules.supported}
+          busySaving={autoRules.busySaving}
+          busyApplying={autoRules.busyApplying}
+          demo={demo}
+          error={autoRules.error}
+          onPreviewDraft={handlePreviewDraftRules}
+          onSave={handleSaveAutoRules}
+          onApply={handleApplyAutoRulesFromModal}
+          onClose={handleCloseAutoRules}
+        />
+
         {/* Compact Settings Panel (General: Autostart + Global Hotkey; Appearance: Live Preview) */}
         <SettingsPanel
           state={settings}
@@ -3190,6 +3351,9 @@ function mount(api: Adapter, demo: boolean) {
   }
   if (api.getUsageStats) {
     void usageStatsController.load(true)
+  }
+  if (api.getAutoRules) {
+    void autoRulesController.load(true)
   }
   window.addEventListener('pagehide', session.stop)
   function restore(event: PageTransitionEvent) {

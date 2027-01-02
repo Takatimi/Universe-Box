@@ -455,6 +455,7 @@ test('virtualized scroll containers use fixed-height runway, disable overflow-an
   assert.match(staging, /virtualWin\.offsetY/)
   assert.match(staging, /const el = listRef\.current[\s\S]*if \(el\) setScrollTop\(el\.scrollTop\)/)
   assert.match(staging, /rowGap:\s*listMetrics\.rowGap/)
+  assert.match(css, /\.staging-suggest-chip\s*\{[^}]*height:\s*22px;/)
 
   assert.match(drawer, /drawer-virtual-runway/)
   assert.match(drawer, /virtualWin\.totalHeightPx/)

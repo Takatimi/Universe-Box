@@ -2,8 +2,15 @@ import { NativeAdapterError, normalizeBackendEnvelopeError } from './errors';
 import type {
   AppearanceSettings,
   AppearanceTheme,
+  ApplyAutoClassifyPayload,
+  ApplyAutoClassifyResult,
   AssignItemsBatchPayload,
   AssignItemsBatchResult,
+  AutoClassifyMatchedBy,
+  AutoClassifyRule,
+  AutoClassifySuggestion,
+  AutoRuleMatchMode,
+  AutoRulesConfig,
   AutostartStatus,
   CleanupMissingItemsPayload,
   CleanupMissingItemsResult,
@@ -28,9 +35,12 @@ import type {
   OpenItemAsAdminResult,
   PickMode,
   PinKind,
+  PreviewAutoClassifyPayload,
+  PreviewAutoClassifyResult,
   RelocateMissingItemPayload,
   RelocateMissingItemResult,
   RevealItemInExplorerResult,
+  SaveAutoRulesPayload,
   SetItemMetaPayload,
   SetItemMetaResult,
   SetLaunchProfilePayload,
@@ -107,6 +117,30 @@ const VALID_USAGE_SORT_MODES: ReadonlySet<UsageSortMode> = new Set<UsageSortMode
 const ALLOWED_SET_SORT_MODE_KEYS: ReadonlySet<string> = new Set(['sort_mode']);
 const ALLOWED_CLEAR_USAGE_STATS_KEYS: ReadonlySet<string> = new Set(['item_id']);
 const ALLOWED_ASSIGN_ITEMS_BATCH_KEYS: ReadonlySet<string> = new Set(['item_ids', 'target_id']);
+const VALID_AUTO_RULE_MATCH_MODES: ReadonlySet<AutoRuleMatchMode> = new Set<AutoRuleMatchMode>([
+  'any',
+  'all',
+]);
+const VALID_AUTO_CLASSIFY_MATCHED_BY: ReadonlySet<AutoClassifyMatchedBy> =
+  new Set<AutoClassifyMatchedBy>(['extension', 'keyword', 'both']);
+const ALLOWED_AUTO_RULE_KEYS: ReadonlySet<string> = new Set([
+  'id',
+  'name',
+  'enabled',
+  'targetId',
+  'extensions',
+  'keywords',
+  'matchMode',
+]);
+const ALLOWED_SAVE_AUTO_RULES_KEYS: ReadonlySet<string> = new Set(['autoApplyOnNew', 'rules']);
+const ALLOWED_PREVIEW_AUTO_CLASSIFY_KEYS: ReadonlySet<string> = new Set(['rules']);
+const ALLOWED_APPLY_AUTO_CLASSIFY_KEYS: ReadonlySet<string> = new Set(['itemIds', 'ruleId']);
+const AUTO_RULE_EXT_INVALID_CHARS = /[\s/\\:*?"<>|]/;
+const MAX_AUTO_RULES_COUNT = 64;
+const MAX_AUTO_RULE_NAME_LEN = 40;
+const MAX_AUTO_RULE_ID_LEN = 64;
+const MAX_AUTO_RULE_EXT_LEN = 20;
+const MAX_AUTO_RULE_KEYWORD_LEN = 40;
 const NOTE_CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const ALLOWED_HOTKEY_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
   'enabled',
@@ -1599,6 +1633,367 @@ export function validateAssignItemsBatchResult(
     updated_ids,
     updated_count: value.updated_count,
     skipped_ids,
+    snapshot,
+  };
+}
+
+function parseAutoClassifyRule(
+  value: unknown,
+  operation: string,
+  index: number,
+  fail: (op: string, message: string) => never,
+  strictKeys: boolean,
+): AutoClassifyRule {
+  if (!isRecord(value)) {
+    fail(operation, `rules[${index}] must be an object`);
+  }
+  if (strictKeys) {
+    for (const key of Object.keys(value)) {
+      if (!ALLOWED_AUTO_RULE_KEYS.has(key)) {
+        fail(operation, `rules[${index}] contains unsupported field "${key}"`);
+      }
+    }
+  }
+  if (typeof value.id !== 'string' || value.id.trim().length === 0) {
+    fail(operation, `rules[${index}].id must be a non-empty string`);
+  }
+  const id = value.id.trim();
+  if (id.length > MAX_AUTO_RULE_ID_LEN || CONTROL_CHAR_PATTERN.test(id)) {
+    fail(operation, `rules[${index}].id is invalid`);
+  }
+  if (typeof value.name !== 'string' || value.name.trim().length === 0) {
+    fail(operation, `rules[${index}].name must be a non-empty string`);
+  }
+  const name = value.name.trim();
+  if (name.length > MAX_AUTO_RULE_NAME_LEN || CONTROL_CHAR_PATTERN.test(name)) {
+    fail(
+      operation,
+      `rules[${index}].name must be 1..${MAX_AUTO_RULE_NAME_LEN} characters without control characters`,
+    );
+  }
+  if (typeof value.enabled !== 'boolean') {
+    fail(operation, `rules[${index}].enabled must be a boolean`);
+  }
+  if (typeof value.targetId !== 'string' || value.targetId.trim().length === 0) {
+    fail(operation, `rules[${index}].targetId must be a non-empty string`);
+  }
+  const targetId = value.targetId.trim();
+  if (!Array.isArray(value.extensions)) {
+    fail(operation, `rules[${index}].extensions must be an array`);
+  }
+  const extensions: string[] = [];
+  const extSeen = new Set<string>();
+  for (let i = 0; i < value.extensions.length; i++) {
+    const raw = value.extensions[i];
+    if (typeof raw !== 'string') {
+      fail(operation, `rules[${index}].extensions[${i}] must be a string`);
+    }
+    const stripped = raw.trim().toLowerCase().replace(/^\.+/, '');
+    if (
+      !stripped ||
+      stripped.length > MAX_AUTO_RULE_EXT_LEN ||
+      AUTO_RULE_EXT_INVALID_CHARS.test(stripped) ||
+      CONTROL_CHAR_PATTERN.test(stripped)
+    ) {
+      fail(operation, `rules[${index}].extensions[${i}] is not a valid file extension`);
+    }
+    const normalized = `.${stripped}`;
+    if (!extSeen.has(normalized)) {
+      extSeen.add(normalized);
+      extensions.push(normalized);
+    }
+  }
+  if (!Array.isArray(value.keywords)) {
+    fail(operation, `rules[${index}].keywords must be an array`);
+  }
+  const keywords: string[] = [];
+  const kwSeen = new Set<string>();
+  for (let i = 0; i < value.keywords.length; i++) {
+    const raw = value.keywords[i];
+    if (typeof raw !== 'string') {
+      fail(operation, `rules[${index}].keywords[${i}] must be a string`);
+    }
+    const trimmed = raw.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > MAX_AUTO_RULE_KEYWORD_LEN ||
+      CONTROL_CHAR_PATTERN.test(trimmed)
+    ) {
+      fail(operation, `rules[${index}].keywords[${i}] is not a valid keyword`);
+    }
+    const key = trimmed.toLowerCase();
+    if (!kwSeen.has(key)) {
+      kwSeen.add(key);
+      keywords.push(trimmed);
+    }
+  }
+  if (extensions.length === 0 && keywords.length === 0) {
+    fail(
+      operation,
+      `rules[${index}] must specify at least one extension or keyword`,
+    );
+  }
+  if (
+    typeof value.matchMode !== 'string' ||
+    !VALID_AUTO_RULE_MATCH_MODES.has(value.matchMode as AutoRuleMatchMode)
+  ) {
+    fail(operation, `rules[${index}].matchMode must be "any" or "all"`);
+  }
+  return {
+    id,
+    name,
+    enabled: value.enabled,
+    targetId,
+    extensions,
+    keywords,
+    matchMode: value.matchMode as AutoRuleMatchMode,
+  };
+}
+
+function parseAutoRuleList(
+  value: unknown,
+  operation: string,
+  fail: (op: string, message: string) => never,
+  strictKeys: boolean,
+): AutoClassifyRule[] {
+  if (!Array.isArray(value)) {
+    fail(operation, 'rules must be an array');
+  }
+  if (value.length > MAX_AUTO_RULES_COUNT) {
+    fail(operation, `rules cannot exceed ${MAX_AUTO_RULES_COUNT} entries`);
+  }
+  const seenIds = new Set<string>();
+  const rules: AutoClassifyRule[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const rule = parseAutoClassifyRule(value[i], operation, i, fail, strictKeys);
+    if (seenIds.has(rule.id)) {
+      fail(operation, `rules contains duplicate id "${rule.id}"`);
+    }
+    seenIds.add(rule.id);
+    rules.push(rule);
+  }
+  return rules;
+}
+
+export function assertValidSaveAutoRulesPayload(
+  value: unknown,
+  operation: string,
+): SaveAutoRulesPayload {
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'save_auto_rules payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_SAVE_AUTO_RULES_KEYS.has(key)) {
+      invalidArgument(operation, `save_auto_rules payload contains unsupported field "${key}"`);
+    }
+  }
+  const rules = parseAutoRuleList(value.rules, operation, invalidArgument, true);
+  const result: SaveAutoRulesPayload = { rules };
+  if (value.autoApplyOnNew !== undefined) {
+    if (typeof value.autoApplyOnNew !== 'boolean') {
+      invalidArgument(operation, 'save_auto_rules.autoApplyOnNew must be a strict boolean');
+    }
+    result.autoApplyOnNew = value.autoApplyOnNew;
+  }
+  return result;
+}
+
+export function validateAutoRulesConfig(
+  value: unknown,
+  operation: string,
+): AutoRulesConfig {
+  if (!isRecord(value)) {
+    invalidResponse(operation, `${operation} response must be an object`);
+  }
+  if (value.version !== 1) {
+    invalidResponse(operation, `${operation} response.version must be 1`);
+  }
+  if (typeof value.autoApplyOnNew !== 'boolean') {
+    invalidResponse(operation, `${operation} response.autoApplyOnNew must be a boolean`);
+  }
+  const rules = parseAutoRuleList(value.rules, operation, invalidResponse, false);
+  const maxRules = value.maxRules === undefined ? 64 : value.maxRules;
+  if (maxRules !== 64) {
+    invalidResponse(operation, `${operation} response.maxRules must be 64`);
+  }
+  return {
+    version: 1,
+    autoApplyOnNew: value.autoApplyOnNew,
+    rules,
+    maxRules: 64,
+  };
+}
+
+export function assertValidPreviewAutoClassifyPayload(
+  value: unknown,
+  operation: string,
+): PreviewAutoClassifyPayload {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'preview_auto_classify payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_PREVIEW_AUTO_CLASSIFY_KEYS.has(key)) {
+      invalidArgument(
+        operation,
+        `preview_auto_classify payload contains unsupported field "${key}"`,
+      );
+    }
+  }
+  if (value.rules === undefined) {
+    return {};
+  }
+  return {
+    rules: parseAutoRuleList(value.rules, operation, invalidArgument, true),
+  };
+}
+
+function validateAutoClassifySuggestion(
+  value: unknown,
+  operation: string,
+  index: number,
+): AutoClassifySuggestion {
+  if (!isRecord(value)) {
+    invalidResponse(operation, `suggestions[${index}] must be an object`);
+  }
+  if (typeof value.itemId !== 'string' || value.itemId.trim().length === 0) {
+    invalidResponse(operation, `suggestions[${index}].itemId must be a non-empty string`);
+  }
+  if (typeof value.ruleId !== 'string' || value.ruleId.trim().length === 0) {
+    invalidResponse(operation, `suggestions[${index}].ruleId must be a non-empty string`);
+  }
+  if (typeof value.ruleName !== 'string') {
+    invalidResponse(operation, `suggestions[${index}].ruleName must be a string`);
+  }
+  if (typeof value.targetId !== 'string' || value.targetId.trim().length === 0) {
+    invalidResponse(operation, `suggestions[${index}].targetId must be a non-empty string`);
+  }
+  if (
+    typeof value.matchedBy !== 'string' ||
+    !VALID_AUTO_CLASSIFY_MATCHED_BY.has(value.matchedBy as AutoClassifyMatchedBy)
+  ) {
+    invalidResponse(
+      operation,
+      `suggestions[${index}].matchedBy must be "extension", "keyword", or "both"`,
+    );
+  }
+  if (typeof value.matchedValue !== 'string') {
+    invalidResponse(operation, `suggestions[${index}].matchedValue must be a string`);
+  }
+  return {
+    itemId: value.itemId.trim(),
+    ruleId: value.ruleId.trim(),
+    ruleName: value.ruleName,
+    targetId: value.targetId.trim(),
+    matchedBy: value.matchedBy as AutoClassifyMatchedBy,
+    matchedValue: value.matchedValue,
+  };
+}
+
+export function validatePreviewAutoClassifyResult(
+  value: unknown,
+  operation: string,
+): PreviewAutoClassifyResult {
+  if (Array.isArray(value)) {
+    return {
+      suggestions: value.map((entry, idx) =>
+        validateAutoClassifySuggestion(entry, operation, idx),
+      ),
+    };
+  }
+  if (!isRecord(value) || !Array.isArray(value.suggestions)) {
+    invalidResponse(
+      operation,
+      'preview_auto_classify response must be an array or { suggestions: [...] }',
+    );
+  }
+  const suggestions = value.suggestions.map((entry, idx) =>
+    validateAutoClassifySuggestion(entry, operation, idx),
+  );
+  const result: PreviewAutoClassifyResult = { suggestions };
+  if (value.totalUnassigned !== undefined) {
+    if (
+      typeof value.totalUnassigned !== 'number' ||
+      !Number.isInteger(value.totalUnassigned) ||
+      value.totalUnassigned < 0
+    ) {
+      invalidResponse(
+        operation,
+        'preview_auto_classify response.totalUnassigned must be a non-negative integer',
+      );
+    }
+    result.totalUnassigned = value.totalUnassigned;
+  }
+  return result;
+}
+
+export function assertValidApplyAutoClassifyPayload(
+  value: unknown,
+  operation: string,
+): ApplyAutoClassifyPayload {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'apply_auto_classify payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_APPLY_AUTO_CLASSIFY_KEYS.has(key)) {
+      invalidArgument(
+        operation,
+        `apply_auto_classify payload contains unsupported field "${key}"`,
+      );
+    }
+  }
+  const result: ApplyAutoClassifyPayload = {};
+  if (value.itemIds !== undefined) {
+    result.itemIds = assertValidItemIdList(value.itemIds, operation, 'itemIds', invalidArgument);
+  }
+  if (value.ruleId !== undefined) {
+    if (typeof value.ruleId !== 'string' || value.ruleId.trim().length === 0) {
+      invalidArgument(operation, 'apply_auto_classify.ruleId must be a non-empty string');
+    }
+    result.ruleId = value.ruleId.trim();
+  }
+  return result;
+}
+
+export function validateApplyAutoClassifyResult(
+  value: unknown,
+  operation: string,
+): ApplyAutoClassifyResult {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'apply_auto_classify response must be an object');
+  }
+  if (
+    typeof value.appliedCount !== 'number' ||
+    !Number.isInteger(value.appliedCount) ||
+    value.appliedCount < 0
+  ) {
+    invalidResponse(
+      operation,
+      'apply_auto_classify response.appliedCount must be a non-negative integer',
+    );
+  }
+  const appliedIds = assertValidItemIdList(
+    value.appliedIds,
+    operation,
+    'appliedIds',
+    invalidResponse,
+  );
+  const skippedIds = assertValidItemIdList(
+    value.skippedIds,
+    operation,
+    'skippedIds',
+    invalidResponse,
+  );
+  const snapshot = validateWorkspace(value.snapshot, operation);
+  return {
+    appliedCount: value.appliedCount,
+    appliedIds,
+    skippedIds,
     snapshot,
   };
 }

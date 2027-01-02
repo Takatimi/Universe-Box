@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -13,10 +13,13 @@ import {
   Folder,
   Monitor,
   RefreshCw,
+  Sparkles,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react'
-import type { DesktopItem, Target, UsageSortMode } from './native/types'
+import type { AutoClassifySuggestion, DesktopItem, Target, UsageSortMode } from './native/types'
+import { formatMatchedReason } from './autoRules'
 import {
   canBatchUnassign,
   decodeBatchDragPayload,
@@ -81,11 +84,17 @@ type Props = {
   quickAssignLabel: string
   hasData: boolean
   busyCleanup?: boolean
+  autoRuleSuggestions?: readonly AutoClassifySuggestion[]
+  busyApplyingAutoRules?: boolean
+  autoRulesButtonRef?: RefObject<HTMLButtonElement | null>
   onChangeFilter: (filter: StagingFilter) => void
   onChangeFileExt: (query: string, exact: boolean) => void
   onChangeSortMode?: (mode: UsageSortMode) => void
   onRequestClearUsage?: () => void
   onRefresh: () => void
+  onOpenAutoRules?: () => void
+  onApplyAllSuggestions?: () => void
+  onApplySingleSuggestion?: (suggestion: AutoClassifySuggestion) => void
   onToggleMultiSelectMode?: () => void
   onItemSelectionClick?: (
     itemId: string,
@@ -161,11 +170,17 @@ export const StagingBay = memo(function StagingBay({
   quickAssignLabel,
   hasData,
   busyCleanup = false,
+  autoRuleSuggestions = [],
+  busyApplyingAutoRules = false,
+  autoRulesButtonRef,
   onChangeFilter,
   onChangeFileExt,
   onChangeSortMode,
   onRequestClearUsage,
   onRefresh,
+  onOpenAutoRules,
+  onApplyAllSuggestions,
+  onApplySingleSuggestion,
   onToggleMultiSelectMode,
   onItemSelectionClick,
   onSelectAllVisible,
@@ -203,6 +218,15 @@ export const StagingBay = memo(function StagingBay({
     }
     return map
   }, [allTargets, mainStars])
+
+  const targetNameById = useMemo(
+    () => new Map(allTargets.map(t => [t.id, t.name])),
+    [allTargets],
+  )
+  const suggestionByItemId = useMemo(
+    () => new Map(autoRuleSuggestions.map(s => [s.itemId, s])),
+    [autoRuleSuggestions],
+  )
 
   const allUnassigned = useMemo(() => filterStagingItems(items, 'all'), [items])
   const missingExternalItems = useMemo(() => getMissingExternalItems(items), [items])
@@ -425,6 +449,30 @@ export const StagingBay = memo(function StagingBay({
           </p>
         </div>
         <div className="staging-header-right">
+          {onOpenAutoRules && (
+            <button
+              ref={autoRulesButtonRef}
+              id="btnOpenAutoRules"
+              type="button"
+              className={`staging-rules-btn${autoRuleSuggestions.length > 0 ? ' has-suggestions' : ''}`}
+              title={
+                autoRuleSuggestions.length > 0
+                  ? `自动归类规则（当前有 ${autoRuleSuggestions.length} 项建议）`
+                  : '管理自动归类规则'
+              }
+              aria-label="自动归类规则"
+              aria-haspopup="dialog"
+              onClick={onOpenAutoRules}
+            >
+              <Wand2 size={11} aria-hidden="true" />
+              <span>自动归类</span>
+              {autoRuleSuggestions.length > 0 && (
+                <span id="stagingAutoRuleBadge" className="staging-rules-badge">
+                  {autoRuleSuggestions.length}
+                </span>
+              )}
+            </button>
+          )}
           <button
             type="button"
             className="staging-refresh-btn"
@@ -759,6 +807,45 @@ export const StagingBay = memo(function StagingBay({
         </div>
       )}
 
+      {/* Compact non-intrusive auto-classify suggestion bar (above #desktopList, 0px row drift) */}
+      {autoRuleSuggestions.length > 0 && onApplyAllSuggestions && onOpenAutoRules && (
+        <div
+          id="stagingAutoRulesBar"
+          className="staging-auto-rules-bar"
+          role="region"
+          aria-label="自动归类建议"
+        >
+          <span className="staging-auto-rules-info truncate">
+            <Sparkles size={12} className="shrink-0" aria-hidden="true" />
+            <span className="truncate">
+              自动归类建议：可归类 <strong>{autoRuleSuggestions.length}</strong> 项
+            </span>
+          </span>
+          <div className="staging-auto-rules-actions">
+            <button
+              id="btnApplyAllSuggestions"
+              type="button"
+              className="staging-auto-apply-btn"
+              disabled={busyApplyingAutoRules}
+              title="按已启用的自动归类规则一键归类所有命中项"
+              onClick={onApplyAllSuggestions}
+            >
+              <span>{busyApplyingAutoRules ? '归类中…' : '一键应用'}</span>
+            </button>
+            <button
+              id="btnManageAutoRules"
+              type="button"
+              className="staging-auto-manage-btn"
+              disabled={busyApplyingAutoRules}
+              title="查看预览或管理自动归类规则"
+              onClick={onOpenAutoRules}
+            >
+              <span>规则</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Draggable Desktop Staging List */}
       <div
         id="desktopList"
@@ -818,6 +905,10 @@ export const StagingBay = memo(function StagingBay({
               const usageRelTime =
                 showUsageHint && usageStat ? formatRelativeTimeHint(usageStat.last_opened_at) : null
               const usageSummary = formatUsageTooltipSummary(usageStat)
+              const suggestion = suggestionByItemId.get(item.id)
+              const suggestedTargetName = suggestion
+                ? targetNameById.get(suggestion.targetId) ?? suggestion.targetId
+                : null
               const baseSub = stagingSubtitle(item)
               const subWithNote = singleLineNote ? `${baseSub} · ${singleLineNote}` : baseSub
               const subLine =
@@ -965,6 +1056,20 @@ export const StagingBay = memo(function StagingBay({
                       >
                         {usageCountBadge}
                       </span>
+                    )}
+                    {suggestion && suggestedTargetName && onApplySingleSuggestion && (
+                      <button
+                        type="button"
+                        className="staging-suggest-chip"
+                        data-suggest-item-id={item.id}
+                        data-suggest-target-id={suggestion.targetId}
+                        disabled={busyApplyingAutoRules}
+                        title={`规则「${suggestion.ruleName}」建议归入「${suggestedTargetName}」（${formatMatchedReason(suggestion)}）· 点击立即应用`}
+                        onClick={() => onApplySingleSuggestion(suggestion)}
+                      >
+                        <Wand2 size={10} className="shrink-0" aria-hidden="true" />
+                        <span className="truncate">{suggestedTargetName}</span>
+                      </button>
                     )}
                     {quickAssignTargetId && (
                       <button
