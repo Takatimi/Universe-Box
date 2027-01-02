@@ -143,3 +143,26 @@
    - 外部引用提供“外部文件”与“外部目录”入口（适配 `mode` 参数及 `DUPLICATE_ITEM` 友好提示）；失联条目灰显并支持一键 `remove_external_item` 清理。
 4. **预览同步与全量回归测试**：
    - 已运行 `npx tsc --noEmit`、`npm run build`、`node scripts/build-preview.mjs` 同步 `preview/preview.html`，全量 `node --test src/*.test.mjs` 33/33 通过。
+
+---
+
+## 5. 功能 6：轻量自动归类规则（`Takatimi/feat-6-auto-rules-fe`，目标版本 0.4.3）
+
+- **基线提交**：`dbdec08e721a3fab394310620e455333981f100b`（`Takatimi/release-0.4.2`）
+- **文件独占边界**：仅 `src/*`、`preview/preview.html`、`docs/FRONTEND_NATIVE_LOG.md`（未触碰 `backend/`、`tests/`、`package.json`、`CHANGELOG.md`、`README.md`，零新增外部依赖）
+
+### 5.1 交付摘要
+1. **原生桥接契约与离线 Mock（`src/native/types.ts`、`src/native/validators.ts`、`src/native/commands.ts`、`src/native/bridge.ts`、`src/native/index.ts`、`src/mock.ts`）**：
+   - 100% 对齐 `AutoRuleMatchMode`（`any | all`）、`AutoClassifyRule`（上限 64 条、数组顺序即优先级）、`AutoRulesConfig`（`version: 1, autoApplyOnNew, rules, maxRules: 64`）、`AutoClassifySuggestion`（`itemId, ruleId, ruleName, targetId, matchedBy, matchedValue`）与 `ApplyAutoClassifyResult`（`appliedCount, appliedIds, skippedIds, snapshot`）。
+   - 接入 4 个桥接命令：`getAutoRules -> get_auto_rules`、`saveAutoRules -> save_auto_rules`、`previewAutoClassify -> preview_auto_classify`、`applyAutoClassify -> apply_auto_classify`；`bridge.ts` 就绪判定同步纳入 4 个新命令；`validatePreviewAutoClassifyResult` 同时兼容 `{ suggestions: [...] }` 对象载荷与原始 `AutoClassifySuggestion[]` 数组载荷，便于前后端无缝联调。
+   - `src/mock.ts` 完整实现 4 接口离线模拟与内置示例规则（默认 `autoApplyOnNew: false`），并在无桥接/旧宿主抛 `BRIDGE_ERROR` 时平滑回退本地内存引擎。
+2. **纯逻辑引擎与 Esc 逐级关闭链（`src/autoRules.ts`、`src/hotkey.ts`）**：
+   - 实现扩展名/关键词多分隔符解析、自动补 `.` 转小写去重与非法字符校验、优先级首条命中匹配（严格跳过已归类项、失联项、停用规则及失效目标）、3 套一键预设模板（「办公文档」「影音图像」「开发/工具」自动匹配现有星球/卫星，仅加入草稿）、Tab 焦点循环索引解析器及 `createAutoRulesController`。
+   - `src/hotkey.ts` 的 `resolveEscapeAction` 新增 `autoRulesModalOpen -> 'close-auto-rules-modal'`，位列弹窗层并保持原有全部 12+ 级优先级零回退。
+3. **待整理舱轻量入口、建议条与规则管理弹窗（`src/StagingBay.tsx`、`src/AutoRulesModal.tsx`、`src/main.tsx`、`src/style.css`）**：
+   - 待整理区顶栏新增紧凑「自动归类」入口按钮与建议数徽标；存在建议时在 `#desktopList` 上方展示紧凑非侵入建议条（一键应用 + 管理规则）；命中行内提供固定 `22px` 高单行单条应用徽标（严格小于 32px 图标高度，虚拟列表行高零漂移）且与功能 5 多选批量拖放完全兼容。
+   - 新增 `AutoRulesModal`：支持「新桌面项自动应用」总开关（默认关闭并明确说明绝不覆盖已有归类/失联项）、预设模板一键加入草稿、规则列表启停/上移/下移/编辑/删除与 64 条上限提示、内联规则编辑器与实时命中预览（含单条应用/保存并应用全部）、Tab 焦点循环、屏蔽全局 `Ctrl+K` / `/` 与 `Esc` 逐级关闭后恢复焦点。
+4. **验证与离线预览同步**：
+   - `npx tsc --noEmit`、`npm run build`、`node scripts/build-preview.mjs`（同步 `preview/preview.html`）全量通过；
+   - `node --test src/*.test.mjs` 全量 117/117 通过（含新增 `src/autoRules.test.mjs` 6 项及同步更新的 `src/hotkey.test.mjs`、`src/lightweight.test.mjs`）；
+   - 无头 Chrome（`chrome.exe` CDP）实测 1440×900、1024×768、430×840、340×760 均 0px 横向溢出，弹窗预设/编辑/保存/Tab 焦点循环/Ctrl+K 屏蔽/Esc 焦点恢复/一键应用全链路通过，81 项与 240 项虚拟滚动（含建议条与行内建议徽标混合行）首/中/尾 `scrollHeight` 漂移 0px、行高差 0px。

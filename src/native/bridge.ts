@@ -38,7 +38,11 @@ function getReadyApi(
     typeof api.cleanup_missing_items === 'function' ||
     typeof api.get_usage_stats === 'function' ||
     typeof api.set_sort_mode === 'function' ||
-    typeof api.clear_usage_stats === 'function'
+    typeof api.clear_usage_stats === 'function' ||
+    typeof api.get_auto_rules === 'function' ||
+    typeof api.save_auto_rules === 'function' ||
+    typeof api.preview_auto_classify === 'function' ||
+    typeof api.apply_auto_classify === 'function'
   ) {
     return api;
   }

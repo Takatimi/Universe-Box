@@ -492,6 +492,7 @@ export type EscapePriorityContext = {
   usageClearConfirmOpen?: boolean
   launchConfirmOpen?: boolean
   launchConfigOpen?: boolean
+  autoRulesModalOpen?: boolean
   settingsOpen: boolean
   modalOpen: boolean
   hasSelection?: boolean
@@ -508,6 +509,7 @@ export type EscapePriorityAction =
   | 'close-usage-clear-confirm'
   | 'close-launch-confirm'
   | 'close-launch-config'
+  | 'close-auto-rules-modal'
   | 'close-settings'
   | 'close-modal'
   | 'clear-selection'
@@ -519,7 +521,7 @@ export type EscapePriorityAction =
  * Strict Escape priority for window-wide quick hide to tray:
  * 0. Active drag -> cancel drag (preserve existing drag-and-drop safety)
  * 1. Recording hotkey -> cancel recording only
- * 2. Context menu / alias-note editor / missing cleanup confirm / usage clear confirm / launch confirm / launch config / settings / modal open -> close overlay only
+ * 2. Context menu / alias-note editor / missing cleanup confirm / usage clear confirm / launch confirm / launch config / auto rules modal / settings / modal open -> close overlay only
  * 3. Active multi-select selection -> clear selection only
  * 4. Planet/satellite drawer open -> close drawer only
  * 5. Search box has query -> first Esc clears search query
@@ -534,6 +536,7 @@ export function resolveEscapeAction(ctx: EscapePriorityContext): EscapePriorityA
   if (ctx.usageClearConfirmOpen) return 'close-usage-clear-confirm'
   if (ctx.launchConfirmOpen) return 'close-launch-confirm'
   if (ctx.launchConfigOpen) return 'close-launch-config'
+  if (ctx.autoRulesModalOpen) return 'close-auto-rules-modal'
   if (ctx.settingsOpen) return 'close-settings'
   if (ctx.modalOpen) return 'close-modal'
   if (ctx.hasSelection) return 'clear-selection'

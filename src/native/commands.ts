@@ -3,8 +3,11 @@ import { NativeAdapterError, normalizeNativeError } from './errors';
 import {
   NATIVE_COMMANDS,
   type AppearanceSettings,
+  type ApplyAutoClassifyPayload,
+  type ApplyAutoClassifyResult,
   type AssignItemsBatchPayload,
   type AssignItemsBatchResult,
+  type AutoRulesConfig,
   type CleanupMissingItemsPayload,
   type CleanupMissingItemsResult,
   type ClearUsageStatsPayload,
@@ -19,10 +22,13 @@ import {
   type OpenItemAsAdminResult,
   type PickMode,
   type PinKind,
+  type PreviewAutoClassifyPayload,
+  type PreviewAutoClassifyResult,
   type PyWebviewApi,
   type RelocateMissingItemPayload,
   type RelocateMissingItemResult,
   type RevealItemInExplorerResult,
+  type SaveAutoRulesPayload,
   type SetItemMetaPayload,
   type SetItemMetaResult,
   type SetLaunchProfilePayload,
@@ -36,6 +42,7 @@ import {
 } from './types';
 import {
   assertValidAppearance,
+  assertValidApplyAutoClassifyPayload,
   assertValidAssignItemsBatchPayload,
   assertValidAutostartEnabled,
   assertValidCleanupMissingItemsPayload,
@@ -48,7 +55,9 @@ import {
   assertValidPickMode,
   assertValidPinKind,
   assertValidPinned,
+  assertValidPreviewAutoClassifyPayload,
   assertValidRelocateMissingItemPayload,
+  assertValidSaveAutoRulesPayload,
   assertValidSetItemMetaPayload,
   assertValidSetLaunchProfilePayload,
   assertValidSetSortModePayload,
@@ -57,7 +66,9 @@ import {
   assertValidTargetPatch,
   assertValidTargetRole,
   unwrapEnvelope,
+  validateApplyAutoClassifyResult,
   validateAssignItemsBatchResult,
+  validateAutoRulesConfig,
   validateCleanupMissingItemsResult,
   validateCopyItemPathResult,
   validateHideToTrayResult,
@@ -67,6 +78,7 @@ import {
   validateLaunchProfilesState,
   validateLaunchResult,
   validateOpenItemAsAdminResult,
+  validatePreviewAutoClassifyResult,
   validateRelocateMissingItemResult,
   validateRevealItemInExplorerResult,
   validateSetItemMetaResult,
@@ -384,4 +396,37 @@ export async function clearUsageStats(
   const sanitized = assertValidClearUsageStatsPayload(payload, command);
   const data = await invokePyWebviewMethod(command, sanitized);
   return validateUsageStatsState(data, command);
+}
+
+export async function getAutoRules(): Promise<AutoRulesConfig> {
+  const command = NATIVE_COMMANDS.GET_AUTO_RULES;
+  const data = await invokePyWebviewMethod(command);
+  return validateAutoRulesConfig(data, command);
+}
+
+export async function saveAutoRules(
+  payload: SaveAutoRulesPayload,
+): Promise<AutoRulesConfig> {
+  const command = NATIVE_COMMANDS.SAVE_AUTO_RULES;
+  const sanitized = assertValidSaveAutoRulesPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateAutoRulesConfig(data, command);
+}
+
+export async function previewAutoClassify(
+  payload?: PreviewAutoClassifyPayload,
+): Promise<PreviewAutoClassifyResult> {
+  const command = NATIVE_COMMANDS.PREVIEW_AUTO_CLASSIFY;
+  const sanitized = assertValidPreviewAutoClassifyPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validatePreviewAutoClassifyResult(data, command);
+}
+
+export async function applyAutoClassify(
+  payload?: ApplyAutoClassifyPayload,
+): Promise<ApplyAutoClassifyResult> {
+  const command = NATIVE_COMMANDS.APPLY_AUTO_CLASSIFY;
+  const sanitized = assertValidApplyAutoClassifyPayload(payload, command);
+  const data = await invokePyWebviewMethod(command, sanitized);
+  return validateApplyAutoClassifyResult(data, command);
 }

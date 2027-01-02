@@ -1,8 +1,12 @@
 ﻿import type {
   AppearanceSettings,
   AppearanceTheme,
+  ApplyAutoClassifyPayload,
+  ApplyAutoClassifyResult,
   AssignItemsBatchPayload,
   AssignItemsBatchResult,
+  AutoClassifyRule,
+  AutoRulesConfig,
   AutostartStatus,
   CleanupMissingItemsPayload,
   CleanupMissingItemsResult,
@@ -22,9 +26,12 @@
   OpenItemAsAdminResult,
   PickMode,
   PinKind,
+  PreviewAutoClassifyPayload,
+  PreviewAutoClassifyResult,
   RelocateMissingItemPayload,
   RelocateMissingItemResult,
   RevealItemInExplorerResult,
+  SaveAutoRulesPayload,
   SetItemMetaPayload,
   SetItemMetaResult,
   SetLaunchProfilePayload,
@@ -39,6 +46,13 @@
   UsageStatsState,
   Workspace,
 } from './native/types'
+import {
+  cloneAutoRulesConfig,
+  computeAutoClassifySuggestions,
+  MAX_AUTO_RULES,
+  normalizeRuleExtension,
+  simulateLocalApplyAutoClassify,
+} from './autoRules.ts'
 import { resolveItemCategory } from './dragClassify.ts'
 import { DEFAULT_HOTKEY_ACCELERATOR, normalizeAccelerator } from './hotkey.ts'
 import { sortItems } from './workspaceModel.ts'
@@ -259,6 +273,36 @@ function createDefaultUsageStats(): UsageStatsState {
 let mockUsageStats: UsageStatsState = createDefaultUsageStats()
 let mockUsageClockSeq = 0
 
+function createDefaultMockAutoRules(): AutoRulesConfig {
+  return {
+    version: 1,
+    autoApplyOnNew: false,
+    maxRules: 64,
+    rules: [
+      {
+        id: 'demo-rule-office',
+        name: '办公文档',
+        enabled: true,
+        targetId: 'work',
+        extensions: ['.docx', '.pdf', '.pptx', '.xlsx'],
+        keywords: ['会议', '方案'],
+        matchMode: 'any',
+      },
+      {
+        id: 'demo-rule-media',
+        name: '影音图像',
+        enabled: true,
+        targetId: 'media',
+        extensions: ['.png', '.jpg', '.mp4'],
+        keywords: ['照片'],
+        matchMode: 'any',
+      },
+    ],
+  }
+}
+
+let mockAutoRules: AutoRulesConfig = createDefaultMockAutoRules()
+
 function cloneUsageStats(): UsageStatsState {
   const clonedItems: Record<string, UsageStatEntry> = {}
   for (const [id, entry] of Object.entries(mockUsageStats.items)) {
@@ -370,6 +414,32 @@ export function resetMockWorkspace() {
   mockCustomPaths = {}
   mockUsageStats = createDefaultUsageStats()
   mockUsageClockSeq = 0
+  mockAutoRules = createDefaultMockAutoRules()
+}
+
+export function resetMockAutoRules(override?: Partial<AutoRulesConfig>) {
+  const base = createDefaultMockAutoRules()
+  mockAutoRules = cloneAutoRulesConfig({
+    version: 1,
+    autoApplyOnNew: override?.autoApplyOnNew ?? base.autoApplyOnNew,
+    rules: override?.rules ?? base.rules,
+    maxRules: 64,
+  })
+}
+
+export function addMockDesktopItemForTest(item: DesktopItem): Workspace {
+  let nextItem: DesktopItem = {
+    ...item,
+    pinyinKeys: item.pinyinKeys ? [...item.pinyinKeys] : undefined,
+  }
+  if (mockAutoRules.autoApplyOnNew && nextItem.targetId === null && !nextItem.missing) {
+    const matched = computeAutoClassifySuggestions([nextItem], targets, mockAutoRules.rules)
+    if (matched.length > 0) {
+      nextItem = { ...nextItem, targetId: matched[0].targetId }
+    }
+  }
+  items = [...items, nextItem]
+  return cloneWorkspace()
 }
 
 export function resetMockUsageStats() {
@@ -1308,4 +1378,143 @@ export async function clearUsageStats(
   }
   mockUsageStats.items = {}
   return cloneUsageStats()
+}
+
+function sanitizeMockAutoRules(rawRules: AutoClassifyRule[]): AutoClassifyRule[] {
+  if (!Array.isArray(rawRules)) {
+    throw makeError('INVALID_ARGUMENT', '规则列表必须为数组')
+  }
+  if (rawRules.length > MAX_AUTO_RULES) {
+    throw makeError('INVALID_ARGUMENT', `规则总数不能超过 ${MAX_AUTO_RULES} 条`)
+  }
+  const seenIds = new Set<string>()
+  const sanitized: AutoClassifyRule[] = []
+  for (let i = 0; i < rawRules.length; i++) {
+    const raw = rawRules[i]
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw makeError('INVALID_ARGUMENT', `第 ${i + 1} 条规则格式无效`)
+    }
+    const id = typeof raw.id === 'string' ? raw.id.trim() : ''
+    const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+    const targetId = typeof raw.targetId === 'string' ? raw.targetId.trim() : ''
+    if (!id || seenIds.has(id)) {
+      throw makeError('INVALID_ARGUMENT', '规则 ID 无效或重复')
+    }
+    if (!name || name.length > 40 || CONTROL_CHAR_PATTERN.test(name)) {
+      throw makeError('INVALID_ARGUMENT', '规则名称需在 1 到 40 个字符之间')
+    }
+    if (!targetId) {
+      throw makeError('INVALID_ARGUMENT', '目标星球不能为空')
+    }
+    if (typeof raw.enabled !== 'boolean') {
+      throw makeError('INVALID_ARGUMENT', '规则启用状态必须为布尔值')
+    }
+    if (raw.matchMode !== 'any' && raw.matchMode !== 'all') {
+      throw makeError('INVALID_ARGUMENT', '匹配模式仅支持 any 或 all')
+    }
+    const extensions: string[] = []
+    const extSeen = new Set<string>()
+    for (const token of Array.isArray(raw.extensions) ? raw.extensions : []) {
+      const norm = normalizeRuleExtension(String(token))
+      if (!norm.ok) {
+        throw makeError('INVALID_ARGUMENT', norm.reason)
+      }
+      if (!extSeen.has(norm.value)) {
+        extSeen.add(norm.value)
+        extensions.push(norm.value)
+      }
+    }
+    const keywords: string[] = []
+    const kwSeen = new Set<string>()
+    for (const token of Array.isArray(raw.keywords) ? raw.keywords : []) {
+      const clean = String(token).trim()
+      if (!clean || clean.length > 40 || CONTROL_CHAR_PATTERN.test(clean)) {
+        throw makeError('INVALID_ARGUMENT', '名称关键词格式无效')
+      }
+      const key = clean.toLowerCase()
+      if (!kwSeen.has(key)) {
+        kwSeen.add(key)
+        keywords.push(clean)
+      }
+    }
+    if (extensions.length === 0 && keywords.length === 0) {
+      throw makeError('INVALID_ARGUMENT', `规则「${name}」至少需要配置一个扩展名或关键词`)
+    }
+    seenIds.add(id)
+    sanitized.push({
+      id,
+      name,
+      enabled: raw.enabled,
+      targetId,
+      extensions,
+      keywords,
+      matchMode: raw.matchMode,
+    })
+  }
+  return sanitized
+}
+
+export async function getAutoRules(): Promise<AutoRulesConfig> {
+  return cloneAutoRulesConfig(mockAutoRules)
+}
+
+export async function saveAutoRules(payload: SaveAutoRulesPayload): Promise<AutoRulesConfig> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw makeError('INVALID_ARGUMENT', '自动归类规则参数无效')
+  }
+  const rules = sanitizeMockAutoRules(payload.rules)
+  if (
+    payload.autoApplyOnNew !== undefined &&
+    typeof payload.autoApplyOnNew !== 'boolean'
+  ) {
+    throw makeError('INVALID_ARGUMENT', 'autoApplyOnNew 必须为布尔值')
+  }
+  mockAutoRules = {
+    version: 1,
+    autoApplyOnNew:
+      payload.autoApplyOnNew !== undefined
+        ? payload.autoApplyOnNew
+        : mockAutoRules.autoApplyOnNew,
+    rules,
+    maxRules: 64,
+  }
+  return cloneAutoRulesConfig(mockAutoRules)
+}
+
+export async function previewAutoClassify(
+  payload?: PreviewAutoClassifyPayload,
+): Promise<PreviewAutoClassifyResult> {
+  const rulesToUse =
+    payload && payload.rules !== undefined
+      ? sanitizeMockAutoRules(payload.rules)
+      : mockAutoRules.rules
+  const suggestions = computeAutoClassifySuggestions(items, targets, rulesToUse)
+  const totalUnassigned = items.filter(item => item.targetId === null && !item.missing).length
+  return {
+    suggestions,
+    totalUnassigned,
+  }
+}
+
+export async function applyAutoClassify(
+  payload?: ApplyAutoClassifyPayload,
+): Promise<ApplyAutoClassifyResult> {
+  const ws = cloneWorkspace()
+  const result = simulateLocalApplyAutoClassify(ws, mockAutoRules.rules, payload)
+  if (result.appliedCount > 0) {
+    const appliedTargetMap = new Map(
+      result.snapshot.items.map(item => [item.id, item.targetId]),
+    )
+    items = items.map(item =>
+      appliedTargetMap.has(item.id)
+        ? { ...item, targetId: appliedTargetMap.get(item.id) ?? item.targetId }
+        : item,
+    )
+  }
+  return {
+    appliedCount: result.appliedCount,
+    appliedIds: result.appliedIds,
+    skippedIds: result.skippedIds,
+    snapshot: cloneWorkspace(),
+  }
 }

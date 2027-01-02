@@ -301,6 +301,62 @@ export type AssignItemsBatchResult = {
   snapshot: Workspace;
 };
 
+export type AutoRuleMatchMode = 'any' | 'all';
+
+export type AutoClassifyRule = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  targetId: string;
+  extensions: string[];
+  keywords: string[];
+  matchMode: AutoRuleMatchMode;
+};
+
+export type AutoRulesConfig = {
+  version: 1;
+  autoApplyOnNew: boolean;
+  rules: AutoClassifyRule[];
+  maxRules: 64;
+};
+
+export type AutoClassifyMatchedBy = 'extension' | 'keyword' | 'both';
+
+export type AutoClassifySuggestion = {
+  itemId: string;
+  ruleId: string;
+  ruleName: string;
+  targetId: string;
+  matchedBy: AutoClassifyMatchedBy;
+  matchedValue: string;
+};
+
+export type SaveAutoRulesPayload = {
+  autoApplyOnNew?: boolean;
+  rules: AutoClassifyRule[];
+};
+
+export type PreviewAutoClassifyPayload = {
+  rules?: AutoClassifyRule[];
+};
+
+export type PreviewAutoClassifyResult = {
+  suggestions: AutoClassifySuggestion[];
+  totalUnassigned?: number;
+};
+
+export type ApplyAutoClassifyPayload = {
+  itemIds?: string[];
+  ruleId?: string;
+};
+
+export type ApplyAutoClassifyResult = {
+  appliedCount: number;
+  appliedIds: string[];
+  skippedIds: string[];
+  snapshot: Workspace;
+};
+
 export type PyWebviewApi = {
   get_workspace: () => Promise<unknown> | unknown;
   assign_item: (itemId: string, targetId: string | null) => Promise<unknown> | unknown;
@@ -344,6 +400,10 @@ export type PyWebviewApi = {
   get_usage_stats: () => Promise<unknown> | unknown;
   set_sort_mode: (payload: SetSortModePayload) => Promise<unknown> | unknown;
   clear_usage_stats: (payload?: ClearUsageStatsPayload) => Promise<unknown> | unknown;
+  get_auto_rules: () => Promise<unknown> | unknown;
+  save_auto_rules: (payload: SaveAutoRulesPayload) => Promise<unknown> | unknown;
+  preview_auto_classify: (payload?: PreviewAutoClassifyPayload) => Promise<unknown> | unknown;
+  apply_auto_classify: (payload?: ApplyAutoClassifyPayload) => Promise<unknown> | unknown;
 };
 
 export type PyWebviewNamespace = {
@@ -383,6 +443,10 @@ export const NATIVE_COMMANDS = {
   GET_USAGE_STATS: 'get_usage_stats',
   SET_SORT_MODE: 'set_sort_mode',
   CLEAR_USAGE_STATS: 'clear_usage_stats',
+  GET_AUTO_RULES: 'get_auto_rules',
+  SAVE_AUTO_RULES: 'save_auto_rules',
+  PREVIEW_AUTO_CLASSIFY: 'preview_auto_classify',
+  APPLY_AUTO_CLASSIFY: 'apply_auto_classify',
 } as const;
 
 export const NATIVE_EVENTS = {
