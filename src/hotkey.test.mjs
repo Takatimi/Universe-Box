@@ -700,18 +700,31 @@ test('Esc 4-level priority: (1) cancel recording > (2) close modal/settings/draw
     'cancel-hotkey-recording',
   )
 
-  // Priority 2: Settings / modal / auto-rules modal / drawer open -> ONLY close overlay (does NOT clear search or hide)
+  // Priority 2: Settings / modal / auto-rules modal / config import preview / drawer open -> ONLY close overlay (does NOT clear search or hide)
   assert.equal(
     resolveEscapeAction({
       isDragging: false,
       isRecordingHotkey: false,
       autoRulesModalOpen: true,
+      configImportConfirmOpen: true,
       settingsOpen: true,
       modalOpen: true,
       drawerOpen: true,
       searchQuery: 'abc',
     }),
     'close-auto-rules-modal',
+  )
+  assert.equal(
+    resolveEscapeAction({
+      isDragging: false,
+      isRecordingHotkey: false,
+      configImportConfirmOpen: true,
+      settingsOpen: true,
+      modalOpen: false,
+      drawerOpen: false,
+      searchQuery: 'abc',
+    }),
+    'cancel-config-import-preview',
   )
   assert.equal(
     resolveEscapeAction({

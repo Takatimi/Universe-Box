@@ -978,9 +978,18 @@ export function createAutoRulesController(
     }
   }
 
+  function hydrateConfig(config: AutoRulesConfig) {
+    emit({
+      loaded: true,
+      config: cloneAutoRulesConfig(config),
+      error: null,
+    })
+  }
+
   return {
     getState: () => state,
     load,
+    hydrateConfig,
     refreshPreview,
     previewDraft,
     saveConfig,

@@ -553,11 +553,13 @@ export type SettingsApiAdapter = {
   setHotkeySettings?: (payload: HotkeySettingsPayload) => Promise<HotkeySettingsState>
 }
 
+export type SettingsTab = 'general' | 'appearance' | 'backup'
+
 export type SettingsControllerState = {
   supported: boolean
   loaded: boolean
   open: boolean
-  activeTab: 'general' | 'appearance'
+  activeTab: SettingsTab
   savedAppearance: AppearanceSettings
   draftAppearance: AppearanceSettings
   autostart: AutostartStatus
@@ -809,7 +811,7 @@ export function createSettingsController(
     return entry.promise
   }
 
-  function open(tab: 'general' | 'appearance' = 'general') {
+  function open(tab: SettingsTab = 'general') {
     emit({
       ...state,
       open: true,
@@ -822,9 +824,33 @@ export function createSettingsController(
     })
   }
 
-  function setTab(tab: 'general' | 'appearance') {
+  function setTab(tab: SettingsTab) {
     if (state.activeTab === tab) return
     emit({ ...state, activeTab: tab })
+  }
+
+  function hydrateFromImport(
+    appearance?: AppearanceSettings | null,
+    hotkey?: HotkeySettingsState | null,
+  ) {
+    const patch: Partial<SettingsControllerState> = {}
+    if (appearance) {
+      const normalizedAppearance = normalizeAppearance(appearance)
+      patch.loaded = true
+      patch.savedAppearance = normalizedAppearance
+      patch.draftAppearance = { ...normalizedAppearance }
+      patch.appearanceError = null
+    }
+    if (hotkey) {
+      const normalizedHotkey = normalizeHotkeySettingsState(hotkey)
+      patch.hotkeyLoaded = true
+      patch.savedHotkey = normalizedHotkey
+      patch.draftHotkey = extractHotkeyDraft(normalizedHotkey)
+      patch.hotkeyError = null
+    }
+    if (Object.keys(patch).length > 0) {
+      emit({ ...state, ...patch })
+    }
   }
 
   function updateDraft(patch: Partial<AppearanceSettings>) {
@@ -1182,6 +1208,7 @@ export function createSettingsController(
     load,
     open,
     setTab,
+    hydrateFromImport,
     updateDraft,
     updateHotkeyDraft,
     resetHotkeyDraftToDefault,

@@ -365,6 +365,88 @@ export type ApplyAutoClassifyResult = {
   snapshot: Workspace;
 };
 
+export type ConfigBackupSection =
+  | 'workspace'
+  | 'appearance'
+  | 'hotkey'
+  | 'launchProfiles'
+  | 'itemMeta'
+  | 'autoRules'
+  | 'usageStats';
+
+export type ConfigBackupSummary = {
+  targetCount: number;
+  assignmentCount: number;
+  pinnedCount: number;
+  externalCount: number;
+  ruleCount: number;
+  launchProfileCount: number;
+  itemMetaCount: number;
+  usageStatsCount: number;
+  hasAppearance: boolean;
+  hasHotkey: boolean;
+};
+
+export type ExportConfigPayload = {
+  path?: string;
+  includeUsageStats?: boolean;
+  sections?: ConfigBackupSection[];
+};
+
+export type ExportConfigCancelledResult = {
+  cancelled: true;
+};
+
+export type ExportConfigSuccessResult = {
+  cancelled: false;
+  path: string;
+  byteSize: number;
+  exportedAt: string;
+  sectionsIncluded: ConfigBackupSection[];
+  summary: ConfigBackupSummary;
+};
+
+export type ExportConfigResult = ExportConfigCancelledResult | ExportConfigSuccessResult;
+
+export type PickImportConfigPayload = {
+  path?: string;
+};
+
+export type PickImportConfigCancelledResult = {
+  cancelled: true;
+};
+
+export type PickImportConfigSuccessResult = {
+  cancelled: false;
+  path: string;
+  backupVersion: number | string;
+  appVersion: string;
+  exportedAt: string;
+  availableSections: ConfigBackupSection[];
+  summary: ConfigBackupSummary;
+  warnings: string[];
+};
+
+export type PickImportConfigResult =
+  | PickImportConfigCancelledResult
+  | PickImportConfigSuccessResult;
+
+export type ImportConfigPayload = {
+  path: string;
+  sections?: ConfigBackupSection[];
+};
+
+export type ImportConfigResult = {
+  importedSections: ConfigBackupSection[];
+  skippedSections: ConfigBackupSection[];
+  backupPath: string | null;
+  warnings: string[];
+  snapshot: Workspace;
+  appearance: AppearanceSettings | null;
+  hotkey: HotkeySettingsState | null;
+  autoRules: AutoRulesConfig | null;
+};
+
 export type PyWebviewApi = {
   get_workspace: () => Promise<unknown> | unknown;
   assign_item: (itemId: string, targetId: string | null) => Promise<unknown> | unknown;
@@ -412,6 +494,9 @@ export type PyWebviewApi = {
   save_auto_rules: (payload: SaveAutoRulesPayload) => Promise<unknown> | unknown;
   preview_auto_classify: (payload?: PreviewAutoClassifyPayload) => Promise<unknown> | unknown;
   apply_auto_classify: (payload?: ApplyAutoClassifyPayload) => Promise<unknown> | unknown;
+  export_config: (payload?: ExportConfigPayload) => Promise<unknown> | unknown;
+  pick_import_config: (payload?: PickImportConfigPayload) => Promise<unknown> | unknown;
+  import_config: (payload: ImportConfigPayload) => Promise<unknown> | unknown;
 };
 
 export type PyWebviewNamespace = {
@@ -455,6 +540,9 @@ export const NATIVE_COMMANDS = {
   SAVE_AUTO_RULES: 'save_auto_rules',
   PREVIEW_AUTO_CLASSIFY: 'preview_auto_classify',
   APPLY_AUTO_CLASSIFY: 'apply_auto_classify',
+  EXPORT_CONFIG: 'export_config',
+  PICK_IMPORT_CONFIG: 'pick_import_config',
+  IMPORT_CONFIG: 'import_config',
 } as const;
 
 export const NATIVE_EVENTS = {

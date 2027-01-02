@@ -15,15 +15,21 @@ import type {
   CleanupMissingItemsPayload,
   CleanupMissingItemsResult,
   ClearUsageStatsPayload,
+  ConfigBackupSection,
+  ConfigBackupSummary,
   CopyItemPathResult,
   DesktopItem,
   DesktopItemCategory,
   DesktopItemKind,
   DesktopItemSource,
+  ExportConfigPayload,
+  ExportConfigResult,
   HideToTrayResult,
   HotkeySettingsPayload,
   HotkeySettingsState,
   HotkeyStatus,
+  ImportConfigPayload,
+  ImportConfigResult,
   ItemMetaEntry,
   ItemMetaState,
   LaunchGroupItemResult,
@@ -33,6 +39,8 @@ import type {
   LaunchProfilesState,
   LaunchTargetGroupPayload,
   OpenItemAsAdminResult,
+  PickImportConfigPayload,
+  PickImportConfigResult,
   PickMode,
   PinKind,
   PreviewAutoClassifyPayload,
@@ -135,6 +143,23 @@ const ALLOWED_AUTO_RULE_KEYS: ReadonlySet<string> = new Set([
 const ALLOWED_SAVE_AUTO_RULES_KEYS: ReadonlySet<string> = new Set(['autoApplyOnNew', 'rules']);
 const ALLOWED_PREVIEW_AUTO_CLASSIFY_KEYS: ReadonlySet<string> = new Set(['rules']);
 const ALLOWED_APPLY_AUTO_CLASSIFY_KEYS: ReadonlySet<string> = new Set(['itemIds', 'ruleId']);
+const VALID_CONFIG_BACKUP_SECTIONS: ReadonlySet<ConfigBackupSection> =
+  new Set<ConfigBackupSection>([
+    'workspace',
+    'appearance',
+    'hotkey',
+    'launchProfiles',
+    'itemMeta',
+    'autoRules',
+    'usageStats',
+  ]);
+const ALLOWED_EXPORT_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'path',
+  'includeUsageStats',
+  'sections',
+]);
+const ALLOWED_PICK_IMPORT_CONFIG_KEYS: ReadonlySet<string> = new Set(['path']);
+const ALLOWED_IMPORT_CONFIG_KEYS: ReadonlySet<string> = new Set(['path', 'sections']);
 const AUTO_RULE_EXT_INVALID_CHARS = /[\s/\\:*?"<>|]/;
 const MAX_AUTO_RULES_COUNT = 64;
 const MAX_AUTO_RULE_NAME_LEN = 48;
@@ -2065,5 +2090,393 @@ export function validateApplyAutoClassifyResult(
     appliedIds,
     skippedIds,
     snapshot,
+  };
+}
+
+function parseConfigBackupSectionList(
+  value: unknown,
+  operation: string,
+  fieldName: string,
+  fail: (op: string, message: string) => never,
+  allowEmpty: boolean,
+): ConfigBackupSection[] {
+  if (!Array.isArray(value)) {
+    fail(operation, `${fieldName} must be an array`);
+  }
+  if (!allowEmpty && value.length === 0) {
+    fail(operation, `${fieldName} must be a non-empty array`);
+  }
+  const seen = new Set<ConfigBackupSection>();
+  const result: ConfigBackupSection[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const raw = value[i];
+    if (
+      typeof raw !== 'string' ||
+      !VALID_CONFIG_BACKUP_SECTIONS.has(raw as ConfigBackupSection)
+    ) {
+      fail(operation, `${fieldName}[${i}] is not a valid ConfigBackupSection`);
+    }
+    const sec = raw as ConfigBackupSection;
+    if (!seen.has(sec)) {
+      seen.add(sec);
+      result.push(sec);
+    }
+  }
+  return result;
+}
+
+function parseWarningsList(
+  value: unknown,
+  operation: string,
+  fieldName: string,
+): string[] {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    invalidResponse(operation, `${fieldName} must be an array of strings`);
+  }
+  const warnings: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    if (typeof value[i] !== 'string') {
+      invalidResponse(operation, `${fieldName}[${i}] must be a string`);
+    }
+    const trimmed = (value[i] as string).trim();
+    if (trimmed.length > 0) {
+      warnings.push(trimmed);
+    }
+  }
+  return warnings;
+}
+
+function assertNonNegativeIntField(
+  record: Record<string, unknown>,
+  field: string,
+  operation: string,
+  prefix: string,
+): number {
+  const val = record[field];
+  if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+    invalidResponse(operation, `${prefix}.${field} must be a non-negative integer`);
+  }
+  return val;
+}
+
+export function validateConfigBackupSummary(
+  value: unknown,
+  operation: string,
+): ConfigBackupSummary {
+  if (!isRecord(value)) {
+    invalidResponse(operation, `${operation} response.summary must be an object`);
+  }
+  const prefix = `${operation} response.summary`;
+  const targetCount = assertNonNegativeIntField(value, 'targetCount', operation, prefix);
+  const assignmentCount = assertNonNegativeIntField(value, 'assignmentCount', operation, prefix);
+  const pinnedCount = assertNonNegativeIntField(value, 'pinnedCount', operation, prefix);
+  const externalCount = assertNonNegativeIntField(value, 'externalCount', operation, prefix);
+  const ruleCount = assertNonNegativeIntField(value, 'ruleCount', operation, prefix);
+  const launchProfileCount = assertNonNegativeIntField(
+    value,
+    'launchProfileCount',
+    operation,
+    prefix,
+  );
+  const itemMetaCount = assertNonNegativeIntField(value, 'itemMetaCount', operation, prefix);
+  const usageStatsCount = assertNonNegativeIntField(value, 'usageStatsCount', operation, prefix);
+  if (typeof value.hasAppearance !== 'boolean') {
+    invalidResponse(operation, `${prefix}.hasAppearance must be a boolean`);
+  }
+  if (typeof value.hasHotkey !== 'boolean') {
+    invalidResponse(operation, `${prefix}.hasHotkey must be a boolean`);
+  }
+  return {
+    targetCount,
+    assignmentCount,
+    pinnedCount,
+    externalCount,
+    ruleCount,
+    launchProfileCount,
+    itemMetaCount,
+    usageStatsCount,
+    hasAppearance: value.hasAppearance,
+    hasHotkey: value.hasHotkey,
+  };
+}
+
+export function assertValidExportConfigPayload(
+  value: unknown,
+  operation: string,
+): ExportConfigPayload {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'export_config payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_EXPORT_CONFIG_KEYS.has(key)) {
+      invalidArgument(operation, `export_config payload contains unsupported field "${key}"`);
+    }
+  }
+  const sanitized: ExportConfigPayload = {};
+  if (value.path !== undefined) {
+    if (typeof value.path !== 'string' || value.path.trim().length === 0) {
+      invalidArgument(operation, 'export_config.path must be a non-empty string');
+    }
+    sanitized.path = value.path.trim();
+  }
+  if (value.includeUsageStats !== undefined) {
+    if (typeof value.includeUsageStats !== 'boolean') {
+      invalidArgument(operation, 'export_config.includeUsageStats must be a strict boolean');
+    }
+    sanitized.includeUsageStats = value.includeUsageStats;
+  }
+  if (value.sections !== undefined) {
+    sanitized.sections = parseConfigBackupSectionList(
+      value.sections,
+      operation,
+      'export_config.sections',
+      invalidArgument,
+      false,
+    );
+  }
+  return sanitized;
+}
+
+export function validateExportConfigResult(
+  value: unknown,
+  operation: string,
+): ExportConfigResult {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'export_config response must be an object');
+  }
+  if (typeof value.cancelled !== 'boolean') {
+    invalidResponse(operation, 'export_config response.cancelled must be a boolean');
+  }
+  if (value.cancelled) {
+    return { cancelled: true };
+  }
+  if (typeof value.path !== 'string' || value.path.trim().length === 0) {
+    invalidResponse(operation, 'export_config response.path must be a non-empty string');
+  }
+  if (
+    typeof value.byteSize !== 'number' ||
+    !Number.isInteger(value.byteSize) ||
+    value.byteSize < 0
+  ) {
+    invalidResponse(
+      operation,
+      'export_config response.byteSize must be a non-negative integer',
+    );
+  }
+  if (typeof value.exportedAt !== 'string' || value.exportedAt.trim().length === 0) {
+    invalidResponse(
+      operation,
+      'export_config response.exportedAt must be a non-empty string',
+    );
+  }
+  const sectionsIncluded = parseConfigBackupSectionList(
+    value.sectionsIncluded,
+    operation,
+    'export_config response.sectionsIncluded',
+    invalidResponse,
+    true,
+  );
+  const summary = validateConfigBackupSummary(value.summary, operation);
+  return {
+    cancelled: false,
+    path: value.path.trim(),
+    byteSize: value.byteSize,
+    exportedAt: value.exportedAt.trim(),
+    sectionsIncluded,
+    summary,
+  };
+}
+
+export function assertValidPickImportConfigPayload(
+  value: unknown,
+  operation: string,
+): PickImportConfigPayload {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'pick_import_config payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_PICK_IMPORT_CONFIG_KEYS.has(key)) {
+      invalidArgument(
+        operation,
+        `pick_import_config payload contains unsupported field "${key}"`,
+      );
+    }
+  }
+  const sanitized: PickImportConfigPayload = {};
+  if (value.path !== undefined) {
+    if (typeof value.path !== 'string' || value.path.trim().length === 0) {
+      invalidArgument(operation, 'pick_import_config.path must be a non-empty string');
+    }
+    sanitized.path = value.path.trim();
+  }
+  return sanitized;
+}
+
+export function validatePickImportConfigResult(
+  value: unknown,
+  operation: string,
+): PickImportConfigResult {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'pick_import_config response must be an object');
+  }
+  if (typeof value.cancelled !== 'boolean') {
+    invalidResponse(operation, 'pick_import_config response.cancelled must be a boolean');
+  }
+  if (value.cancelled) {
+    return { cancelled: true };
+  }
+  if (typeof value.path !== 'string' || value.path.trim().length === 0) {
+    invalidResponse(operation, 'pick_import_config response.path must be a non-empty string');
+  }
+  let backupVersion: number | string;
+  if (
+    typeof value.backupVersion === 'number' &&
+    Number.isInteger(value.backupVersion) &&
+    value.backupVersion >= 1
+  ) {
+    backupVersion = value.backupVersion;
+  } else if (typeof value.backupVersion === 'string' && value.backupVersion.trim().length > 0) {
+    backupVersion = value.backupVersion.trim();
+  } else {
+    invalidResponse(
+      operation,
+      'pick_import_config response.backupVersion must be a positive integer or non-empty string',
+    );
+  }
+  if (typeof value.appVersion !== 'string') {
+    invalidResponse(operation, 'pick_import_config response.appVersion must be a string');
+  }
+  if (typeof value.exportedAt !== 'string' || value.exportedAt.trim().length === 0) {
+    invalidResponse(
+      operation,
+      'pick_import_config response.exportedAt must be a non-empty string',
+    );
+  }
+  const availableSections = parseConfigBackupSectionList(
+    value.availableSections,
+    operation,
+    'pick_import_config response.availableSections',
+    invalidResponse,
+    true,
+  );
+  const summary = validateConfigBackupSummary(value.summary, operation);
+  const warnings = parseWarningsList(
+    value.warnings,
+    operation,
+    'pick_import_config response.warnings',
+  );
+  return {
+    cancelled: false,
+    path: value.path.trim(),
+    backupVersion,
+    appVersion: value.appVersion.trim(),
+    exportedAt: value.exportedAt.trim(),
+    availableSections,
+    summary,
+    warnings,
+  };
+}
+
+export function assertValidImportConfigPayload(
+  value: unknown,
+  operation: string,
+): ImportConfigPayload {
+  if (!isRecord(value)) {
+    invalidArgument(operation, 'import_config payload must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_IMPORT_CONFIG_KEYS.has(key)) {
+      invalidArgument(operation, `import_config payload contains unsupported field "${key}"`);
+    }
+  }
+  if (typeof value.path !== 'string' || value.path.trim().length === 0) {
+    invalidArgument(operation, 'import_config.path must be a non-empty string');
+  }
+  const sanitized: ImportConfigPayload = {
+    path: value.path.trim(),
+  };
+  if (value.sections !== undefined) {
+    sanitized.sections = parseConfigBackupSectionList(
+      value.sections,
+      operation,
+      'import_config.sections',
+      invalidArgument,
+      false,
+    );
+  }
+  return sanitized;
+}
+
+export function validateImportConfigResult(
+  value: unknown,
+  operation: string,
+): ImportConfigResult {
+  if (!isRecord(value)) {
+    invalidResponse(operation, 'import_config response must be an object');
+  }
+  const importedSections = parseConfigBackupSectionList(
+    value.importedSections,
+    operation,
+    'import_config response.importedSections',
+    invalidResponse,
+    true,
+  );
+  const skippedSections =
+    value.skippedSections === undefined
+      ? []
+      : parseConfigBackupSectionList(
+          value.skippedSections,
+          operation,
+          'import_config response.skippedSections',
+          invalidResponse,
+          true,
+        );
+
+  let backupPath: string | null = null;
+  if (value.backupPath !== undefined && value.backupPath !== null) {
+    if (typeof value.backupPath !== 'string') {
+      invalidResponse(operation, 'import_config response.backupPath must be a string or null');
+    }
+    const trimmed = value.backupPath.trim();
+    backupPath = trimmed.length > 0 ? trimmed : null;
+  }
+
+  const warnings = parseWarningsList(
+    value.warnings,
+    operation,
+    'import_config response.warnings',
+  );
+  const snapshot = validateWorkspace(value.snapshot, operation);
+  const appearance =
+    value.appearance === undefined || value.appearance === null
+      ? null
+      : validateAppearanceSettings(value.appearance, operation);
+  const hotkey =
+    value.hotkey === undefined || value.hotkey === null
+      ? null
+      : validateHotkeySettingsState(value.hotkey, operation);
+  const autoRules =
+    value.autoRules === undefined || value.autoRules === null
+      ? null
+      : validateAutoRulesConfig(value.autoRules, operation);
+
+  return {
+    importedSections,
+    skippedSections,
+    backupPath,
+    warnings,
+    snapshot,
+    appearance,
+    hotkey,
+    autoRules,
   };
 }
