@@ -71,6 +71,29 @@ def make_picker(window_getter, webview_mod):
     return pick
 
 
+def make_config_file_dialog(window_getter, webview_mod):
+    def dialog(mode, *, default_filename=None):
+        window = window_getter()
+        if window is None:
+            return None
+        file_types = ("Universe Box 备份 (*.json)",)
+        if mode == "save":
+            return window.create_file_dialog(
+                webview_mod.FileDialog.SAVE,
+                save_filename=default_filename or "universe-box-backup.json",
+                file_types=file_types,
+            )
+        if mode == "open":
+            return window.create_file_dialog(
+                webview_mod.FileDialog.OPEN,
+                allow_multiple=False,
+                file_types=file_types,
+            )
+        raise ValueError(f"Unsupported config file dialog mode: {mode}")
+
+    return dialog
+
+
 def _is_active(window, win32gui):
     hwnd = window.native.Handle.ToInt64()
     return bool(win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd)
@@ -346,6 +369,7 @@ def main():
                 sync,
                 hotkey=hotkey_manager,
                 hide_to_tray=hide_to_tray_action,
+                config_file_dialog=make_config_file_dialog(lambda: window_holder[0], webview),
             )
             webview.settings["ALLOW_FILE_URLS"] = False
             webview.settings["ALLOW_DOWNLOADS"] = False
